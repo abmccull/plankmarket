@@ -16,7 +16,7 @@ const publicRoutes = [
   },
   {
     path: "/pricing",
-    heading: /pricing|transparent/i,
+    heading: /Clear buyer totals\. Clear seller transfer\./i,
   },
   {
     path: "/faq",
@@ -24,7 +24,7 @@ const publicRoutes = [
   },
   {
     path: "/about",
-    heading: /about|plankmarket/i,
+    heading: /Reducing Waste in the Flooring Industry/i,
   },
   {
     path: "/tools/carrying-cost-calculator",
