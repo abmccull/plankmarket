@@ -115,23 +115,23 @@ it.each(["", "STRIPE_TAX_MODE=disabled\n"])(
   },
 );
 
-it("fails closed on missing Resend + disabled tax when PLANKMARKET_PRELAUNCH is unset or empty", () => {
+it("warns (does not fail) on missing Resend + disabled tax under prelaunch default (unset/empty)", () => {
   const path = makeEnvFile(
     validProductionEnv({
       STRIPE_TAX_MODE: "disabled",
       RESEND_API_KEY: undefined,
     }),
   );
-  // Unset/empty flag → fail-closed production behavior
   const result = runPreflight(path, { PLANKMARKET_PRELAUNCH: "" });
   const output = result.stdout + result.stderr;
-  expect(result.status).toBe(1);
+  expect(result.status).toBe(0);
   expect(output).toContain("RESEND_API_KEY");
   expect(output).toContain("disabled tax blocks checkout");
-  expect(output).toContain("preflight failed");
+  expect(output).toContain("pre-launch warnings");
+  expect(output).toContain("Set PLANKMARKET_PRELAUNCH=false before launch");
 });
 
-it("warns (does not fail) on missing Resend + disabled tax only when PLANKMARKET_PRELAUNCH is explicitly true", () => {
+it("warns (does not fail) on missing Resend + disabled tax when PLANKMARKET_PRELAUNCH is explicitly true", () => {
   const path = makeEnvFile(
     validProductionEnv({
       STRIPE_TAX_MODE: "disabled",
@@ -144,7 +144,7 @@ it("warns (does not fail) on missing Resend + disabled tax only when PLANKMARKET
   expect(output).toContain("RESEND_API_KEY");
   expect(output).toContain("disabled tax blocks checkout");
   expect(output).toContain("pre-launch warnings");
-  expect(output).toContain("Remove PLANKMARKET_PRELAUNCH or set it to false");
+  expect(output).toContain("Set PLANKMARKET_PRELAUNCH=false before launch");
 });
 
 it("still fails closed on missing Resend + disabled tax when prelaunch is false", () => {

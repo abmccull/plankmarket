@@ -99,15 +99,16 @@ const productionRequired = (schema) =>
 
 /**
  * Pre-launch relaxes only RESEND_API_KEY + disabled STRIPE_TAX_MODE to warnings.
- * Default is fail-closed (false) when unset or empty. Opt in explicitly with
- * PLANKMARKET_PRELAUNCH=true only before launch, then remove it or set false.
+ * Default is relaxed (unset/true) per owner pre-launch approval. Set
+ * PLANKMARKET_PRELAUNCH=false (repo variable and Vercel env) before launch so
+ * those checks fail closed again.
  */
 function isPrelaunchMode(env) {
   const raw = process.env.PLANKMARKET_PRELAUNCH ?? env.PLANKMARKET_PRELAUNCH;
   if (raw === undefined || String(raw).trim() === "") {
-    return false;
+    return true;
   }
-  return ["true", "1", "yes", "on"].includes(String(raw).trim().toLowerCase());
+  return !["false", "0", "no", "off"].includes(String(raw).trim().toLowerCase());
 }
 
 const schema = z.object({
@@ -238,7 +239,7 @@ try {
       "STRIPE_TAX_MODE: production checkout requires an approved, supported tax policy; disabled tax blocks checkout";
     if (prelaunch) {
       warnings.push(
-        `${taxDisabledMessage} (PLANKMARKET_PRELAUNCH=true warn-only; remove or set false before launch)`,
+        `${taxDisabledMessage} (PLANKMARKET_PRELAUNCH warn-only; set false before launch)`,
       );
     } else {
       conditionalIssues.push(taxDisabledMessage);
@@ -265,7 +266,7 @@ try {
     if (resendMissingIndex >= 0) {
       const [resendIssue] = missingKeys.splice(resendMissingIndex, 1);
       warnings.push(
-        `${resendIssue} (PLANKMARKET_PRELAUNCH=true warn-only; remove or set false before launch)`,
+        `${resendIssue} (PLANKMARKET_PRELAUNCH warn-only; set false before launch)`,
       );
     }
   }
@@ -396,7 +397,7 @@ try {
       console.warn(`  - ${issue}`);
     }
     console.warn(
-      "Remove PLANKMARKET_PRELAUNCH or set it to false before launch so these checks fail closed again.",
+      "Set PLANKMARKET_PRELAUNCH=false before launch so these checks fail closed again.",
     );
   }
 

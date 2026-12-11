@@ -7,16 +7,16 @@ const isProduction = process.env.NODE_ENV === "production";
 const isLiveProduction =
   isProduction && process.env.VERCEL_ENV !== "preview";
 /**
- * Pre-launch gate: defaults to false (fail-closed) when unset or empty.
- * Opt into pre-launch relaxation explicitly with PLANKMARKET_PRELAUNCH=true
- * only before Resend is configured. Remove it or set false before launch.
+ * Pre-launch gate: unset/true keeps RESEND_API_KEY optional so production
+ * builds can ship before Resend is configured. Set PLANKMARKET_PRELAUNCH=false
+ * (Vercel + deploy workflow) before launch so the key is required again.
  */
 const isPrelaunch = (() => {
   const raw = process.env.PLANKMARKET_PRELAUNCH;
   if (raw === undefined || raw.trim() === "") {
-    return false;
+    return true;
   }
-  return ["true", "1", "yes", "on"].includes(raw.trim().toLowerCase());
+  return !["false", "0", "no", "off"].includes(raw.trim().toLowerCase());
 })();
 const productionRequired = (schema: z.ZodString) =>
   isLiveProduction ? schema : schema.optional();
