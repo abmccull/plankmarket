@@ -1,5 +1,5 @@
 import {
-  buyerProcedure,
+  verifiedBuyerProcedure,
   createTRPCRouter,
   protectedProcedure,
   messagingProcedure,
@@ -12,7 +12,11 @@ import { conversations, messages, listings, media, orders } from "../db/schema";
 import { eq, and, or, desc, asc, gt, lt, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
-import { detectSelfReference } from "@/lib/content-filter";
+import {
+  analyzeContent,
+  detectSelfReference,
+  getBlockedContentMessage,
+} from "@/lib/content-filter";
 import { logContentViolation } from "@/server/services/content-moderation";
 import { toConversationParty } from "@/server/security/public-data";
 import { assertListingVisibleToViewer } from "@/server/security/listing-visibility";
@@ -112,12 +116,20 @@ function shapeConversation<
 
 export const messageRouter = createTRPCRouter({
   // Get or create a conversation for a listing
-  getOrCreateConversation: buyerProcedure
+  getOrCreateConversation: verifiedBuyerProcedure
     .input(z.object({ listingId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
       // Get the listing to determine seller
       const listing = await ctx.db.query.listings.findFirst({
         where: eq(listings.id, input.listingId),
+        with: {
+          seller: {
+            columns: {
+              active: true,
+              verificationStatus: true,
+            },
+          },
+        },
       });
 
       if (!listing) {
@@ -242,21 +254,29 @@ export const messageRouter = createTRPCRouter({
         });
       }
 
-      // Check for self-referencing identity info (business name, full name)
+      // Analyze content for contact info (phone, email, URL) and self-referencing identity
+      // inside the handler so blocked attempts record strikes and trigger 3-strike/5-strike policy.
+      const contentAnalysis = analyzeContent(input.body);
       const selfRefDetections = detectSelfReference(input.body, ctx.user);
-      const highConfidence = selfRefDetections.filter(d => d.level === "high");
-      const mediumConfidence = selfRefDetections.filter(d => d.level === "medium");
+      const highConfidence = [
+        ...contentAnalysis.highConfidenceDetections,
+        ...selfRefDetections.filter((d) => d.level === "high"),
+      ];
+      const mediumConfidence = [
+        ...contentAnalysis.mediumConfidenceDetections,
+        ...selfRefDetections.filter((d) => d.level === "medium"),
+      ];
 
       if (highConfidence.length > 0) {
         await logContentViolation({
           userId: ctx.user.id,
           contentType: "message",
           contentBody: input.body,
-          detections: highConfidence,
+          detections: [...highConfidence, ...mediumConfidence],
         });
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "Your message appears to contain identifying business information. For your security, all communication must stay on PlankMarket.",
+          message: getBlockedContentMessage("message", highConfidence),
         });
       }
 
@@ -457,18 +477,21 @@ export const messageRouter = createTRPCRouter({
         });
       }
 
-      // Build where clause for cursor-based pagination
+      // Scope cursor strictly to this conversation to prevent cross-conversation probing
       const whereClause = input.cursor
         ? and(
             eq(messages.conversationId, input.conversationId),
-            lt(messages.createdAt, sql`(SELECT created_at FROM messages WHERE id = ${input.cursor})`)
+            lt(
+              messages.createdAt,
+              sql`(SELECT created_at FROM messages WHERE id = ${input.cursor} AND conversation_id = ${input.conversationId})`,
+            ),
           )!
         : eq(messages.conversationId, input.conversationId);
 
-      // Get messages ordered by createdAt ASC
+      // Fetch newest messages first (or older page before cursor), then reverse into chronological order
       const messagesList = await ctx.db.query.messages.findMany({
         where: whereClause,
-        orderBy: [asc(messages.createdAt)],
+        orderBy: [desc(messages.createdAt), desc(messages.id)],
         limit: input.limit,
         with: {
           sender: {
@@ -481,7 +504,7 @@ export const messageRouter = createTRPCRouter({
         ctx.db,
         conversation,
       );
-      return messagesList.map((message) => ({
+      return [...messagesList].reverse().map((message) => ({
         ...message,
         sender: toConversationParty(message.sender, revealIdentity),
       }));

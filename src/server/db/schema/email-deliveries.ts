@@ -16,7 +16,6 @@ export const EMAIL_DELIVERY_STATUSES = [
   "sending",
   "acceptance_unknown",
   "accepted",
-  "acceptance_unknown",
   "scheduled",
   "sent",
   "delivered",

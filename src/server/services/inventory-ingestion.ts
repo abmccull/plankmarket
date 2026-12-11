@@ -20,13 +20,17 @@ import {
   orders,
   reconciliationCaseEvents,
   reconciliationCases,
+  users,
   type InventoryIngestResult,
 } from "@/server/db/schema";
 import { appendAuditEvent } from "@/server/services/audit-ledger";
+import { getNextListingConfirmationDueAt } from "@/lib/listing-freshness";
+import { FREE_LIMITS, isPro } from "@/lib/pro";
 
 export const INVENTORY_INGEST_MAX_ITEMS = 100;
 export const INVENTORY_INGEST_MAX_BODY_BYTES = 256 * 1024;
 const QUANTITY_EPSILON = 0.0001;
+const LISTING_EXPIRY_MS = 90 * 24 * 60 * 60 * 1000;
 const RESERVING_ORDER_STATUSES = [
   "pending",
   "confirmed",
@@ -139,6 +143,80 @@ export function decideObservationAcceptance(params: {
     return "stale_observation";
   }
   return "accept";
+}
+
+export function computeUpdatedTotalPallets(params: {
+  availableSqFt: number;
+  currentTotalSqFt: number;
+  sqFtPerBox: number | null | undefined;
+  boxesPerPallet: number | null | undefined;
+  currentTotalPallets: number | null | undefined;
+}): number | null {
+  if (params.availableSqFt <= QUANTITY_EPSILON) {
+    return params.currentTotalPallets != null ||
+      (params.sqFtPerBox && params.boxesPerPallet)
+      ? 0
+      : null;
+  }
+
+  if (
+    params.sqFtPerBox != null &&
+    params.sqFtPerBox > 0 &&
+    params.boxesPerPallet != null &&
+    params.boxesPerPallet > 0
+  ) {
+    return Math.max(
+      1,
+      Math.ceil(params.availableSqFt / (params.sqFtPerBox * params.boxesPerPallet)),
+    );
+  }
+
+  if (
+    params.currentTotalSqFt > QUANTITY_EPSILON &&
+    params.currentTotalPallets != null &&
+    params.currentTotalPallets > 0
+  ) {
+    return Math.max(
+      1,
+      Math.ceil(
+        (params.availableSqFt / params.currentTotalSqFt) *
+          params.currentTotalPallets,
+      ),
+    );
+  }
+
+  return params.currentTotalPallets ?? null;
+}
+
+async function canReactivateSoldListingTx(
+  tx: Parameters<Parameters<typeof db.transaction>[0]>[0],
+  sellerId: string,
+): Promise<boolean> {
+  if (typeof tx.execute === "function") {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`active-listings:${sellerId}`}))`,
+    );
+  }
+
+  const [seller] = await tx
+    .select({
+      proStatus: users.proStatus,
+      proExpiresAt: users.proExpiresAt,
+    })
+    .from(users)
+    .where(eq(users.id, sellerId))
+    .limit(1);
+
+  if (seller && isPro(seller)) {
+    return true;
+  }
+
+  const [activeCount] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(listings)
+    .where(and(eq(listings.sellerId, sellerId), eq(listings.status, "active")));
+
+  return (activeCount?.count ?? 0) < FREE_LIMITS.activeListings;
 }
 
 function errorCode(error: unknown): string {
@@ -630,8 +708,12 @@ export async function processInventoryIngest(params: {
             id: listings.id,
             sellerId: listings.sellerId,
             totalSqFt: listings.totalSqFt,
+            sqFtPerBox: listings.sqFtPerBox,
+            boxesPerPallet: listings.boxesPerPallet,
+            totalPallets: listings.totalPallets,
             status: listings.status,
             soldAt: listings.soldAt,
+            expiresAt: listings.expiresAt,
           })
           .from(listings)
           .where(
@@ -703,18 +785,49 @@ export async function processInventoryIngest(params: {
         }
 
         if (decision === "apply") {
-          const nextStatus =
+          let nextStatus = listing.status;
+          let reactivationBlockedByFreeLimit = false;
+
+          if (
             inputItem.availableSqFt <= QUANTITY_EPSILON &&
             listing.status === "active"
-              ? "sold"
-              : inputItem.availableSqFt > QUANTITY_EPSILON &&
-                  listing.status === "sold"
-                ? "active"
-                : listing.status;
+          ) {
+            nextStatus = "sold";
+          } else if (
+            inputItem.availableSqFt > QUANTITY_EPSILON &&
+            listing.status === "sold"
+          ) {
+            const allowed = await canReactivateSoldListingTx(
+              tx,
+              source.sellerId,
+            );
+            if (allowed) {
+              nextStatus = "active";
+            } else {
+              reactivationBlockedByFreeLimit = true;
+            }
+          }
+
+          const reactivated =
+            listing.status === "sold" && nextStatus === "active";
+          const nextTotalPallets = computeUpdatedTotalPallets({
+            availableSqFt: inputItem.availableSqFt,
+            currentTotalSqFt: listing.totalSqFt,
+            sqFtPerBox: listing.sqFtPerBox,
+            boxesPerPallet: listing.boxesPerPallet,
+            currentTotalPallets: listing.totalPallets,
+          });
+          const extendedExpiresAt = new Date(now.getTime() + LISTING_EXPIRY_MS);
+          const nextExpiresAt =
+            listing.expiresAt && listing.expiresAt > extendedExpiresAt
+              ? listing.expiresAt
+              : extendedExpiresAt;
+
           await tx
             .update(listings)
             .set({
               totalSqFt: inputItem.availableSqFt,
+              totalPallets: nextTotalPallets,
               status: nextStatus,
               soldAt:
                 nextStatus === "sold"
@@ -722,9 +835,36 @@ export async function processInventoryIngest(params: {
                   : nextStatus === "active"
                     ? null
                     : listing.soldAt,
+              ...(reactivated
+                ? {
+                    lastConfirmedAt: now,
+                    confirmationDueAt: getNextListingConfirmationDueAt(now),
+                    expiresAt: nextExpiresAt,
+                  }
+                : {}),
               updatedAt: now,
             })
             .where(eq(listings.id, listing.id));
+
+          if (reactivationBlockedByFreeLimit) {
+            await appendAuditEvent(tx, {
+              actorType: "provider",
+              actorId: null,
+              action: "inventory.reactivation_blocked_free_limit",
+              entityType: "listing",
+              entityId: listing.id,
+              summary:
+                "Inventory restock quantity was synced, but the sold listing was not reactivated because the free-tier active listing limit is reached.",
+              metadata: {
+                sourceId: source.id,
+                sourceItemId: sourceItem.id,
+                sellerId: source.sellerId,
+                availableSqFt: inputItem.availableSqFt,
+                freeActiveListingLimit: FREE_LIMITS.activeListings,
+              },
+            });
+          }
+
           await tx.insert(inventoryAdjustments).values({
             sellerId: source.sellerId,
             listingId: listing.id,
@@ -744,6 +884,9 @@ export async function processInventoryIngest(params: {
             metadata: {
               externalItemId: inputItem.externalItemId,
               observedAt: observedAt.toISOString(),
+              ...(reactivationBlockedByFreeLimit
+                ? { reactivationBlockedByFreeLimit: true }
+                : {}),
             },
           });
           output.applied += 1;
@@ -900,8 +1043,12 @@ export async function applyInventoryReconciliation(params: {
       .select({
         id: listings.id,
         totalSqFt: listings.totalSqFt,
+        sqFtPerBox: listings.sqFtPerBox,
+        boxesPerPallet: listings.boxesPerPallet,
+        totalPallets: listings.totalPallets,
         status: listings.status,
         soldAt: listings.soldAt,
+        expiresAt: listings.expiresAt,
       })
       .from(listings)
       .where(
@@ -947,16 +1094,38 @@ export async function applyInventoryReconciliation(params: {
     }
 
     const nextQuantity = reconciliation.reportedQuantity;
-    const nextStatus =
-      nextQuantity <= QUANTITY_EPSILON && listing.status === "active"
-        ? "sold"
-        : nextQuantity > QUANTITY_EPSILON && listing.status === "sold"
-          ? "active"
-          : listing.status;
+    let nextStatus = listing.status;
+    let reactivationBlockedByFreeLimit = false;
+    if (nextQuantity <= QUANTITY_EPSILON && listing.status === "active") {
+      nextStatus = "sold";
+    } else if (nextQuantity > QUANTITY_EPSILON && listing.status === "sold") {
+      const allowed = await canReactivateSoldListingTx(tx, params.sellerId);
+      if (allowed) {
+        nextStatus = "active";
+      } else {
+        reactivationBlockedByFreeLimit = true;
+      }
+    }
+
+    const reactivated = listing.status === "sold" && nextStatus === "active";
+    const nextTotalPallets = computeUpdatedTotalPallets({
+      availableSqFt: nextQuantity,
+      currentTotalSqFt: listing.totalSqFt,
+      sqFtPerBox: listing.sqFtPerBox,
+      boxesPerPallet: listing.boxesPerPallet,
+      currentTotalPallets: listing.totalPallets,
+    });
+    const extendedExpiresAt = new Date(now.getTime() + LISTING_EXPIRY_MS);
+    const nextExpiresAt =
+      listing.expiresAt && listing.expiresAt > extendedExpiresAt
+        ? listing.expiresAt
+        : extendedExpiresAt;
+
     await tx
       .update(listings)
       .set({
         totalSqFt: nextQuantity,
+        totalPallets: nextTotalPallets,
         status: nextStatus,
         soldAt:
           nextStatus === "sold"
@@ -964,9 +1133,34 @@ export async function applyInventoryReconciliation(params: {
             : nextStatus === "active"
               ? null
               : listing.soldAt,
+        ...(reactivated
+          ? {
+              lastConfirmedAt: now,
+              confirmationDueAt: getNextListingConfirmationDueAt(now),
+              expiresAt: nextExpiresAt,
+            }
+          : {}),
         updatedAt: now,
       })
       .where(eq(listings.id, listing.id));
+
+    if (reactivationBlockedByFreeLimit) {
+      await appendAuditEvent(tx, {
+        actorType: "user",
+        actorId: params.actorUserId,
+        action: "inventory.reactivation_blocked_free_limit",
+        entityType: "listing",
+        entityId: listing.id,
+        summary:
+          "Manual inventory reconciliation synced quantity, but the sold listing was not reactivated because the free-tier active listing limit is reached.",
+        metadata: {
+          reconciliationId: reconciliation.id,
+          sellerId: params.sellerId,
+          availableSqFt: nextQuantity,
+          freeActiveListingLimit: FREE_LIMITS.activeListings,
+        },
+      });
+    }
 
     if (Math.abs(nextQuantity - listing.totalSqFt) > QUANTITY_EPSILON) {
       await tx

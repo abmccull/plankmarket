@@ -1,5 +1,6 @@
 "use client";
 
+import { useId } from "react";
 import {
   AreaChart as RechartsAreaChart,
   Area,
@@ -32,6 +33,9 @@ export function AreaChart({
   formatValue = (v) => v.toLocaleString(),
   formatDate,
 }: AreaChartProps) {
+  const uniqueId = useId().replace(/:/g, "");
+  const gradientId = `gradient-${uniqueId}-${dataKey}`;
+
   const defaultFormatDate = (dateStr: string) => {
     try {
       const d = parseISO(dateStr);
@@ -58,7 +62,7 @@ export function AreaChart({
     <ResponsiveContainer width="100%" height={height}>
       <RechartsAreaChart data={data} margin={{ top: 5, right: 5, left: 0, bottom: 5 }}>
         <defs>
-          <linearGradient id={`gradient-${dataKey}`} x1="0" y1="0" x2="0" y2="1">
+          <linearGradient id={gradientId} x1="0" y1="0" x2="0" y2="1">
             <stop offset="5%" stopColor={color} stopOpacity={0.2} />
             <stop offset="95%" stopColor={color} stopOpacity={0} />
           </linearGradient>
@@ -91,7 +95,7 @@ export function AreaChart({
           dataKey={dataKey}
           stroke={color}
           fillOpacity={1}
-          fill={`url(#gradient-${dataKey})`}
+          fill={`url(#${gradientId})`}
           strokeWidth={2}
         />
         {secondaryDataKey && (

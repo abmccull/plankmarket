@@ -48,6 +48,9 @@ interface MakeOfferModalProps {
   askPricePerSqFt: number;
   totalSqFt: number;
   moq?: number | null;
+  moqUnit?: "sqft" | "pallets" | null;
+  sqFtPerBox?: number | null;
+  boxesPerPallet?: number | null;
   fullLotOnly?: boolean;
 }
 
@@ -59,6 +62,9 @@ export function MakeOfferModal({
   askPricePerSqFt,
   totalSqFt,
   moq,
+  moqUnit,
+  sqFtPerBox,
+  boxesPerPallet,
   fullLotOnly = false,
 }: MakeOfferModalProps) {
   const router = useRouter();
@@ -83,11 +89,24 @@ export function MakeOfferModal({
 
   const watchedPrice = watch("offerPricePerSqFt");
   const watchedQuantity = watch("quantitySqFt");
+  const effectiveMoqSqFt =
+    moq != null && moq > 0
+      ? moqUnit === "pallets"
+        ? moq * (sqFtPerBox ?? 20) * (boxesPerPallet ?? 30)
+        : moq
+      : null;
+  const moqDisplay =
+    moq != null && moq > 0
+      ? moqUnit === "pallets" && effectiveMoqSqFt != null
+        ? `${moq.toLocaleString()} pallet${moq === 1 ? "" : "s"} (${formatSqFt(effectiveMoqSqFt)})`
+        : formatSqFt(moq)
+      : null;
   const isBelowMoq =
-    moq != null && Number(watchedQuantity) < Number(moq) - 0.01;
+    effectiveMoqSqFt != null &&
+    Number(watchedQuantity) < Number(effectiveMoqSqFt) - 0.01;
   const belowMoqMessage =
-    moq != null
-      ? `Minimum order is ${formatSqFt(moq)}. Increase the quantity to submit this offer.`
+    moqDisplay != null
+      ? `Minimum order is ${moqDisplay}. Increase the quantity to submit this offer.`
       : null;
 
   // Calculate totals
@@ -156,11 +175,11 @@ export function MakeOfferModal({
                 {formatCurrency(askPricePerSqFt)}/sq ft
               </span>
             </div>
-            {moq && (
+            {moqDisplay && (
               <div className="flex justify-between mt-1">
                 <span className="text-muted-foreground">Minimum Order</span>
                 <span className="font-medium tabular-nums">
-                  {formatSqFt(moq)}
+                  {moqDisplay}
                 </span>
               </div>
             )}

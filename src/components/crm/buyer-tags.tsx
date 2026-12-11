@@ -25,6 +25,7 @@ export function BuyerTags({ buyerId }: BuyerTagsProps) {
   const [showSuggestions, setShowSuggestions] = useState(false);
   const inputRef = useRef<HTMLInputElement>(null);
   const suggestionsRef = useRef<HTMLUListElement>(null);
+  const blurTimeoutRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
   const utils = trpc.useUtils();
 
@@ -54,12 +55,22 @@ export function BuyerTags({ buyerId }: BuyerTagsProps) {
   const removeMutation = trpc.crm.removeTag.useMutation({
     onSuccess: () => {
       utils.crm.getTagsForBuyer.invalidate({ buyerId });
+      utils.crm.getAllTags.invalidate();
       toast.success("Tag removed");
     },
     onError: (error) => {
       toast.error(getErrorMessage(error, "Failed to remove tag"));
     },
   });
+
+  // Clean up any pending blur timer on unmount
+  useEffect(() => {
+    return () => {
+      if (blurTimeoutRef.current) {
+        clearTimeout(blurTimeoutRef.current);
+      }
+    };
+  }, []);
 
   // Filter suggestions based on input, excluding already-applied tags
   const suggestions = useMemo(() => {
@@ -186,7 +197,12 @@ export function BuyerTags({ buyerId }: BuyerTagsProps) {
               onFocus={() => setShowSuggestions(true)}
               onBlur={() => {
                 // Delay to allow suggestion click
-                setTimeout(() => setShowSuggestions(false), 200);
+                if (blurTimeoutRef.current) {
+                  clearTimeout(blurTimeoutRef.current);
+                }
+                blurTimeoutRef.current = setTimeout(() => {
+                  setShowSuggestions(false);
+                }, 200);
               }}
               placeholder="Type a tag..."
               maxLength={MAX_TAG_LENGTH}

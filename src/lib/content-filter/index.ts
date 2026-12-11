@@ -4,6 +4,7 @@
 
 import {
   type Detection,
+  normalizeContentText,
   stripWhitelistedContent,
   detectHighConfidence,
   detectMediumConfidence,
@@ -23,14 +24,15 @@ export interface ContentFilterResult {
  * @returns ContentFilterResult with detections and allowed status
  *
  * Process:
- * 1. Strip whitelisted patterns (prices, dimensions, SKUs, etc.)
- * 2. Run high-confidence patterns (phone, email, URL)
- * 3. Run medium-confidence patterns (social handles, intent phrases)
- * 4. Return results (blocked if any high-confidence detections found)
+ * 1. Normalize Unicode (NFKC) and strip invisible zero-width characters
+ * 2. Strip whitelisted patterns (prices, dimensions, SKUs, etc.)
+ * 3. Run high-confidence patterns (phone, email, URL)
+ * 4. Run medium-confidence patterns (social handles, intent phrases)
+ * 5. Return results (blocked if any high-confidence detections found)
  */
 export function analyzeContent(text: string): ContentFilterResult {
-  // Strip whitelisted flooring-related content first
-  const cleanedText = stripWhitelistedContent(text);
+  // Normalize and strip whitelisted flooring-related content first
+  const cleanedText = stripWhitelistedContent(normalizeContentText(text));
 
   // Detect high-confidence violations (phone, email, URL)
   const highConfidenceDetections = detectHighConfidence(cleanedText);
@@ -65,17 +67,20 @@ export function detectSelfReference(
   user: { name?: string | null; businessName?: string | null }
 ): Detection[] {
   const detections: Detection[] = [];
-  const normalizedText = text.toLowerCase();
+  const normalizedOriginal = normalizeContentText(text);
+  const normalizedText = normalizedOriginal.toLowerCase();
 
   // Check business name (high-confidence if full match, min 4 chars to avoid false positives)
   if (user.businessName && user.businessName.length >= 4) {
-    const normalizedBizName = user.businessName.toLowerCase().trim();
+    const normalizedBizName = normalizeContentText(user.businessName)
+      .toLowerCase()
+      .trim();
     const index = normalizedText.indexOf(normalizedBizName);
     if (index !== -1) {
       detections.push({
         level: "high",
         type: "business_name",
-        match: text.slice(index, index + normalizedBizName.length),
+        match: normalizedOriginal.slice(index, index + normalizedBizName.length),
         index,
       });
     }
@@ -83,15 +88,16 @@ export function detectSelfReference(
 
   // Check full name (first + last, medium-confidence — first names alone are too common)
   if (user.name) {
-    const parts = user.name.trim().split(/\s+/);
+    const normalizedUserName = normalizeContentText(user.name).trim();
+    const parts = normalizedUserName.split(/\s+/);
     if (parts.length >= 2) {
-      const fullNameLower = user.name.toLowerCase().trim();
+      const fullNameLower = normalizedUserName.toLowerCase();
       const index = normalizedText.indexOf(fullNameLower);
       if (index !== -1) {
         detections.push({
           level: "medium",
           type: "full_name",
-          match: text.slice(index, index + fullNameLower.length),
+          match: normalizedOriginal.slice(index, index + fullNameLower.length),
           index,
         });
       }

@@ -176,6 +176,8 @@ describe("privacy retention sweep", () => {
       einLast4: null,
       verificationDocUrl: null,
       verificationNotes: null,
+      aiVerificationNotes: null,
+      aiVerificationScore: null,
       verificationDataPurgeAfter: null,
       verificationEvidencePurgedAt: now,
       updatedAt: now,

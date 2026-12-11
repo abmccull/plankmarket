@@ -1,5 +1,6 @@
 import {
   check,
+  integer,
   pgTable,
   uuid,
   text,
@@ -79,6 +80,13 @@ export const shipments = pgTable(
     cancellationClaimedAt: timestamp("cancellation_claimed_at", {
       withTimezone: true,
     }),
+    cancellationAttemptCount: integer("cancellation_attempt_count")
+      .default(0)
+      .notNull(),
+    cancellationNextRetryAt: timestamp("cancellation_next_retry_at", {
+      withTimezone: true,
+    }),
+    cancellationTerminalError: text("cancellation_terminal_error"),
 
     // Timestamps
     createdAt: timestamp("created_at", { withTimezone: true })

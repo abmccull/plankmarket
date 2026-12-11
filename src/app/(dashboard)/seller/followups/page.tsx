@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { ProGate } from "@/components/pro-gate";
 import { Tabs, TabsContent, TabsList, TabsTrigger } from "@/components/ui/tabs";
@@ -20,6 +20,17 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { Badge } from "@/components/ui/badge";
 import { toast } from "sonner";
 import {
@@ -68,12 +79,12 @@ function formatDue(date: Date | string) {
 function FollowupCard({
   followup,
   onComplete,
-  onCancel,
+  onRequestCancel,
   actingId,
 }: {
   followup: Followup;
   onComplete: (id: string) => void;
-  onCancel: (id: string) => void;
+  onRequestCancel: (followup: Followup) => void;
   actingId: string | null;
 }) {
   const { label: dueLabel, isOverdue } = formatDue(followup.dueAt);
@@ -98,10 +109,7 @@ function FollowupCard({
                 <CalendarClock className="h-3.5 w-3.5" aria-hidden="true" />
                 {dueLabel}
                 {isOverdue && isPending && (
-                  <Badge
-                    variant="destructive"
-                    className="text-xs ml-1"
-                  >
+                  <Badge variant="destructive" className="text-xs ml-1">
                     Overdue
                   </Badge>
                 )}
@@ -124,6 +132,7 @@ function FollowupCard({
             {isPending && (
               <>
                 <Button
+                  type="button"
                   size="sm"
                   onClick={() => onComplete(followup.id)}
                   disabled={!!actingId}
@@ -140,9 +149,10 @@ function FollowupCard({
                   <span className="ml-1.5 hidden sm:inline">Complete</span>
                 </Button>
                 <Button
+                  type="button"
                   size="sm"
                   variant="ghost"
-                  onClick={() => onCancel(followup.id)}
+                  onClick={() => onRequestCancel(followup)}
                   disabled={!!actingId}
                   aria-label={`Cancel "${followup.title}"`}
                 >
@@ -218,7 +228,10 @@ function NewFollowupDialog({
           <div className="space-y-4 py-4">
             <div className="space-y-1.5">
               <Label htmlFor="fu-title">
-                Title <span aria-hidden="true" className="text-destructive">*</span>
+                Title{" "}
+                <span aria-hidden="true" className="text-destructive">
+                  *
+                </span>
               </Label>
               <Input
                 id="fu-title"
@@ -233,7 +246,10 @@ function NewFollowupDialog({
 
             <div className="space-y-1.5">
               <Label htmlFor="fu-due">
-                Due Date &amp; Time <span aria-hidden="true" className="text-destructive">*</span>
+                Due Date &amp; Time{" "}
+                <span aria-hidden="true" className="text-destructive">
+                  *
+                </span>
               </Label>
               <Input
                 id="fu-due"
@@ -271,15 +287,21 @@ function NewFollowupDialog({
 function FollowupList({
   followups,
   isLoading,
+  isError,
+  isFetching,
+  onRetry,
   onComplete,
-  onCancel,
+  onRequestCancel,
   actingId,
   emptyMessage,
 }: {
   followups: Followup[];
   isLoading: boolean;
+  isError: boolean;
+  isFetching: boolean;
+  onRetry: () => void;
   onComplete: (id: string) => void;
-  onCancel: (id: string) => void;
+  onRequestCancel: (followup: Followup) => void;
   actingId: string | null;
   emptyMessage: string;
 }) {
@@ -288,6 +310,17 @@ function FollowupList({
       <div className="flex items-center justify-center py-12">
         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
       </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <QueryErrorState
+        title="We couldn't load your follow-ups"
+        description="Check your connection and try loading these follow-up tasks again."
+        onRetry={onRetry}
+        isRetrying={isFetching}
+      />
     );
   }
 
@@ -310,7 +343,7 @@ function FollowupList({
           key={fu.id}
           followup={fu}
           onComplete={onComplete}
-          onCancel={onCancel}
+          onRequestCancel={onRequestCancel}
           actingId={actingId}
         />
       ))}
@@ -326,25 +359,36 @@ export default function SellerFollowupsPage() {
   const [activeTab, setActiveTab] = useState<TabValue>("today");
   const [dialogOpen, setDialogOpen] = useState(false);
   const [actingId, setActingId] = useState<string | null>(null);
+  const [cancelTarget, setCancelTarget] = useState<Followup | null>(null);
 
-  // Due today — uses dedicated getDueToday procedure
+  // Due today & overdue — uses dedicated getDueToday procedure
   const {
     data: todayData,
     isLoading: todayLoading,
+    isError: todayError,
+    isFetching: todayFetching,
     refetch: refetchToday,
   } = trpc.crm.getDueToday.useQuery();
 
-  // Upcoming — pending followups with dueAt in the future
+  // All pending followups — filtered to strictly future dates (excluding Due Today/Overdue)
   const {
-    data: upcomingData,
-    isLoading: upcomingLoading,
-    refetch: refetchUpcoming,
-  } = trpc.crm.getMyFollowups.useQuery({ status: "pending", page: 1, limit: 50 });
+    data: pendingData,
+    isLoading: pendingLoading,
+    isError: pendingError,
+    isFetching: pendingFetching,
+    refetch: refetchPending,
+  } = trpc.crm.getMyFollowups.useQuery({
+    status: "pending",
+    page: 1,
+    limit: 50,
+  });
 
   // Completed
   const {
     data: completedData,
     isLoading: completedLoading,
+    isError: completedError,
+    isFetching: completedFetching,
     refetch: refetchCompleted,
   } = trpc.crm.getMyFollowups.useQuery({
     status: "completed",
@@ -356,9 +400,9 @@ export default function SellerFollowupsPage() {
   const cancelMutation = trpc.crm.cancelFollowup.useMutation();
 
   const refetchAll = () => {
-    refetchToday();
-    refetchUpcoming();
-    refetchCompleted();
+    void refetchToday();
+    void refetchPending();
+    void refetchCompleted();
   };
 
   const handleComplete = async (id: string) => {
@@ -374,11 +418,13 @@ export default function SellerFollowupsPage() {
     }
   };
 
-  const handleCancel = async (id: string) => {
-    setActingId(id);
+  const handleConfirmCancel = async () => {
+    if (!cancelTarget) return;
+    setActingId(cancelTarget.id);
     try {
-      await cancelMutation.mutateAsync({ followupId: id });
+      await cancelMutation.mutateAsync({ followupId: cancelTarget.id });
       toast.success("Follow-up cancelled.");
+      setCancelTarget(null);
       refetchAll();
     } catch {
       toast.error("Failed to cancel follow-up.");
@@ -387,104 +433,163 @@ export default function SellerFollowupsPage() {
     }
   };
 
-  // todayData is an array directly (getDueToday returns items[])
-  const today: Followup[] = (todayData ?? []) as Followup[];
-  // getMyFollowups returns { items, total, ... }
-  const upcoming: Followup[] = (upcomingData?.items ?? []) as Followup[];
+  const today = useMemo<Followup[]>(
+    () => (todayData ?? []) as Followup[],
+    [todayData],
+  );
+
+  // Exclude anything already due today or overdue so Upcoming only shows future reminders
+  const upcoming = useMemo<Followup[]>(() => {
+    const allPending = (pendingData?.items ?? []) as Followup[];
+    const todayIds = new Set(today.map((f) => f.id));
+    const endOfToday = new Date();
+    endOfToday.setHours(23, 59, 59, 999);
+
+    return allPending.filter(
+      (f) => !todayIds.has(f.id) && new Date(f.dueAt) > endOfToday,
+    );
+  }, [pendingData?.items, today]);
+
   const completed: Followup[] = (completedData?.items ?? []) as Followup[];
 
   return (
     <ProGate feature="Buyer CRM">
-    <div className="space-y-6">
-      {/* Header */}
-      <div className="flex items-center justify-between">
-        <div>
-          <div className="flex items-center gap-2 mb-1">
-            <Clock className="h-6 w-6 text-primary" aria-hidden="true" />
-            <h1 className="text-3xl font-bold">Follow-ups</h1>
+      <div className="space-y-6">
+        {/* Header */}
+        <div className="flex flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+          <div>
+            <div className="flex items-center gap-2 mb-1">
+              <Clock className="h-6 w-6 text-primary" aria-hidden="true" />
+              <h1 className="text-3xl font-bold">Follow-ups</h1>
+            </div>
+            <p className="text-muted-foreground">
+              Stay on top of buyer conversations and commitments
+            </p>
           </div>
-          <p className="text-muted-foreground">
-            Stay on top of buyer conversations and commitments
-          </p>
+          <Button type="button" onClick={() => setDialogOpen(true)}>
+            <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
+            New Follow-up
+          </Button>
         </div>
-        <Button onClick={() => setDialogOpen(true)}>
-          <Plus className="mr-2 h-4 w-4" aria-hidden="true" />
-          New Follow-up
-        </Button>
+
+        {/* Tabs */}
+        <Tabs
+          value={activeTab}
+          onValueChange={(v) => setActiveTab(v as TabValue)}
+        >
+          <TabsList>
+            <TabsTrigger value="today">
+              Due Today
+              {today.length > 0 && (
+                <Badge
+                  variant="destructive"
+                  className="ml-2 text-xs px-1.5 py-0"
+                >
+                  {today.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="upcoming">
+              Upcoming
+              {upcoming.length > 0 && (
+                <Badge
+                  variant="secondary"
+                  className="ml-2 text-xs px-1.5 py-0"
+                >
+                  {upcoming.length}
+                </Badge>
+              )}
+            </TabsTrigger>
+            <TabsTrigger value="completed">Completed</TabsTrigger>
+          </TabsList>
+
+          <TabsContent value="today" className="mt-6">
+            <FollowupList
+              followups={today}
+              isLoading={todayLoading}
+              isError={todayError}
+              isFetching={todayFetching}
+              onRetry={() => void refetchToday()}
+              onComplete={handleComplete}
+              onRequestCancel={setCancelTarget}
+              actingId={actingId}
+              emptyMessage="No follow-ups due today."
+            />
+          </TabsContent>
+
+          <TabsContent value="upcoming" className="mt-6">
+            <FollowupList
+              followups={upcoming}
+              isLoading={pendingLoading}
+              isError={pendingError}
+              isFetching={pendingFetching}
+              onRetry={() => void refetchPending()}
+              onComplete={handleComplete}
+              onRequestCancel={setCancelTarget}
+              actingId={actingId}
+              emptyMessage="No upcoming follow-ups scheduled."
+            />
+          </TabsContent>
+
+          <TabsContent value="completed" className="mt-6">
+            <FollowupList
+              followups={completed}
+              isLoading={completedLoading}
+              isError={completedError}
+              isFetching={completedFetching}
+              onRetry={() => void refetchCompleted()}
+              onComplete={handleComplete}
+              onRequestCancel={setCancelTarget}
+              actingId={actingId}
+              emptyMessage="No completed follow-ups yet."
+            />
+          </TabsContent>
+        </Tabs>
+
+        {/* New Followup Dialog */}
+        <NewFollowupDialog
+          open={dialogOpen}
+          onOpenChange={setDialogOpen}
+          onCreated={refetchAll}
+        />
+
+        {/* Cancel Followup Confirmation */}
+        <AlertDialog
+          open={cancelTarget !== null}
+          onOpenChange={(open) => {
+            if (!open && !cancelMutation.isPending) setCancelTarget(null);
+          }}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Cancel this follow-up?</AlertDialogTitle>
+              <AlertDialogDescription>
+                &ldquo;{cancelTarget?.title}&rdquo; will be marked as cancelled
+                and removed from your active reminders.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel disabled={cancelMutation.isPending}>
+                Keep Reminder
+              </AlertDialogCancel>
+              <AlertDialogAction
+                disabled={cancelMutation.isPending}
+                className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                onClick={(e) => {
+                  e.preventDefault();
+                  void handleConfirmCancel();
+                }}
+              >
+                {cancelMutation.isPending && (
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                )}
+                Cancel Follow-up
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </div>
-
-      {/* Tabs */}
-      <Tabs
-        value={activeTab}
-        onValueChange={(v) => setActiveTab(v as TabValue)}
-      >
-        <TabsList>
-          <TabsTrigger value="today">
-            Due Today
-            {today.length > 0 && (
-              <Badge
-                variant="destructive"
-                className="ml-2 text-xs px-1.5 py-0"
-              >
-                {today.length}
-              </Badge>
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="upcoming">
-            Upcoming
-            {upcoming.length > 0 && (
-              <Badge
-                variant="secondary"
-                className="ml-2 text-xs px-1.5 py-0"
-              >
-                {upcoming.length}
-              </Badge>
-            )}
-          </TabsTrigger>
-          <TabsTrigger value="completed">Completed</TabsTrigger>
-        </TabsList>
-
-        <TabsContent value="today" className="mt-6">
-          <FollowupList
-            followups={today}
-            isLoading={todayLoading}
-            onComplete={handleComplete}
-            onCancel={handleCancel}
-            actingId={actingId}
-            emptyMessage="No follow-ups due today."
-          />
-        </TabsContent>
-
-        <TabsContent value="upcoming" className="mt-6">
-          <FollowupList
-            followups={upcoming}
-            isLoading={upcomingLoading}
-            onComplete={handleComplete}
-            onCancel={handleCancel}
-            actingId={actingId}
-            emptyMessage="No upcoming follow-ups scheduled."
-          />
-        </TabsContent>
-
-        <TabsContent value="completed" className="mt-6">
-          <FollowupList
-            followups={completed}
-            isLoading={completedLoading}
-            onComplete={handleComplete}
-            onCancel={handleCancel}
-            actingId={actingId}
-            emptyMessage="No completed follow-ups yet."
-          />
-        </TabsContent>
-      </Tabs>
-
-      {/* New Followup Dialog */}
-      <NewFollowupDialog
-        open={dialogOpen}
-        onOpenChange={setDialogOpen}
-        onCreated={refetchAll}
-      />
-    </div>
     </ProGate>
   );
 }
+

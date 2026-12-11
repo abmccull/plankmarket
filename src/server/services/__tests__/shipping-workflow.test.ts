@@ -373,15 +373,55 @@ describe("shipping-workflow", () => {
     ).toBe(false);
   });
 
-  it("only emits NMFC fields when item and subcode are paired", () => {
-    expect(parseNmfcCode("123456")).toBeUndefined();
+  it("emits NMFC item codes for both bare 3-6 digit codes and paired item-subcode values", () => {
+    expect(parseNmfcCode("182570")).toEqual({
+      nmfcItemCode: "182570",
+    });
+    expect(parseNmfcCode("37860")).toEqual({
+      nmfcItemCode: "37860",
+    });
     expect(parseNmfcCode("123456-01")).toEqual({
       nmfcItemCode: "123456",
       nmfcSubCode: "01",
     });
+    expect(parseNmfcCode("invalid")).toBeUndefined();
   });
 
-  it("builds dispatch from the immutable quote snapshot", () => {
+  it("blocks dispatch when platform-liable tax is not committed with a Stripe Tax transaction", () => {
+    const base = {
+      paymentStatus: "succeeded",
+      escrowStatus: "held",
+      orderStatus: "confirmed",
+      inventoryReleasedAt: null,
+      hasOpenDispute: false,
+      taxLiability: "platform",
+      taxStatus: "committed",
+      stripeTaxTransactionId: "tax_tx_123",
+    };
+    expect(getOrderDispatchIneligibilityReason(base)).toBeNull();
+    expect(
+      getOrderDispatchIneligibilityReason({
+        ...base,
+        taxStatus: "calculated",
+      }),
+    ).toContain("Stripe Tax");
+    expect(
+      getOrderDispatchIneligibilityReason({
+        ...base,
+        stripeTaxTransactionId: null,
+      }),
+    ).toContain("Stripe Tax");
+    expect(
+      getOrderDispatchIneligibilityReason({
+        ...base,
+        taxLiability: "none",
+        taxStatus: "disabled",
+        stripeTaxTransactionId: null,
+      }),
+    ).toBeNull();
+  });
+
+  it("builds dispatch from the immutable quote snapshot including accessorialServices and deliveryNote", () => {
     const { pickupDate, request } = buildDispatchRequestForOrder(
       {
         order: {
@@ -400,7 +440,9 @@ describe("shipping-workflow", () => {
           phone: "555-000-1111",
           email: "buyer@example.com",
         },
-        snapshot: snapshot(),
+        snapshot: snapshot({
+          accessorialCodes: ["LGDEL", "RESD", "APPT"],
+        }),
       },
       new Date("2026-03-10T14:00:00Z"),
     );
@@ -412,6 +454,14 @@ describe("shipping-workflow", () => {
     expect(request.destinationLocation.address.postalCode).toBe("97201");
     expect(request.lineItems[0]?.isStackable).toBe(false);
     expect(request.lineItems[0]?.nmfcSubCode).toBe("01");
+    expect(request.accessorialServices).toEqual([
+      { code: "LGDEL" },
+      { code: "RESD" },
+      { code: "APPT" },
+    ]);
+    expect(request.deliveryNote).toContain("Liftgate delivery required");
+    expect(request.deliveryNote).toContain("Residential delivery");
+    expect(request.deliveryNote).toContain("Delivery appointment required");
   });
 
   it("validates the durable snapshot against order pricing and expiry", () => {

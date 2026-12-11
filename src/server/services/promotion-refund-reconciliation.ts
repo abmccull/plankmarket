@@ -490,6 +490,7 @@ export async function attemptPendingPromotionRefund(
 
     try {
       let refund;
+      let effectiveRefundAmountCents = refundAmountCents;
       if (promotion.stripeRefundId) {
         refund = await stripe.refunds.retrieve(promotion.stripeRefundId);
       } else {
@@ -500,24 +501,88 @@ export async function attemptPendingPromotionRefund(
           paymentIntent.metadata.type === "promotion" &&
           paymentIntent.metadata.listingId === promotion.listingId &&
           paymentIntent.metadata.sellerId === promotion.sellerId;
-        const creditApplied = Number(paymentIntent.metadata.creditApplied);
+        const creditApplied =
+          paymentIntent.metadata.creditApplied === undefined
+            ? 0
+            : Number(paymentIntent.metadata.creditApplied);
         if (
           !metadataMatches ||
           !Number.isFinite(creditApplied) ||
-          creditApplied !== 0 ||
+          creditApplied < 0 ||
           paymentIntent.currency.toLowerCase() !== "usd" ||
-          paymentIntent.status !== "succeeded" ||
-          paymentIntent.amount_received < refundAmountCents
+          paymentIntent.status !== "succeeded"
         ) {
           throw new PromotionRefundReviewError(
-            "Stored Stripe PaymentIntent cannot safely satisfy the promotion refund; payment identity, credit allocation, status, currency, or amount did not match",
+            "Stored Stripe PaymentIntent cannot safely satisfy the promotion refund; payment identity, credit allocation, status, or currency did not match",
           );
+        }
+
+        if (creditApplied > 0) {
+          const pricePaidCents = Math.round(
+            Number(promotion.pricePaid ?? 0) * 100,
+          );
+          const cashPaidCents = Math.max(
+            0,
+            pricePaidCents - Math.round(creditApplied * 100),
+          );
+          if (
+            promotion.cancelledAt &&
+            promotion.startsAt &&
+            promotion.expiresAt
+          ) {
+            effectiveRefundAmountCents =
+              calculatePromotionCancellationRefundCents({
+                pricePaid: promotion.pricePaid,
+                creditApplied,
+                startsAt: promotion.startsAt,
+                promotionExpiresAt: promotion.expiresAt,
+                cancelledAt: promotion.cancelledAt,
+              });
+          } else if (pricePaidCents > 0) {
+            effectiveRefundAmountCents = Math.min(
+              cashPaidCents,
+              Math.round((refundAmountCents * cashPaidCents) / pricePaidCents),
+            );
+          } else {
+            effectiveRefundAmountCents = Math.min(
+              refundAmountCents,
+              paymentIntent.amount_received,
+            );
+          }
+        }
+
+        if (paymentIntent.amount_received < effectiveRefundAmountCents) {
+          throw new PromotionRefundReviewError(
+            "Stored Stripe PaymentIntent cannot safely satisfy the promotion refund; received amount is below the required cash refund",
+          );
+        }
+
+        if (effectiveRefundAmountCents <= 0) {
+          await tx
+            .update(listingPromotions)
+            .set({
+              paymentStatus: "refunded",
+              refundAmountCents: 0,
+              refundIdempotencyKey: idempotencyKey,
+              refundAttemptCount: attemptCount,
+              refundLastAttemptAt: now,
+              refundNextAttemptAt: null,
+              refundLastError: null,
+              refundedAt: now,
+            })
+            .where(eq(listingPromotions.id, promotion.id));
+          return {
+            promotionId,
+            expired: false,
+            refundStatus: "refunded",
+            refundAmountCents: 0,
+          };
         }
 
         refund = await stripe.refunds.create(
           {
             payment_intent: promotion.stripePaymentIntentId,
-            amount: refundAmountCents,
+            amount: effectiveRefundAmountCents,
             metadata: {
               promotionId: promotion.id,
               listingId: promotion.listingId,
@@ -534,7 +599,7 @@ export async function attemptPendingPromotionRefund(
           : refund.payment_intent?.id;
       if (
         refundPaymentIntent !== promotion.stripePaymentIntentId ||
-        refund.amount !== refundAmountCents
+        refund.amount !== effectiveRefundAmountCents
       ) {
         throw new PromotionRefundReviewError(
           "Stripe refund identity or amount does not match the recorded promotion obligation",
@@ -546,6 +611,7 @@ export async function attemptPendingPromotionRefund(
           .update(listingPromotions)
           .set({
             paymentStatus: "refunded",
+            refundAmountCents: effectiveRefundAmountCents,
             stripeRefundId: refund.id,
             refundIdempotencyKey: idempotencyKey,
             refundAttemptCount: attemptCount,
@@ -559,7 +625,7 @@ export async function attemptPendingPromotionRefund(
           promotionId,
           expired: false,
           refundStatus: "refunded",
-          refundAmountCents,
+          refundAmountCents: effectiveRefundAmountCents,
           stripeRefundId: refund.id,
         };
       }
@@ -576,6 +642,7 @@ export async function attemptPendingPromotionRefund(
           paymentStatus: terminalFailure
             ? "reconciliation_required"
             : "refund_pending",
+          refundAmountCents: effectiveRefundAmountCents,
           stripeRefundId: refund.id,
           refundIdempotencyKey: idempotencyKey,
           refundAttemptCount: attemptCount,
@@ -592,7 +659,7 @@ export async function attemptPendingPromotionRefund(
         refundStatus: terminalFailure
           ? "reconciliation_required"
           : "refund_pending",
-        refundAmountCents,
+        refundAmountCents: effectiveRefundAmountCents,
         stripeRefundId: refund.id,
         error,
       };

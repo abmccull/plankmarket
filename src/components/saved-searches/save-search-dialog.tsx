@@ -37,8 +37,17 @@ export function SaveSearchDialog({
 }: SaveSearchDialogProps) {
   const router = useRouter();
   const [name, setName] = useState(defaultName);
+  const [prevSyncKey, setPrevSyncKey] = useState(`${open}:${defaultName}`);
   const saveSearch = trpc.search.saveSearch.useMutation();
   const badges = getFilterBadges(filters);
+
+  const syncKey = `${open}:${defaultName}`;
+  if (syncKey !== prevSyncKey) {
+    setPrevSyncKey(syncKey);
+    if (open) {
+      setName(defaultName);
+    }
+  }
 
   const handleSave = async () => {
     try {
@@ -69,7 +78,7 @@ export function SaveSearchDialog({
 
   return (
     <Dialog open={open} onOpenChange={onOpenChange}>
-      <DialogContent key={defaultName}>
+      <DialogContent>
         <DialogHeader>
           <DialogTitle>Save Search</DialogTitle>
           <DialogDescription>

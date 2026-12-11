@@ -66,7 +66,7 @@ type DispatchClaim = ReturnType<typeof buildDispatchRequestForOrder> & {
   carrierRate: number;
 };
 
-async function sendPaidOrderNotifications(orderId: string) {
+export async function sendPaidOrderNotifications(orderId: string) {
   const order = await db.query.orders.findFirst({
     where: eq(orders.id, orderId),
     columns: {
@@ -76,6 +76,7 @@ async function sendPaidOrderNotifications(orderId: string) {
       pricePerSqFt: true,
       subtotal: true,
       buyerFee: true,
+      taxAmount: true,
       shippingPrice: true,
       buyerFreightCharge: true,
       sellerFreightContribution: true,
@@ -118,10 +119,14 @@ async function sendPaidOrderNotifications(orderId: string) {
       buyerName: order.buyer.name,
       orderNumber: order.orderNumber,
       listingTitle: order.listing.title,
-      quantity: String(order.quantitySqFt),
+      quantity: `${Number(order.quantitySqFt).toLocaleString("en-US")} sq ft`,
       pricePerSqFt: `$${Number(order.pricePerSqFt).toFixed(2)}`,
       subtotal: `$${Number(order.subtotal).toFixed(2)}`,
       buyerFee: `$${Number(order.buyerFee).toFixed(2)}`,
+      taxAmount:
+        Number(order.taxAmount ?? 0) > 0
+          ? `$${Number(order.taxAmount).toFixed(2)}`
+          : undefined,
       fullFreightCharge: `$${Number(order.shippingPrice ?? 0).toFixed(2)}`,
       buyerFreightCharge: `$${Number(order.buyerFreightCharge).toFixed(2)}`,
       sellerShippingCredit: `$${Number(
@@ -137,7 +142,7 @@ async function sendPaidOrderNotifications(orderId: string) {
       sellerName: order.seller.name,
       orderNumber: order.orderNumber,
       listingTitle: order.listing.title,
-      quantity: String(order.quantitySqFt),
+      quantity: Number(order.quantitySqFt).toLocaleString("en-US"),
       fullFreightCharge: `$${Number(order.shippingPrice ?? 0).toFixed(2)}`,
       buyerFreightCharge: `$${Number(order.buyerFreightCharge).toFixed(2)}`,
       sellerFreightContribution: `$${Number(
@@ -234,6 +239,9 @@ async function reconcilePendingShipment(params: {
         orderStatus: lockedOrder.status,
         inventoryReleasedAt: lockedOrder.inventoryReleasedAt,
         hasOpenDispute: Boolean(openDispute),
+        taxLiability: lockedOrder.taxLiability,
+        taxStatus: lockedOrder.taxStatus,
+        stripeTaxTransactionId: lockedOrder.stripeTaxTransactionId,
       });
       if (ineligibility || lockedShipment.status !== "pending") {
         throw new ShippingBookingReviewError(
@@ -367,6 +375,9 @@ async function claimShipmentDispatch(params: {
       orderStatus: lockedOrder.status,
       inventoryReleasedAt: lockedOrder.inventoryReleasedAt,
       hasOpenDispute: Boolean(openDispute),
+      taxLiability: lockedOrder.taxLiability,
+      taxStatus: lockedOrder.taxStatus,
+      stripeTaxTransactionId: lockedOrder.stripeTaxTransactionId,
     });
     if (ineligibility) {
       throw new ShippingBookingReviewError(
@@ -465,6 +476,9 @@ async function finalizeDispatchedShipment(params: {
       orderStatus: lockedOrder.status,
       inventoryReleasedAt: lockedOrder.inventoryReleasedAt,
       hasOpenDispute: Boolean(openDispute),
+      taxLiability: lockedOrder.taxLiability,
+      taxStatus: lockedOrder.taxStatus,
+      stripeTaxTransactionId: lockedOrder.stripeTaxTransactionId,
     });
     if (ineligibility) {
       return {
@@ -685,6 +699,9 @@ export async function dispatchShipmentForOrder(orderId: string) {
     orderStatus: order.status,
     inventoryReleasedAt: order.inventoryReleasedAt,
     hasOpenDispute: Boolean(existingOpenDispute),
+    taxLiability: order.taxLiability,
+    taxStatus: order.taxStatus,
+    stripeTaxTransactionId: order.stripeTaxTransactionId,
   });
   if (initialIneligibility) {
     return {

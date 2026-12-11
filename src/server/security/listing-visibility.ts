@@ -1,5 +1,5 @@
 import { TRPCError } from "@trpc/server";
-import { and, eq, gte, isNotNull, or, sql } from "drizzle-orm";
+import { and, eq, gt, gte, isNotNull, isNull, or, sql } from "drizzle-orm";
 import { isListingVisibleToBuyers } from "@/lib/listing-freshness";
 import {
   normalizeUsStateCode,
@@ -149,15 +149,26 @@ export function listingTerritoryVisibleWhere(
   return unrestricted;
 }
 
+export { isListingVisibleToBuyers };
+
 export function publicActiveListingWhere(
   now = new Date(),
   viewer?: ListingVisibilityViewer,
 ) {
   return and(
     eq(listings.status, "active"),
+    gt(listings.totalSqFt, 0),
+    or(isNull(listings.expiresAt), gt(listings.expiresAt, now)),
     isNotNull(listings.lastConfirmedAt),
     isNotNull(listings.confirmationDueAt),
     gte(listings.confirmationDueAt, now),
+    sql`EXISTS (
+      SELECT 1
+      FROM public.users u
+      WHERE u.id = ${listings.sellerId}
+        AND u.active = true
+        AND u.verification_status = 'verified'
+    )`,
     listingTerritoryVisibleWhere(viewer),
   );
 }
@@ -166,6 +177,12 @@ type BuyerVisibleListing = {
   status?: string | null;
   lastConfirmedAt?: Date | string | null;
   confirmationDueAt?: Date | string | null;
+  expiresAt?: Date | string | null;
+  totalSqFt?: number | null;
+  seller?: {
+    active?: boolean | null;
+    verificationStatus?: string | null;
+  } | null;
 };
 
 export function assertListingVisibleToBuyer<T extends BuyerVisibleListing>(

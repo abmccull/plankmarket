@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import BuyerDashboardPage from "../page";
 
 const ordersRefetch = vi.fn();
+const offersRefetch = vi.fn();
 const watchlistRefetch = vi.fn();
 const savedSearchesRefetch = vi.fn();
 const recommendedRefetch = vi.fn();
@@ -20,6 +21,7 @@ type QueryState<T> = {
 
 let buyerQueries: {
   orders: QueryState<{ total: number; items: never[] }>;
+  offers: QueryState<{ total: number; offers: never[] }>;
   watchlist: QueryState<{ total: number; items: never[] }>;
   savedSearches: QueryState<Array<{ id: string }>>;
   recommended: QueryState<{ items: never[]; prefsIncomplete: boolean; limitation?: string }>;
@@ -32,6 +34,13 @@ let buyerQueries: {
     isError: false,
     isFetching: false,
     refetch: ordersRefetch,
+  },
+  offers: {
+    data: { total: 0, offers: [] },
+    isLoading: false,
+    isError: false,
+    isFetching: false,
+    refetch: offersRefetch,
   },
   watchlist: {
     data: { total: 1, items: [] },
@@ -103,6 +112,9 @@ vi.mock("@/lib/trpc/client", () => ({
     order: {
       getMyOrders: { useQuery: () => buyerQueries.orders },
     },
+    offer: {
+      getMyOffers: { useQuery: () => buyerQueries.offers },
+    },
     watchlist: {
       getMyWatchlist: { useQuery: () => buyerQueries.watchlist },
     },
@@ -131,6 +143,13 @@ describe("BuyerDashboardPage", () => {
         isError: false,
         isFetching: false,
         refetch: ordersRefetch,
+      },
+      offers: {
+        data: { total: 0, offers: [] },
+        isLoading: false,
+        isError: false,
+        isFetching: false,
+        refetch: offersRefetch,
       },
       watchlist: {
         data: { total: 1, items: [] },

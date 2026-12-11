@@ -31,6 +31,8 @@ export const stripeWebhookEvents = pgTable(
     }),
     completedAt: timestamp("completed_at", { withTimezone: true }),
     lastError: text("last_error"),
+    nextRetryAt: timestamp("next_retry_at", { withTimezone: true }),
+    deadLetteredAt: timestamp("dead_lettered_at", { withTimezone: true }),
   },
   (table) => [
     index("stripe_webhook_events_status_started_idx").on(
@@ -39,6 +41,12 @@ export const stripeWebhookEvents = pgTable(
     ),
     index("stripe_webhook_events_pending_received_idx").on(
       table.status,
+      table.receivedAt,
+      table.id,
+    ),
+    index("stripe_webhook_events_retry_due_idx").on(
+      table.status,
+      table.nextRetryAt,
       table.receivedAt,
       table.id,
     ),

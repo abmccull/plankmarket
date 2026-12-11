@@ -12,7 +12,7 @@ import {
 } from "recharts";
 
 interface BarChartProps {
-  data: Array<{ name: string; value: number; color?: string }>;
+  data: Array<{ id?: string; name: string; value: number; color?: string }>;
   color?: string;
   height?: number;
   layout?: "horizontal" | "vertical";
@@ -77,7 +77,10 @@ export function BarChart({
             onClick={(entry) => onBarClick?.(String(entry?.name ?? ""))}
           >
             {data.map((entry, i) => (
-              <Cell key={entry.name} fill={entry.color ?? color ?? COLORS[i % COLORS.length]} />
+              <Cell
+                key={entry.id ?? `${entry.name}-${i}`}
+                fill={entry.color ?? color ?? COLORS[i % COLORS.length]}
+              />
             ))}
           </Bar>
         </RechartsBarChart>
@@ -107,7 +110,10 @@ export function BarChart({
           onClick={(entry) => onBarClick?.(String(entry?.name ?? ""))}
         >
           {data.map((entry, i) => (
-            <Cell key={entry.name} fill={entry.color ?? color ?? COLORS[i % COLORS.length]} />
+            <Cell
+              key={entry.id ?? `${entry.name}-${i}`}
+              fill={entry.color ?? color ?? COLORS[i % COLORS.length]}
+            />
           ))}
         </Bar>
       </RechartsBarChart>

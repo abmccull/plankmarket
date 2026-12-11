@@ -111,4 +111,27 @@ describe("calculatePromotionCancellationRefundCents", () => {
       }),
     ).toBe(0);
   });
+
+  it("prorates partial-credit promotion refunds against actual cash paid", () => {
+    expect(
+      calculatePromotionCancellationRefundCents({
+        pricePaid: 100,
+        creditApplied: 40,
+        startsAt: "2026-01-01T00:00:00.000Z",
+        promotionExpiresAt: "2026-01-11T00:00:00.000Z",
+        cancelledAt: "2026-01-06T00:00:00.000Z",
+      }),
+    ).toBe(3000);
+    expect(
+      calculateProratedPromotionRefundCents({
+        pricePaid: 100,
+        creditApplied: 40,
+        startsAt: "2026-01-01T00:00:00.000Z",
+        promotionExpiresAt: "2026-01-11T00:00:00.000Z",
+        listingStatus: "sold",
+        listingExpiresAt: null,
+        listingSoldAt: "2026-01-06T00:00:00.000Z",
+      }),
+    ).toBe(3000);
+  });
 });

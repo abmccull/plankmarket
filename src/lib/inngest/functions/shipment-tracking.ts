@@ -13,7 +13,7 @@ import {
 import { inngest } from "../client";
 import { PLANKMARKET_EVENTS } from "../events";
 import { db } from "@/server/db";
-import { shipments, orders } from "@/server/db/schema";
+import { disputes, shipments, orders } from "@/server/db/schema";
 import { priority1 } from "@/server/services/priority1";
 import {
   Priority1ShipmentMatchError,
@@ -21,6 +21,7 @@ import {
 } from "@/server/services/priority1-selection";
 import { openReconciliationCase } from "@/server/services/reconciliation-cases";
 import {
+  getOrderDispatchIneligibilityReason,
   getShipmentIdentifier,
   mapPriority1ShipmentStatus,
   mergeTrackingEvents,
@@ -32,9 +33,11 @@ import {
   fetchPriority1PalletLabelUrl,
   shipmentDocumentIdentifiersFrom,
 } from "@/server/services/shipment-documents";
+import { sendPaidOrderNotifications } from "./shipment-dispatch";
 
 const TRACKING_BATCH_SIZE = 20;
 const TRACKING_CONCURRENCY = 4;
+const DELIVERED_BACKFILL_WINDOW_MS = 14 * 24 * 60 * 60 * 1000;
 const TERMINAL_ORDER_STATUSES = ["cancelled", "refunded"] as const;
 
 interface ShipmentTrackingPageEvent {
@@ -47,11 +50,14 @@ interface ShipmentTrackingPageEvent {
 
 type ActiveShipment = Awaited<ReturnType<typeof loadActiveShipments>>[number];
 
-function buildTrackingCursorWhere(input: {
+export function buildTrackingCursorWhere(input: {
   scanStartedAt: Date;
   afterUpdatedAt?: Date;
   afterShipmentId?: string;
 }) {
+  const deliveredCutoff = new Date(
+    input.scanStartedAt.getTime() - DELIVERED_BACKFILL_WINDOW_MS,
+  );
   const baseWhere = and(
     or(
       inArray(shipments.status, [
@@ -59,8 +65,28 @@ function buildTrackingCursorWhere(input: {
         "in_transit",
         "out_for_delivery",
         "exception",
-        "delivered",
       ]),
+      and(
+        eq(shipments.status, "delivered"),
+        or(
+          and(
+            or(
+              isNull(shipments.deliveryReceiptUrl),
+              isNull(shipments.bolUrl),
+            ),
+            or(
+              isNull(shipments.deliveredAt),
+              gt(shipments.deliveredAt, deliveredCutoff),
+            ),
+          ),
+          sql`EXISTS (
+            SELECT 1
+            FROM public.orders o
+            WHERE o.id = ${shipments.orderId}
+              AND o.status NOT IN ('delivered', 'cancelled', 'refunded')
+          )`,
+        ),
+      ),
       and(
         eq(shipments.status, "pending"),
         sql`${shipments.dispatchAttemptedAt} is not null`,
@@ -103,6 +129,12 @@ async function loadActiveShipments(input: {
           id: true,
           orderNumber: true,
           status: true,
+          paymentStatus: true,
+          escrowStatus: true,
+          inventoryReleasedAt: true,
+          taxLiability: true,
+          taxStatus: true,
+          stripeTaxTransactionId: true,
           shippedAt: true,
           deliveredAt: true,
           trackingNumber: true,
@@ -137,7 +169,58 @@ async function processShipment(shipment: ActiveShipment) {
   const terminalOrder = TERMINAL_ORDER_STATUSES.includes(
     shipment.order.status as (typeof TERMINAL_ORDER_STATUSES)[number],
   );
-  const deliveredAt = statusUpdate.deliveredAt ?? new Date();
+  const wasPending = shipment.status === "pending";
+
+  if (wasPending) {
+    const openDispute =
+      db.query?.disputes?.findFirst
+        ? await db.query.disputes.findFirst({
+            where: and(
+              eq(disputes.orderId, shipment.orderId),
+              inArray(disputes.status, ["open", "under_review"]),
+            ),
+            columns: { id: true },
+          })
+        : null;
+    const ineligibility = getOrderDispatchIneligibilityReason({
+      paymentStatus: shipment.order.paymentStatus ?? null,
+      escrowStatus: shipment.order.escrowStatus ?? "none",
+      orderStatus: shipment.order.status,
+      inventoryReleasedAt: shipment.order.inventoryReleasedAt ?? null,
+      hasOpenDispute: Boolean(openDispute),
+      taxLiability: shipment.order.taxLiability,
+      taxStatus: shipment.order.taxStatus,
+      stripeTaxTransactionId: shipment.order.stripeTaxTransactionId,
+    });
+    if (ineligibility) {
+      if (statusUpdate.mappedStatus !== "cancelled") {
+        await openReconciliationCase(db, {
+          caseKey: `shipment-pending-ineligible:${shipment.orderId}`,
+          type: "shipment_ambiguity",
+          source: "priority1",
+          severity: "high",
+          title: "Pending shipment reconciled on ineligible order",
+          summary: `Priority1 returned shipment ${providerShipment.id} while local order is ineligible for dispatch: ${ineligibility}`,
+          orderId: shipment.orderId,
+          externalReference:
+            shipment.priority1ShipmentId ?? String(providerShipment.id),
+          details: {
+            shipmentId: shipment.id,
+            orderNumber: shipment.order.orderNumber,
+            ineligibility,
+            providerStatus: providerShipment.status,
+          },
+        });
+      }
+      return { updated: false, delivered: 0 };
+    }
+  }
+
+  const deliveredAt =
+    statusUpdate.deliveredAt ??
+    shipment.deliveredAt ??
+    shipment.order.deliveredAt ??
+    new Date();
   const needsPickupEvent = shouldEmitProviderPickupEvent({
     statusUpdate,
     orderStatus: shipment.order.status,
@@ -256,36 +339,36 @@ async function processShipment(shipment: ActiveShipment) {
   const [persistedShipment] = await db
     .update(shipments)
     .set({
-    status: statusUpdate.mappedStatus,
-    trackingEvents: mergedTrackingEvents,
-    carrierScac: providerShipment.carrierCode || shipment.carrierScac,
-    carrierName: providerShipment.carrierName || shipment.carrierName,
-    priority1ShipmentId:
-      shipment.priority1ShipmentId ?? String(providerShipment.id),
-    proNumber: proNumber ?? shipment.proNumber,
-    bolNumber: bolNumber ?? shipment.bolNumber,
-    isDryRun: providerDryRun,
-    bolUrl,
-    labelUrl,
-    deliveryReceiptUrl,
-    deliveredAt: statusUpdate.delivered
-      ? deliveredAt
-      : shipment.deliveredAt,
-    lastError:
-      statusUpdate.mappedStatus === "cancelled"
-        ? "Priority1 shipment is cancelled; order requires reconciliation"
-        : documentError
-          ? documentError
-          : permanentDocFailure
-            ? `Permanent document recovery failure: ${permanentDocFailure}`
-            : !bolUrl && bolBackfillFailed
-              ? "BOL document not yet available from Priority1"
-              : !labelUrl && labelBackfillFailed
-                ? "Pallet labels not yet available from Priority1"
-                : bolUrl && labelUrl
-                  ? null
-                  : shipment.lastError,
-    updatedAt: new Date(),
+      status: statusUpdate.mappedStatus,
+      trackingEvents: mergedTrackingEvents,
+      carrierScac: providerShipment.carrierCode || shipment.carrierScac,
+      carrierName: providerShipment.carrierName || shipment.carrierName,
+      priority1ShipmentId:
+        shipment.priority1ShipmentId ?? String(providerShipment.id),
+      proNumber: proNumber ?? shipment.proNumber,
+      bolNumber: bolNumber ?? shipment.bolNumber,
+      isDryRun: providerDryRun,
+      bolUrl,
+      labelUrl,
+      deliveryReceiptUrl,
+      deliveredAt: statusUpdate.delivered
+        ? deliveredAt
+        : shipment.deliveredAt,
+      lastError:
+        statusUpdate.mappedStatus === "cancelled"
+          ? "Priority1 shipment is cancelled; order requires reconciliation"
+          : documentError
+            ? documentError
+            : permanentDocFailure
+              ? `Permanent document recovery failure: ${permanentDocFailure}`
+              : !bolUrl && bolBackfillFailed
+                ? "BOL document not yet available from Priority1"
+                : !labelUrl && labelBackfillFailed
+                  ? "Pallet labels not yet available from Priority1"
+                  : bolUrl && labelUrl
+                    ? null
+                    : shipment.lastError,
+      updatedAt: new Date(),
     })
     .where(
       and(
@@ -339,6 +422,25 @@ async function processShipment(shipment: ActiveShipment) {
       .where(eq(orders.id, shipment.orderId));
   }
 
+  if (
+    wasPending &&
+    statusUpdate.mappedStatus !== "pending" &&
+    statusUpdate.mappedStatus !== "cancelled"
+  ) {
+    try {
+      await sendPaidOrderNotifications(shipment.orderId);
+    } catch (notificationError) {
+      console.error("Failed to send paid order notifications after tracking reconciliation", {
+        orderId: shipment.orderId,
+        shipmentId: shipment.id,
+        error:
+          notificationError instanceof Error
+            ? notificationError.message
+            : "UnknownError",
+      });
+    }
+  }
+
   if (needsPickupEvent) {
     if (!statusUpdate.pickupConfirmedAt) {
       throw new Error(
@@ -376,7 +478,7 @@ async function processShipment(shipment: ActiveShipment) {
         shippedAt:
           shipment.order.shippedAt ?? statusUpdate.pickupConfirmedAt,
         deliveredAt: statusUpdate.delivered
-          ? deliveredAt
+          ? (shipment.order.deliveredAt ?? deliveredAt)
           : shipment.order.deliveredAt,
         updatedAt: new Date(),
       })

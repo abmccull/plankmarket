@@ -3,7 +3,7 @@ import {
   createTRPCRouter,
   protectedProcedure,
   strictProtectedProcedure,
-  strictBuyerProcedure,
+  strictVerifiedBuyerProcedure,
 } from "../trpc";
 import {
   getShippingQuotesSchema,
@@ -22,10 +22,12 @@ import {
   captureCommercialPolicy,
 } from "@/lib/commercial-policy";
 import { resolveSellingTerritoryEligibility } from "@/lib/selling-territory";
-import { assertListingVisibleToBuyer } from "@/server/security/listing-visibility";
+import { assertListingVisibleToViewer } from "@/server/security/listing-visibility";
 import {
+  computeFreightTotalWeight,
   computePalletsNeeded,
   formatPriority1Date,
+  formatPriority1DateValue,
   getNextBusinessDay,
   getShippingBookingSnapshotKeyByToken,
   getShippingQuoteTokenKey,
@@ -70,7 +72,7 @@ function territoryFailureMessage(
 
 export const shippingRouter = createTRPCRouter({
   // Get shipping quotes for a listing
-  getQuotes: strictBuyerProcedure
+  getQuotes: strictVerifiedBuyerProcedure
     .input(getShippingQuotesSchema)
     .query(async ({ ctx, input }) => {
       const listing = await ctx.db.query.listings.findFirst({
@@ -82,6 +84,8 @@ export const shippingRouter = createTRPCRouter({
               name: true,
               email: true,
               phone: true,
+              active: true,
+              verificationStatus: true,
               businessName: true,
               businessAddress: true,
               businessCity: true,
@@ -92,7 +96,6 @@ export const shippingRouter = createTRPCRouter({
         },
       });
 
-      // Verify listing exists and is active
       if (!listing) {
         throw new TRPCError({
           code: "NOT_FOUND",
@@ -100,14 +103,16 @@ export const shippingRouter = createTRPCRouter({
         });
       }
 
+      // Enforce visibility and territory eligibility before validating destination
+      // so unauthorized buyers cannot probe hidden territory rules.
+      assertListingVisibleToViewer(listing, ctx.user);
+
       if (listing.status !== "active") {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "Listing is not available for purchase",
         });
       }
-
-      assertListingVisibleToBuyer(listing);
 
       let destinationState: string;
       try {
@@ -201,7 +206,21 @@ export const shippingRouter = createTRPCRouter({
       const pickupDateISO = pickupDate.toISOString();
       const pickupDateKey = formatPriority1Date(pickupDate);
       const nmfc = parseNmfcCode(nmfcCode);
+      const nmfcFields = nmfc
+        ? {
+            nmfcItemCode: nmfc.nmfcItemCode,
+            ...(nmfc.nmfcSubCode ? { nmfcSubCode: nmfc.nmfcSubCode } : {}),
+          }
+        : {};
       const piecesPerPallet = Math.max(1, Math.floor(Number(boxesPerPallet) || 1));
+      const totalPieces = piecesPerPallet * palletsNeeded;
+      const totalWeight = computeFreightTotalWeight({
+        quantitySqFt: input.quantitySqFt,
+        sqFtPerBox,
+        boxesPerPallet,
+        palletWeight,
+        palletsNeeded,
+      });
       const accessorialCodes = resolveFreightAccessorialCodes({
         liftgateDelivery: input.liftgateDelivery,
         residentialDelivery: input.residentialDelivery,
@@ -214,8 +233,8 @@ export const shippingRouter = createTRPCRouter({
         freightClass: freightClass ?? "125",
         packagingType: "Pallet",
         units: palletsNeeded,
-        pieces: piecesPerPallet,
-        totalWeight: palletWeight * palletsNeeded,
+        pieces: totalPieces,
+        totalWeight,
         length: palletLength,
         width: palletWidth,
         height: palletHeight,
@@ -224,7 +243,7 @@ export const shippingRouter = createTRPCRouter({
         isHazardous: false,
         isUsed: listingConditionIsUsed(listing.condition),
         isMachinery: false,
-        ...(nmfc ?? {}),
+        ...nmfcFields,
       };
       const providerMode: ShippingRateCacheProviderMode =
         priority1.isDryRun() ? "dry_run" : "live";
@@ -367,8 +386,8 @@ export const shippingRouter = createTRPCRouter({
               freightClass,
               packagingType: "Pallet",
               units: palletsNeeded,
-              pieces: piecesPerPallet,
-              totalWeight: palletWeight * palletsNeeded,
+              pieces: totalPieces,
+              totalWeight,
               length: palletLength,
               width: palletWidth,
               height: palletHeight,
@@ -376,7 +395,7 @@ export const shippingRouter = createTRPCRouter({
               isStackable: false,
               isHazardous: false,
               isUsed: listingConditionIsUsed(listing.condition),
-              ...(nmfc ?? {}),
+              ...nmfcFields,
             },
           ],
           pickupWindow: {
@@ -385,7 +404,7 @@ export const shippingRouter = createTRPCRouter({
             endTime: pickupOrigin.pickupEnd,
           },
           deliveryWindow: {
-            date: formatPriority1Date(estimatedDeliveryDate),
+            date: formatPriority1DateValue(estimatedDeliveryDate),
             startTime: "08:00",
             endTime: "17:00",
           },

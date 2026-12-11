@@ -23,10 +23,17 @@ const {
 
 function configureSelect(rows: Array<Record<string, unknown>>) {
   mocks.selected = rows;
+  const normalizedRows = rows.map((row) => ({
+    sellerActive: true,
+    sellerVerificationStatus: "verified",
+    ...row,
+  }));
   mocks.select.mockReturnValue({
     from: vi.fn().mockReturnValue({
-      where: vi.fn().mockReturnValue({
-        limit: vi.fn().mockResolvedValue(rows),
+      innerJoin: vi.fn().mockReturnValue({
+        where: vi.fn().mockReturnValue({
+          limit: vi.fn().mockResolvedValue(normalizedRows),
+        }),
       }),
     }),
   });
@@ -66,6 +73,53 @@ describe("inventory request authentication", () => {
     });
     expect(JSON.stringify(result)).not.toContain(key.hash);
     expect(JSON.stringify(result)).not.toContain(key.plaintext);
+  });
+
+  it("rejects bearer access when the owning seller is suspended or unverified", async () => {
+    const key = generateInventoryApiKey();
+    configureSelect([
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        sellerId: "22222222-2222-4222-8222-222222222222",
+        authMode: "bearer",
+        status: "active",
+        keyRotatedAt,
+        sellerActive: false,
+        sellerVerificationStatus: "verified",
+      },
+    ]);
+    await expect(
+      authenticateInventoryRequest({
+        headers: new Headers({ authorization: `Bearer ${key.plaintext}` }),
+        rawBody: new Uint8Array(),
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 403,
+      code: "SOURCE_DISABLED",
+    });
+
+    configureSelect([
+      {
+        id: "11111111-1111-4111-8111-111111111111",
+        sellerId: "22222222-2222-4222-8222-222222222222",
+        authMode: "bearer",
+        status: "active",
+        keyRotatedAt,
+        sellerActive: true,
+        sellerVerificationStatus: "unverified",
+      },
+    ]);
+    await expect(
+      authenticateInventoryRequest({
+        headers: new Headers({ authorization: `Bearer ${key.plaintext}` }),
+        rawBody: new Uint8Array(),
+      }),
+    ).resolves.toEqual({
+      ok: false,
+      status: 403,
+      code: "SOURCE_DISABLED",
+    });
   });
 
   it("rejects bearer access when the source requires signed requests", async () => {

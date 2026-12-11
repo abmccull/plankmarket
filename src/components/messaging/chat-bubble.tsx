@@ -13,6 +13,7 @@ interface ChatBubbleProps {
 export function ChatBubble({
   message,
   senderName,
+  senderAvatar,
   timestamp,
   isCurrentUser,
   showSenderInfo = true,
@@ -20,24 +21,34 @@ export function ChatBubble({
   return (
     <div
       className={cn(
-        "flex gap-2 mb-4",
-        isCurrentUser ? "flex-row-reverse" : "flex-row"
+        "flex gap-2",
+        showSenderInfo ? "mt-3 mb-2" : "mb-2",
+        isCurrentUser ? "flex-row-reverse" : "flex-row",
       )}
     >
-      {/* Avatar */}
-      {showSenderInfo && (
-        <div className="flex-shrink-0">
-          <div className="h-8 w-8 rounded-full bg-gradient-to-br from-primary to-secondary flex items-center justify-center text-white text-xs font-semibold">
-            {senderName.charAt(0).toUpperCase()}
-          </div>
-        </div>
-      )}
+      {/* Avatar column — preserve width on consecutive bubbles for clean alignment */}
+      <div className="w-8 shrink-0" aria-hidden="true">
+        {showSenderInfo ? (
+          senderAvatar ? (
+            // eslint-disable-next-line @next/next/no-img-element
+            <img
+              src={senderAvatar}
+              alt=""
+              className="h-8 w-8 rounded-full object-cover"
+            />
+          ) : (
+            <div className="h-8 w-8 rounded-full bg-gradient-to-br from-primary to-secondary flex items-center justify-center text-white text-xs font-semibold">
+              {senderName.charAt(0).toUpperCase()}
+            </div>
+          )
+        ) : null}
+      </div>
 
       {/* Message bubble */}
       <div
         className={cn(
           "flex flex-col max-w-[85%] sm:max-w-[70%]",
-          isCurrentUser ? "items-end" : "items-start"
+          isCurrentUser ? "items-end" : "items-start",
         )}
       >
         {showSenderInfo && (
@@ -50,7 +61,7 @@ export function ChatBubble({
             "rounded-2xl px-4 py-2.5 text-sm break-words",
             isCurrentUser
               ? "bg-primary text-primary-foreground rounded-tr-sm"
-              : "bg-muted text-foreground rounded-tl-sm"
+              : "bg-muted text-foreground rounded-tl-sm",
           )}
         >
           <p className="whitespace-pre-wrap">{message}</p>
@@ -62,3 +73,4 @@ export function ChatBubble({
     </div>
   );
 }
+

@@ -1,7 +1,11 @@
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 import {
   calculateInventoryAfterRelease,
   calculateInventoryAfterReservation,
+  calculatePalletsAfterRelease,
+  calculatePalletsAfterReservation,
+  releaseReservedInventory,
+  resolveListingMinimumOrderQuantitySqFt,
 } from "../inventory-reservation";
 
 describe("calculateInventoryAfterReservation", () => {
@@ -81,5 +85,112 @@ describe("calculateInventoryAfterRelease", () => {
       }),
     ).toBe(1_000);
   });
+});
 
+describe("M-5 residual MOQ, proportional pallets, and expired release", () => {
+  it("allows purchasing the entire remaining lot when 0 < totalSqFt < moq", () => {
+    expect(
+      resolveListingMinimumOrderQuantitySqFt({
+        moq: 500,
+        moqUnit: "sqft",
+        sqFtPerBox: 20,
+        boxesPerPallet: 30,
+        totalSqFt: 300,
+      }),
+    ).toBe(300);
+
+    expect(
+      resolveListingMinimumOrderQuantitySqFt({
+        moq: 500,
+        moqUnit: "sqft",
+        sqFtPerBox: 20,
+        boxesPerPallet: 30,
+        totalSqFt: 1_200,
+      }),
+    ).toBe(500);
+  });
+
+  it("updates totalPallets proportionally on reserve and release, preserving >= 1 when remaining > 0", () => {
+    expect(
+      calculatePalletsAfterReservation({
+        currentPallets: 10,
+        availableQuantity: 1_000,
+        remainingQuantity: 400,
+      }),
+    ).toBe(4);
+    expect(
+      calculatePalletsAfterReservation({
+        currentPallets: 10,
+        availableQuantity: 1_000,
+        remainingQuantity: 20,
+      }),
+    ).toBe(1);
+    expect(
+      calculatePalletsAfterReservation({
+        currentPallets: 10,
+        availableQuantity: 1_000,
+        remainingQuantity: 0,
+      }),
+    ).toBe(0);
+    expect(
+      calculatePalletsAfterRelease({
+        currentPallets: 4,
+        availableQuantity: 400,
+        restoredQuantity: 1_000,
+        listingStatus: "active",
+      }),
+    ).toBe(10);
+  });
+
+  it("marks a sold listing expired instead of active when releasing after expiresAt", async () => {
+    const listingUpdates: Array<Record<string, unknown>> = [];
+    const tx = {
+      select: vi.fn(() => ({
+        from: vi.fn(() => ({
+          innerJoin: vi.fn(() => ({
+            for: vi.fn().mockResolvedValue([
+              {
+                orderId: "order-1",
+                listingId: "listing-1",
+                quantitySqFt: 1_000,
+                orderStatus: "cancelled",
+                orderNotes: null,
+                inventoryReleasedAt: null,
+                shippingBookingSnapshot: null,
+                listingTotalSqFt: 0,
+                listingStatus: "sold",
+                listingTotalPallets: 0,
+                listingSqFtPerBox: 20,
+                listingBoxesPerPallet: 25,
+                listingExpiresAt: new Date("2020-01-01T00:00:00.000Z"),
+              },
+            ]),
+          })),
+        })),
+      })),
+      update: vi.fn(() => ({
+        set: vi.fn((values: Record<string, unknown>) => {
+          listingUpdates.push(values);
+          return {
+            where: vi.fn().mockResolvedValue([]),
+          };
+        }),
+      })),
+    };
+
+    const result = await releaseReservedInventory({
+      db: tx as never,
+      orderId: "order-1",
+      reason: "order_expired",
+    });
+
+    expect(result.released).toBe(true);
+    expect(listingUpdates[0]).toEqual(
+      expect.objectContaining({
+        totalSqFt: 1_000,
+        totalPallets: 2,
+        status: "expired",
+      }),
+    );
+  });
 });

@@ -1,6 +1,7 @@
 "use client";
 
-import { useState } from "react";
+import Link from "next/link";
+import { useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { DataTable, DataTableColumnHeader } from "@/components/admin/data-table";
 import { Button } from "@/components/ui/button";
@@ -28,6 +29,7 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
+import { QueryErrorState, StatePanelLoading } from "@/components/ui/state-panel";
 import { toast } from "sonner";
 import {
   Loader2,
@@ -48,7 +50,7 @@ import {
   DropdownMenuTrigger,
 } from "@/components/ui/dropdown-menu";
 
-interface Promotion {
+interface PromotionRow {
   id: string;
   tier: "spotlight" | "featured" | "premium";
   durationDays: number;
@@ -71,35 +73,64 @@ interface Promotion {
   };
 }
 
-const TIER_BADGES: Record<string, { label: string; variant: "default" | "secondary" | "outline" }> = {
+const TIER_BADGES: Record<
+  string,
+  { label: string; variant: "default" | "secondary" | "outline" }
+> = {
   spotlight: { label: "Spotlight", variant: "outline" },
   featured: { label: "Featured", variant: "secondary" },
   premium: { label: "Premium", variant: "default" },
 };
 
+function estimateProRataRefund(promo: PromotionRow | null): {
+  refundDollars: number;
+  remainingPercent: number;
+} {
+  if (!promo || promo.paymentStatus !== "succeeded" || promo.pricePaid <= 0) {
+    return { refundDollars: 0, remainingPercent: 0 };
+  }
+  const nowMs = Date.now();
+  const startMs = new Date(promo.startsAt).getTime();
+  const endMs = new Date(promo.expiresAt).getTime();
+  const totalMs = Math.max(1, endMs - startMs);
+  const remainingMs = Math.max(0, Math.min(totalMs, endMs - nowMs));
+  const fraction = remainingMs / totalMs;
+  const refundCents = Math.round(promo.pricePaid * 100 * fraction);
+  return {
+    refundDollars: refundCents / 100,
+    remainingPercent: Math.round(fraction * 100),
+  };
+}
+
 export default function AdminPromotionsPage() {
   const [tierFilter, setTierFilter] = useState<string>("all");
   const [activeOnly, setActiveOnly] = useState(false);
+  const [page, setPage] = useState(1);
+  const limit = 25;
 
-  const { data, isLoading } = trpc.promotion.adminGetAll.useQuery({
-    tier: tierFilter !== "all" ? (tierFilter as "spotlight" | "featured" | "premium") : undefined,
+  const promotionsQuery = trpc.promotion.adminGetAll.useQuery({
+    tier:
+      tierFilter !== "all"
+        ? (tierFilter as "spotlight" | "featured" | "premium")
+        : undefined,
     activeOnly,
-    page: 1,
-    limit: 50,
+    page,
+    limit,
   });
   const utils = trpc.useUtils();
 
   const [cancelDialogOpen, setCancelDialogOpen] = useState(false);
-  const [selectedPromotion, setSelectedPromotion] = useState<Promotion | null>(null);
+  const [selectedPromotion, setSelectedPromotion] =
+    useState<PromotionRow | null>(null);
 
   const cancelMutation = trpc.promotion.adminCancel.useMutation({
     onSuccess: (result) => {
       toast.success(
         result.refundAmountDollars > 0
           ? `Promotion cancelled. Refund: ${formatCurrency(result.refundAmountDollars)}`
-          : "Promotion cancelled"
+          : "Promotion cancelled",
       );
-      utils.promotion.adminGetAll.invalidate();
+      void utils.promotion.adminGetAll.invalidate();
       setCancelDialogOpen(false);
     },
     onError: (err) => {
@@ -107,22 +138,34 @@ export default function AdminPromotionsPage() {
     },
   });
 
+  const data = promotionsQuery.data;
   const stats = data?.stats;
+  const refundPreview = useMemo(
+    () => estimateProRataRefund(selectedPromotion),
+    [selectedPromotion],
+  );
 
-  const columns: ColumnDef<Promotion>[] = [
+  const columns: ColumnDef<PromotionRow>[] = [
     {
-      accessorKey: "listing",
+      id: "listingTitle",
+      accessorFn: (row) => row.listing.title,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Listing" />
       ),
       cell: ({ row }) => (
-        <div className="max-w-[200px] truncate">
+        <Link
+          href={`/listings/${row.original.listing.id}`}
+          target="_blank"
+          rel="noopener noreferrer"
+          className="block max-w-[220px] truncate text-primary hover:underline"
+        >
           {row.original.listing.title}
-        </div>
+        </Link>
       ),
     },
     {
-      accessorKey: "seller",
+      id: "seller",
+      accessorFn: (row) => row.seller.businessName || row.seller.name,
       header: "Seller",
       cell: ({ row }) =>
         row.original.seller.businessName || row.original.seller.name,
@@ -185,8 +228,10 @@ export default function AdminPromotionsPage() {
       cell: ({ row }) => {
         const status = row.original.paymentStatus;
         if (status === "succeeded") return <Badge variant="success">Paid</Badge>;
-        if (status === "refunded") return <Badge variant="secondary">Refunded</Badge>;
-        if (status === "pending") return <Badge variant="outline">Pending</Badge>;
+        if (status === "refunded")
+          return <Badge variant="secondary">Refunded</Badge>;
+        if (status === "pending")
+          return <Badge variant="outline">Pending</Badge>;
         return <Badge variant="outline">{status}</Badge>;
       },
     },
@@ -198,8 +243,13 @@ export default function AdminPromotionsPage() {
         return (
           <DropdownMenu>
             <DropdownMenuTrigger asChild>
-              <Button variant="ghost" size="icon" className="h-8 w-8">
-                <MoreHorizontal className="h-4 w-4" />
+              <Button
+                variant="ghost"
+                size="icon"
+                className="h-8 w-8"
+                aria-label={`Actions for promotion on ${row.original.listing.title}`}
+              >
+                <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
               </Button>
             </DropdownMenuTrigger>
             <DropdownMenuContent align="end">
@@ -299,10 +349,16 @@ export default function AdminPromotionsPage() {
       )}
 
       {/* Filters */}
-      <div className="flex items-center gap-4">
+      <div className="flex flex-wrap items-center gap-4">
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium">Tier:</span>
-          <Select value={tierFilter} onValueChange={setTierFilter}>
+          <Select
+            value={tierFilter}
+            onValueChange={(value) => {
+              setTierFilter(value);
+              setPage(1);
+            }}
+          >
             <SelectTrigger className="w-36">
               <SelectValue />
             </SelectTrigger>
@@ -317,24 +373,39 @@ export default function AdminPromotionsPage() {
         <Button
           variant={activeOnly ? "default" : "outline"}
           size="sm"
-          onClick={() => setActiveOnly(!activeOnly)}
+          onClick={() => {
+            setActiveOnly((prev) => !prev);
+            setPage(1);
+          }}
         >
           {activeOnly ? "Showing Active" : "Show Active Only"}
         </Button>
       </div>
 
       {/* Table */}
-      {isLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-        </div>
+      {promotionsQuery.isLoading ? (
+        <StatePanelLoading label="Loading promotions" rows={5} />
+      ) : promotionsQuery.isError ? (
+        <QueryErrorState
+          title="Promotions unavailable"
+          description="We could not load listing promotions. Try again to reload."
+          onRetry={() => void promotionsQuery.refetch()}
+          isRetrying={promotionsQuery.isFetching}
+        />
       ) : data ? (
-        <DataTable columns={columns} data={data.items} />
-      ) : (
-        <div className="text-center py-12">
-          <p className="text-muted-foreground">No promotions found</p>
-        </div>
-      )}
+        <DataTable
+          columns={columns}
+          data={data.items as PromotionRow[]}
+          serverPagination={{
+            page: data.page,
+            totalPages: data.totalPages,
+            total: data.total,
+            limit: data.limit,
+            itemLabel: "promotions",
+            onPageChange: setPage,
+          }}
+        />
+      ) : null}
 
       {/* Cancel Promotion Dialog */}
       <AlertDialog open={cancelDialogOpen} onOpenChange={setCancelDialogOpen}>
@@ -343,10 +414,28 @@ export default function AdminPromotionsPage() {
             <AlertDialogTitle>Cancel Promotion</AlertDialogTitle>
             <AlertDialogDescription>
               This will cancel the {selectedPromotion?.tier} promotion for
-              &quot;{selectedPromotion?.listing.title}&quot; and issue a pro-rata
-              refund to the seller. This action cannot be undone.
+              &quot;{selectedPromotion?.listing.title}&quot;. This action cannot
+              be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
+          {selectedPromotion && (
+            <div className="rounded-md border bg-muted/40 p-3 text-sm space-y-1">
+              <p className="font-medium">Estimated pro-rata refund preview</p>
+              <p className="text-muted-foreground">
+                Original charge:{" "}
+                <strong>{formatCurrency(selectedPromotion.pricePaid)}</strong> ·
+                Remaining term: <strong>{refundPreview.remainingPercent}%</strong>
+              </p>
+              <p className="text-foreground">
+                Estimated refund:{" "}
+                <strong>{formatCurrency(refundPreview.refundDollars)}</strong>
+              </p>
+              <p className="text-xs text-muted-foreground">
+                Final refund amount is calculated server-side based on exact
+                remaining duration and Stripe charge balance.
+              </p>
+            </div>
+          )}
           <AlertDialogFooter>
             <AlertDialogCancel>Keep Active</AlertDialogCancel>
             <AlertDialogAction

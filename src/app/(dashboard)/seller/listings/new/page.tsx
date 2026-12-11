@@ -32,6 +32,16 @@ import {
 import { Separator } from "@/components/ui/separator";
 import { Badge } from "@/components/ui/badge";
 import { Switch } from "@/components/ui/switch";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
 import {
   Loader2,
@@ -40,6 +50,7 @@ import {
   Check,
   AlertTriangle,
   Target,
+  Trash2,
 } from "lucide-react";
 import { cn, formatCurrency } from "@/lib/utils";
 import {
@@ -155,6 +166,8 @@ const STEP_FIELDS: Record<number, (keyof ListingFormInput)[]> = {
   2: ["totalSqFt", "totalPallets", "palletWeight", "palletLength", "palletWidth", "palletHeight", "locationZip", "moq", "moqUnit"],
   3: [
     "askPricePerSqFt",
+    "buyNowPrice",
+    "floorPrice",
     "partialQuantityMarkupPercent",
     "automaticMarkdownFloorPercent",
     "automaticMarkdownIntervalDays",
@@ -170,16 +183,28 @@ const STEP_FIELDS: Record<number, (keyof ListingFormInput)[]> = {
 export default function CreateListingPage() {
   const router = useRouter();
   const { user } = useAuthStore();
+  const utils = trpc.useUtils();
   const { saveError: draftSaveError, sellerId: draftSellerId, currentStep, formData, uploadedMediaIds, setStep, nextStep, prevStep, updateFormData, setMediaIds, reset } =
     useListingFormStore();
   const [isSubmitting, setIsSubmitting] = useState(false);
+  const [showDiscardDialog, setShowDiscardDialog] = useState(false);
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>("");
   const [demandContext, setDemandContext] =
     useState<SellerListingDemandContext | null>(null);
   const demandContextAppliedRef = useRef(false);
   const { isPro } = useProStatus();
   const { data: sellerStats } = trpc.listing.getSellerStats.useQuery();
   const { data: sellerPreferences } = trpc.preferences.get.useQuery();
+  const warehouseListHook = trpc.warehouse?.list?.useQuery;
+  const { data: warehouseData } = warehouseListHook
+    ? warehouseListHook()
+    : { data: undefined };
+  const assignWarehouseHook = trpc.warehouse?.assignListing?.useMutation;
+  const assignWarehouseMutation = assignWarehouseHook
+    ? assignWarehouseHook()
+    : null;
   const sellerDefaultsAppliedRef = useRef(false);
+  const activeWarehouses = (warehouseData?.warehouses ?? []).filter((w) => w.active);
 
   const activeListingCount = sellerStats
     ?.filter((s) => s.status === "active")
@@ -485,6 +510,44 @@ export default function CreateListingPage() {
     prevStep();
   };
 
+  const handleStepSelect = async (targetStep: number) => {
+    updateFormData(watchedValues);
+    if (targetStep <= currentStep) {
+      setStep(targetStep);
+      return;
+    }
+
+    // Validate every step from currentStep up to targetStep - 1 before jumping forward
+    for (let s = currentStep; s < targetStep; s++) {
+      if (s === 5) {
+        if (uploadedMediaIds.length === 0) {
+          setStep(5);
+          toast.error("Please upload at least one photo before continuing.");
+          return;
+        }
+        continue;
+      }
+      const fields = STEP_FIELDS[s];
+      if (fields && fields.length > 0) {
+        const isValid = await trigger(fields);
+        if (!isValid) {
+          setStep(s);
+          toast.error(`Please fix the highlighted fields in Step ${s} first.`);
+          return;
+        }
+      }
+    }
+    setStep(targetStep);
+  };
+
+  const handleDiscardDraft = () => {
+    reset();
+    resetForm({ allowOffers: true, certifications: [] } as Partial<ListingFormInput>);
+    setSelectedWarehouseId("");
+    setShowDiscardDialog(false);
+    toast.success("Listing draft discarded");
+  };
+
   const onSubmit = async (data: ListingFormInput) => {
     setIsSubmitting(true);
     try {
@@ -494,6 +557,24 @@ export default function CreateListingPage() {
         mediaIds: uploadedMediaIds,
       };
       const listing = await createMutation.mutateAsync(listingData);
+      if (selectedWarehouseId && assignWarehouseMutation) {
+        try {
+          await assignWarehouseMutation.mutateAsync({
+            listingId: listing.id,
+            warehouseId: selectedWarehouseId,
+          });
+        } catch {
+          toast.error(
+            "Listing created, but warehouse assignment could not be saved. You can assign it in Warehouses."
+          );
+        }
+      }
+      await Promise.all([
+        utils.listing?.getMyListings?.invalidate?.(),
+        utils.listing?.getSellerStats?.invalidate?.(),
+        utils.auth?.getOnboardingProgress?.invalidate?.(),
+        utils.warehouse?.list?.invalidate?.(),
+      ]);
       celebrateMilestone(
         "Listing Created!",
         "Your listing is now live on PlankMarket!"
@@ -522,13 +603,25 @@ export default function CreateListingPage() {
   }
 
   return (
-    <div className="max-w-4xl mx-auto space-y-8">
+    <div className="mx-auto max-w-4xl space-y-8">
       {draftSaveError && <p role="alert" className="text-destructive">{draftSaveError}</p>}
-      <div>
-        <h1 className="text-3xl font-bold">Create New Listing</h1>
-        <p className="text-muted-foreground mt-1">
-          List your flooring inventory for buyers to discover
-        </p>
+      <div className="flex flex-wrap items-start justify-between gap-3">
+        <div>
+          <h1 className="text-3xl font-bold">Create New Listing</h1>
+          <p className="mt-1 text-muted-foreground">
+            List your flooring inventory for buyers to discover
+          </p>
+        </div>
+        <Button
+          type="button"
+          variant="outline"
+          size="sm"
+          onClick={() => setShowDiscardDialog(true)}
+          disabled={isSubmitting}
+        >
+          <Trash2 className="mr-2 h-4 w-4" aria-hidden="true" />
+          Discard Draft
+        </Button>
       </div>
 
       {demandContext && (
@@ -587,11 +680,11 @@ export default function CreateListingPage() {
       {!isPro && (
         atListingLimit ? (
           <div className="flex items-center gap-3 rounded-lg border border-destructive/50 bg-destructive/10 p-4">
-            <AlertTriangle className="h-5 w-5 text-destructive shrink-0" aria-hidden="true" />
+            <AlertTriangle className="h-5 w-5 shrink-0 text-destructive" aria-hidden="true" />
             <div className="flex-1">
               <p className="text-sm font-medium text-destructive">
                 You&apos;ve reached the {FREE_LIMITS.activeListings}-listing limit.{" "}
-                <Link href="/pro" className="underline underline-offset-2 font-semibold">
+                <Link href="/pro" className="font-semibold underline underline-offset-2">
                   Upgrade to Pro
                 </Link>{" "}
                 for unlimited listings.
@@ -599,8 +692,8 @@ export default function CreateListingPage() {
             </div>
           </div>
         ) : (
-          <div className="flex items-center gap-3 rounded-lg border border-amber-500/50 bg-amber-50 dark:bg-amber-950/20 p-4">
-            <AlertTriangle className="h-5 w-5 text-amber-600 shrink-0" aria-hidden="true" />
+          <div className="flex items-center gap-3 rounded-lg border border-amber-500/50 bg-amber-50 p-4 dark:bg-amber-950/20">
+            <AlertTriangle className="h-5 w-5 shrink-0 text-amber-600" aria-hidden="true" />
             <p className="text-sm font-medium text-amber-800 dark:text-amber-200">
               You have {activeListingCount}/{FREE_LIMITS.activeListings} active listings on the Free plan
             </p>
@@ -613,11 +706,10 @@ export default function CreateListingPage() {
         {STEPS.map((step, index) => (
           <button
             key={step.id}
-            onClick={() => {
-              updateFormData(watchedValues);
-              setStep(step.id);
-            }}
-            className="flex items-center gap-2 shrink-0"
+            type="button"
+            onClick={() => void handleStepSelect(step.id)}
+            aria-current={currentStep === step.id ? "step" : undefined}
+            className="flex shrink-0 items-center gap-2"
           >
             <div
               className={cn(
@@ -630,12 +722,12 @@ export default function CreateListingPage() {
               )}
             >
               {currentStep > step.id ? (
-                <Check className="h-4 w-4" />
+                <Check className="h-4 w-4" aria-hidden="true" />
               ) : (
                 step.id
               )}
             </div>
-            <div className="hidden md:block text-left">
+            <div className="hidden text-left md:block">
               <div className="text-xs font-medium">{step.title}</div>
               <div className="text-xs text-muted-foreground">
                 {step.description}
@@ -644,7 +736,7 @@ export default function CreateListingPage() {
             {index < STEPS.length - 1 && (
               <div
                 className={cn(
-                  "hidden md:block h-px w-8",
+                  "hidden h-px w-8 md:block",
                   currentStep > step.id ? "bg-primary" : "bg-border"
                 )}
               />
@@ -652,6 +744,24 @@ export default function CreateListingPage() {
           </button>
         ))}
       </div>
+
+      <AlertDialog open={showDiscardDialog} onOpenChange={setShowDiscardDialog}>
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Discard listing draft?</AlertDialogTitle>
+            <AlertDialogDescription>
+              This clears all saved form inputs and uploaded photo selections for
+              this draft. You can start fresh immediately.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Keep Editing</AlertDialogCancel>
+            <AlertDialogAction onClick={handleDiscardDraft}>
+              Discard Draft
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <form onSubmit={handleSubmit(onSubmit)}>
         {/* Step 1: Product Details */}
@@ -1093,7 +1203,55 @@ export default function CreateListingPage() {
               <Separator className="my-4" />
 
               <h3 className="font-medium">Warehouse Location</h3>
-              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+              {activeWarehouses.length > 0 && (
+                <div className="space-y-2">
+                  <Label htmlFor="create-warehouse-select">
+                    Saved Warehouse (optional)
+                  </Label>
+                  <Select
+                    value={selectedWarehouseId || "__manual__"}
+                    onValueChange={(value) => {
+                      if (value === "__manual__") {
+                        setSelectedWarehouseId("");
+                        return;
+                      }
+                      const warehouse = activeWarehouses.find(
+                        (w) => w.id === value
+                      );
+                      if (warehouse) {
+                        setSelectedWarehouseId(warehouse.id);
+                        setValue("locationCity", warehouse.city, {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        });
+                        setValue("locationState", warehouse.state, {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        });
+                        setValue("locationZip", warehouse.zip, {
+                          shouldDirty: true,
+                          shouldValidate: true,
+                        });
+                      }
+                    }}
+                  >
+                    <SelectTrigger id="create-warehouse-select">
+                      <SelectValue placeholder="Choose a saved warehouse" />
+                    </SelectTrigger>
+                    <SelectContent>
+                      <SelectItem value="__manual__">
+                        Enter location manually
+                      </SelectItem>
+                      {activeWarehouses.map((w) => (
+                        <SelectItem key={w.id} value={w.id}>
+                          {w.label} — {w.city}, {w.state} {w.zip}
+                        </SelectItem>
+                      ))}
+                    </SelectContent>
+                  </Select>
+                </div>
+              )}
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
                 <div className="space-y-2">
                   <Label htmlFor="locationCity">City</Label>
                   <Input
@@ -1141,7 +1299,7 @@ export default function CreateListingPage() {
             </CardHeader>
             <CardContent className="space-y-6">
               {STEP_FIELDS[3]?.some(f => errors[f]) && (
-                <div className="rounded-md bg-destructive/10 border border-destructive/20 p-3 mb-4">
+                <div className="mb-4 rounded-md border border-destructive/20 bg-destructive/10 p-3">
                   <p className="text-sm font-medium text-destructive">
                     Please fix the highlighted fields to continue
                   </p>
@@ -1170,15 +1328,15 @@ export default function CreateListingPage() {
                     {errors.askPricePerSqFt.message}
                   </p>
                 )}
-                {watchedValues.askPricePerSqFt > 0 &&
+                {Number.isFinite(watchedValues.askPricePerSqFt) &&
+                  watchedValues.askPricePerSqFt > 0 &&
+                  Number.isFinite(watchedValues.totalSqFt) &&
                   watchedValues.totalSqFt > 0 && (
                     <p className="text-sm text-muted-foreground">
-                      Total lot value: $
-                      {(
+                      Total lot value:{" "}
+                      {formatCurrency(
                         watchedValues.askPricePerSqFt * watchedValues.totalSqFt
-                      ).toLocaleString("en-US", {
-                        minimumFractionDigits: 2,
-                      })}
+                      )}
                     </p>
                   )}
               </div>
@@ -1196,6 +1354,11 @@ export default function CreateListingPage() {
                       placeholder="4.25"
                       {...register("buyNowPrice", { valueAsNumber: true })}
                     />
+                    {errors.buyNowPrice && (
+                      <p className="text-sm text-destructive">
+                        {errors.buyNowPrice.message}
+                      </p>
+                    )}
                     <p className="text-xs text-muted-foreground">
                       Leave blank if this listing should only move through offers
                       or negotiated checkout.
@@ -1237,6 +1400,11 @@ export default function CreateListingPage() {
                           placeholder="2.00"
                           {...register("floorPrice", { valueAsNumber: true })}
                         />
+                        {errors.floorPrice && (
+                          <p className="text-sm text-destructive">
+                            {errors.floorPrice.message}
+                          </p>
+                        )}
                         <p className="text-xs text-muted-foreground">
                           This minimum is not visible to buyers.
                         </p>
@@ -1298,19 +1466,25 @@ export default function CreateListingPage() {
                               valueAsNumber: true,
                             })}
                           />
+                          {errors.partialQuantityMarkupPercent && (
+                            <p className="text-sm text-destructive">
+                              {errors.partialQuantityMarkupPercent.message}
+                            </p>
+                          )}
                           <p className="text-xs text-muted-foreground">
-                            A 20% markup turns a {watchedValues.askPricePerSqFt?.toFixed?.(2) ?? "0.00"}/sq ft ask into{" "}
-                            {watchedValues.askPricePerSqFt
-                              ? (
-                                  watchedValues.askPricePerSqFt *
-                                  (1 +
-                                    Number(
-                                      watchedValues.partialQuantityMarkupPercent ?? 0,
-                                    ) /
-                                      100)
-                                ).toFixed(2)
-                              : "0.00"}
-                            /sq ft for smaller purchases.
+                            {(() => {
+                              const liveMarkup = Number(
+                                watchedValues.partialQuantityMarkupPercent ?? 0,
+                              );
+                              const safeMarkup = Number.isFinite(liveMarkup)
+                                ? liveMarkup
+                                : 0;
+                              const ask = Number(watchedValues.askPricePerSqFt);
+                              const safeAsk = Number.isFinite(ask) ? ask : 0;
+                              const partialPrice =
+                                safeAsk * (1 + safeMarkup / 100);
+                              return `A ${safeMarkup}% markup turns a ${formatCurrency(safeAsk)}/sq ft ask into ${formatCurrency(partialPrice)}/sq ft for smaller purchases.`;
+                            })()}
                           </p>
                         </div>
                       ) : null}
@@ -1360,6 +1534,11 @@ export default function CreateListingPage() {
                                 valueAsNumber: true,
                               })}
                             />
+                            {errors.automaticMarkdownFloorPercent && (
+                              <p className="text-sm text-destructive">
+                                {errors.automaticMarkdownFloorPercent.message}
+                              </p>
+                            )}
                           </div>
                           <div className="space-y-2">
                             <Label htmlFor="automaticMarkdownIntervalDays">
@@ -1375,6 +1554,11 @@ export default function CreateListingPage() {
                                 valueAsNumber: true,
                               })}
                             />
+                            {errors.automaticMarkdownIntervalDays && (
+                              <p className="text-sm text-destructive">
+                                {errors.automaticMarkdownIntervalDays.message}
+                              </p>
+                            )}
                           </div>
                         </div>
 
@@ -1591,10 +1775,10 @@ export default function CreateListingPage() {
                       watchedValues.certifications?.includes(cert.value) ??
                       false;
                     return (
-                      <Badge
+                      <button
                         key={cert.value}
-                        variant={isSelected ? "default" : "outline"}
-                        className="cursor-pointer"
+                        type="button"
+                        aria-pressed={isSelected}
                         onClick={() => {
                           const current =
                             watchedValues.certifications ?? [];
@@ -1603,9 +1787,15 @@ export default function CreateListingPage() {
                             : [...current, cert.value];
                           setValue("certifications", updated);
                         }}
+                        className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                       >
-                        {cert.label}
-                      </Badge>
+                        <Badge
+                          variant={isSelected ? "default" : "outline"}
+                          className="cursor-pointer select-none"
+                        >
+                          {cert.label}
+                        </Badge>
+                      </button>
                     );
                   })}
                 </div>
@@ -1643,15 +1833,15 @@ export default function CreateListingPage() {
             </CardHeader>
             <CardContent className="space-y-6">
               <div>
-                <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                   Title
                 </h3>
                 <p className="font-semibold">{watchedValues.title || "---"}</p>
               </div>
 
-              <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                     Material
                   </h3>
                   <p>
@@ -1661,28 +1851,35 @@ export default function CreateListingPage() {
                   </p>
                 </div>
                 <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                     Species
                   </h3>
                   <p>{watchedValues.species || "---"}</p>
                 </div>
                 <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                     Total Sq Ft
                   </h3>
-                  <p>{watchedValues.totalSqFt?.toLocaleString() || "---"}</p>
-                </div>
-                <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
-                    Price per Sq Ft
-                  </h3>
                   <p>
-                    $
-                    {watchedValues.askPricePerSqFt?.toFixed(2) || "---"}
+                    {Number.isFinite(watchedValues.totalSqFt) &&
+                    watchedValues.totalSqFt > 0
+                      ? watchedValues.totalSqFt.toLocaleString()
+                      : "---"}
                   </p>
                 </div>
                 <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
+                    Price per Sq Ft
+                  </h3>
+                  <p>
+                    {Number.isFinite(watchedValues.askPricePerSqFt) &&
+                    watchedValues.askPricePerSqFt > 0
+                      ? formatCurrency(watchedValues.askPricePerSqFt)
+                      : "---"}
+                  </p>
+                </div>
+                <div>
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                     Condition
                   </h3>
                   <p>
@@ -1692,34 +1889,39 @@ export default function CreateListingPage() {
                   </p>
                 </div>
                 <div>
-                  <h3 className="font-medium text-sm text-muted-foreground mb-1">
+                  <h3 className="mb-1 text-sm font-medium text-muted-foreground">
                     Location
                   </h3>
                   <p>
-                    {watchedValues.locationCity &&
-                    watchedValues.locationState
-                      ? `${watchedValues.locationCity}, ${watchedValues.locationState}`
-                      : "---"}
+                    {watchedValues.locationCity && watchedValues.locationState
+                      ? `${watchedValues.locationCity}, ${watchedValues.locationState}${watchedValues.locationZip ? ` ${watchedValues.locationZip}` : ""}`
+                      : watchedValues.locationZip || "---"}
                   </p>
                 </div>
-                {watchedValues.palletWeight && (
-                  <div>
-                    <h3 className="font-medium text-sm text-muted-foreground mb-1">
-                      Pallet Weight
-                    </h3>
-                    <p>{watchedValues.palletWeight?.toLocaleString()} lbs</p>
-                  </div>
-                )}
-                {watchedValues.palletLength && (
-                  <div>
-                    <h3 className="font-medium text-sm text-muted-foreground mb-1">
-                      Pallet Dimensions
-                    </h3>
-                    <p>
-                      {watchedValues.palletLength}&quot; x {watchedValues.palletWidth}&quot; x {watchedValues.palletHeight}&quot;
-                    </p>
-                  </div>
-                )}
+                {Number.isFinite(watchedValues.palletWeight) &&
+                  watchedValues.palletWeight > 0 && (
+                    <div>
+                      <h3 className="mb-1 text-sm font-medium text-muted-foreground">
+                        Pallet Weight
+                      </h3>
+                      <p>{watchedValues.palletWeight.toLocaleString()} lbs</p>
+                    </div>
+                  )}
+                {Number.isFinite(watchedValues.palletLength) &&
+                  Number.isFinite(watchedValues.palletWidth) &&
+                  Number.isFinite(watchedValues.palletHeight) &&
+                  watchedValues.palletLength > 0 && (
+                    <div>
+                      <h3 className="mb-1 text-sm font-medium text-muted-foreground">
+                        Pallet Dimensions
+                      </h3>
+                      <p>
+                        {watchedValues.palletLength}&quot; x{" "}
+                        {watchedValues.palletWidth}&quot; x{" "}
+                        {watchedValues.palletHeight}&quot;
+                      </p>
+                    </div>
+                  )}
               </div>
 
               <div className="rounded-lg border bg-card p-4">

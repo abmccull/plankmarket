@@ -25,7 +25,7 @@ export function isSameOriginWrite(request: Request): boolean {
     if (process.env.NODE_ENV === "production" && originUrl.protocol !== "https:") {
       return false;
     }
-    return originUrl.host === requestHost;
+    return originUrl.host === requestHost.toLowerCase();
   } catch {
     return false;
   }

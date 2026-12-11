@@ -32,6 +32,20 @@ describe("public read cache keys", () => {
     expect(buildPublicReadCacheKey("catalog", { page: 2 })).not.toBe(catalog);
     expect(buildPublicReadCacheKey("facets", { page: 1 })).not.toBe(catalog);
   });
+
+  it("canonicalizes nested object key order for identical inputs", () => {
+    expect(
+      buildPublicReadCacheKey("catalog", {
+        page: 1,
+        filters: { state: ["TX"], materialType: ["hardwood"] },
+      }),
+    ).toBe(
+      buildPublicReadCacheKey("catalog", {
+        filters: { materialType: ["hardwood"], state: ["TX"] },
+        page: 1,
+      }),
+    );
+  });
 });
 
 describe("public read cache round trips", () => {

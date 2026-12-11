@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 
 const mocks = vi.hoisted(() => ({
   constructEvent: vi.fn(),
+  refundsList: vi.fn(),
   receiveStripeWebhookEvent: vi.fn(),
   inngestSend: vi.fn(),
   releaseReservedInventory: vi.fn(),
@@ -11,11 +12,17 @@ const mocks = vi.hoisted(() => ({
   completeStripeWebhookEvent: vi.fn(),
   failStripeWebhookEvent: vi.fn(),
   userFindFirst: vi.fn(),
+  orderFindFirst: vi.fn(),
   dbInsertValues: vi.fn(),
+  dbUpdateSet: vi.fn(),
   txUpdateWhere: vi.fn(),
   txSelectForUpdate: vi.fn(),
   txSelectLimit: vi.fn(),
   dbTransaction: vi.fn(),
+  reconcileOrderRefundFromStripe: vi.fn(),
+  findCommittedTaxTransaction: vi.fn(),
+  openReconciliationCase: vi.fn(),
+  resolveReconciliationCaseByKey: vi.fn(),
 }));
 
 vi.mock("@/env", () => ({
@@ -29,10 +36,17 @@ vi.mock("@/server/db", () => ({
     query: {
       users: {
         findFirst: mocks.userFindFirst,
+        findMany: vi.fn(async () => []),
+      },
+      orders: {
+        findFirst: mocks.orderFindFirst,
       },
     },
     insert: vi.fn(() => ({
       values: mocks.dbInsertValues,
+    })),
+    update: vi.fn(() => ({
+      set: mocks.dbUpdateSet,
     })),
     transaction: mocks.dbTransaction,
   },
@@ -60,12 +74,18 @@ vi.mock("@/lib/stripe", () => ({
     webhooks: {
       constructEvent: mocks.constructEvent,
     },
+    refunds: {
+      list: mocks.refundsList,
+    },
   },
 }));
-vi.mock("@/lib/pro", () => ({ PRO_MONTHLY_CREDIT: 0 }));
+vi.mock("@/lib/pro", () => ({
+  PRO_MONTHLY_CREDIT: 15,
+  PRO_PAST_DUE_GRACE_MS: 7 * 24 * 60 * 60 * 1000,
+}));
 vi.mock("@/server/services/refund", () => ({
   reconcileOrderRefundLifecycleFromStripe: vi.fn(),
-  reconcileOrderRefundFromStripe: vi.fn(),
+  reconcileOrderRefundFromStripe: mocks.reconcileOrderRefundFromStripe,
   reverseOrderTransferForDispute: vi.fn(),
 }));
 vi.mock("@/server/services/order-transitions", () => ({
@@ -83,14 +103,14 @@ vi.mock("@/server/services/stripe-webhook-policy", () => ({
   mapStripeSubscriptionStatus: vi.fn(),
 }));
 vi.mock("@/server/services/reconciliation-cases", () => ({
-  openReconciliationCase: vi.fn(),
-  resolveReconciliationCaseByKey: vi.fn(),
+  openReconciliationCase: mocks.openReconciliationCase,
+  resolveReconciliationCaseByKey: mocks.resolveReconciliationCaseByKey,
 }));
 vi.mock("@/server/services/stripe-connect-policy", () => ({
   isStripeConnectAccountReady: vi.fn(),
 }));
 vi.mock("@/server/services/stripe-tax", () => ({
-  findCommittedTaxTransaction: vi.fn(),
+  findCommittedTaxTransaction: mocks.findCommittedTaxTransaction,
   TaxReadinessError: class TaxReadinessError extends Error {},
 }));
 vi.mock("@/server/services/stripe-webhook-inbox", () => ({
@@ -623,5 +643,318 @@ describe("Stripe webhook route", () => {
     expect(firstResult).toEqual({ processed: true });
     expect(secondResult).toEqual({ processed: true });
     expect(mocks.releaseReservedInventory).toHaveBeenCalledTimes(1);
+  });
+
+  it("fetches refunds via stripe.refunds.list when charge.refunded omits charge.refunds.data (C-3)", async () => {
+    mocks.claimStripeWebhookEvent.mockResolvedValue({
+      state: "claimed",
+      event: {
+        id: "evt_charge_refunded_clover",
+        type: "charge.refunded",
+        created: 1_700_000_000,
+        data: {
+          object: {
+            id: "ch_clover_1",
+            payment_intent: "pi_clover_1",
+            amount_refunded: 10_000,
+            refunds: { data: [] },
+          },
+        },
+      },
+      startedAt: new Date("2026-08-03T12:10:00.000Z"),
+    });
+    mocks.orderFindFirst.mockResolvedValue({
+      id: "order_taxed_1",
+      taxLiability: "platform",
+      stripeTaxCalculationId: "taxcalc_1",
+      stripeTaxTransactionId: "tax_txn_1",
+    });
+    mocks.refundsList.mockResolvedValue({
+      data: [{ id: "re_real_123", status: "succeeded", created: 1_700_000_000 }],
+    });
+    mocks.findCommittedTaxTransaction.mockResolvedValue({
+      transactionId: "tax_rev_1",
+    });
+    mocks.reconcileOrderRefundFromStripe.mockResolvedValue({
+      updated: true,
+      manualReviewRequired: false,
+      manualAllocationRequired: false,
+    });
+    mocks.dbUpdateSet.mockReturnValue({
+      where: vi.fn().mockResolvedValue([]),
+    });
+
+    const result = await processStripeWebhookEvent(
+      "evt_charge_refunded_clover",
+    );
+
+    expect(result).toEqual({ processed: true });
+    expect(mocks.refundsList).toHaveBeenCalledWith({
+      charge: "ch_clover_1",
+      limit: 100,
+    });
+    expect(mocks.reconcileOrderRefundFromStripe).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderId: "order_taxed_1",
+        refundedAmountCents: 10_000,
+        stripeRefundId: "re_real_123",
+      }),
+    );
+    expect(mocks.findCommittedTaxTransaction).toHaveBeenCalledWith(
+      expect.objectContaining({
+        paymentIntentId: "pi_clover_1",
+        expectedCalculationId: "taxcalc_1",
+        expectedSourceId: "re_real_123",
+      }),
+    );
+  });
+
+  it("does not emit order/picked-up on won chargeback when seller transfer was already reversed (H-4)", async () => {
+    mocks.claimStripeWebhookEvent.mockResolvedValue({
+      state: "claimed",
+      event: {
+        id: "evt_dispute_won_reversed",
+        type: "charge.dispute.closed",
+        created: 1_700_000_001,
+        data: {
+          object: {
+            id: "dp_won_1",
+            status: "won",
+            amount: 10_000,
+            payment_intent: "pi_disp_1",
+            reason: "fraudulent",
+          },
+        },
+      },
+      startedAt: new Date("2026-08-03T12:15:00.000Z"),
+    });
+    const orderUpdates: Array<Record<string, unknown>> = [];
+    const tx = {
+      select: vi
+        .fn()
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              for: vi.fn().mockResolvedValue([
+                {
+                  id: "order_disp_1",
+                  orderNumber: "PM-DISP-1",
+                  status: "delivered",
+                  escrowStatus: "disputed",
+                  stripeTransferId: "tr_1",
+                  transferReversedAmount: 75,
+                  shippedAt: new Date("2026-08-01T00:00:00.000Z"),
+                  notes: null,
+                },
+              ]),
+            }),
+          }),
+        }))
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              limit: vi.fn().mockResolvedValue([{ disputeId: "disp_1" }]),
+            }),
+          }),
+        }))
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              for: vi.fn().mockResolvedValue([{ id: "disp_1" }]),
+            }),
+          }),
+        })),
+      update: vi.fn(() => ({
+        set: vi.fn((vals: Record<string, unknown>) => {
+          orderUpdates.push(vals);
+          return { where: vi.fn().mockResolvedValue([]) };
+        }),
+      })),
+    };
+    mocks.dbTransaction.mockImplementation(async (callback) => callback(tx));
+
+    const result = await processStripeWebhookEvent("evt_dispute_won_reversed");
+
+    expect(result).toEqual({ processed: true });
+    expect(mocks.inngestSend).not.toHaveBeenCalled();
+    expect(orderUpdates[1]).toEqual(
+      expect.objectContaining({
+        escrowStatus: "disputed",
+      }),
+    );
+    expect(mocks.openReconciliationCase).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        caseKey: "stripe-chargeback-transfer:dp_won_1",
+        severity: "critical",
+      }),
+    );
+  });
+
+  it("cancels unshipped order and releases reserved inventory when chargeback is lost (H-4)", async () => {
+    mocks.claimStripeWebhookEvent.mockResolvedValue({
+      state: "claimed",
+      event: {
+        id: "evt_dispute_lost_unshipped",
+        type: "charge.dispute.closed",
+        created: 1_700_000_002,
+        data: {
+          object: {
+            id: "dp_lost_1",
+            status: "lost",
+            amount: 10_000,
+            payment_intent: "pi_disp_lost",
+            reason: "fraudulent",
+          },
+        },
+      },
+      startedAt: new Date("2026-08-03T12:20:00.000Z"),
+    });
+    const orderUpdates: Array<Record<string, unknown>> = [];
+    const tx = {
+      select: vi
+        .fn()
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              for: vi.fn().mockResolvedValue([
+                {
+                  id: "order_lost_1",
+                  orderNumber: "PM-LOST-1",
+                  status: "confirmed",
+                  escrowStatus: "disputed",
+                  stripeTransferId: null,
+                  transferReversedAmount: 0,
+                  shippedAt: null,
+                  notes: null,
+                },
+              ]),
+            }),
+          }),
+        }))
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              limit: vi.fn().mockResolvedValue([{ disputeId: "disp_2" }]),
+            }),
+          }),
+        }))
+        .mockImplementationOnce(() => ({
+          from: () => ({
+            where: () => ({
+              for: vi.fn().mockResolvedValue([{ id: "disp_2" }]),
+            }),
+          }),
+        })),
+      update: vi.fn(() => ({
+        set: vi.fn((vals: Record<string, unknown>) => {
+          orderUpdates.push(vals);
+          return { where: vi.fn().mockResolvedValue([]) };
+        }),
+      })),
+    };
+    mocks.dbTransaction.mockImplementation(async (callback) => callback(tx));
+
+    const result = await processStripeWebhookEvent("evt_dispute_lost_unshipped");
+
+    expect(result).toEqual({ processed: true });
+    expect(orderUpdates[1]).toEqual(
+      expect.objectContaining({
+        status: "cancelled",
+        escrowStatus: "refunded",
+        paymentStatus: "reconciliation_required",
+      }),
+    );
+    expect(mocks.releaseReservedInventory).toHaveBeenCalledWith(
+      expect.objectContaining({
+        orderId: "order_lost_1",
+        reason: "charge.dispute.closed_lost",
+      }),
+    );
+  });
+
+  it("restores promotion credit idempotently when promotion payment_intent fails", async () => {
+    mocks.claimStripeWebhookEvent.mockResolvedValue({
+      state: "claimed",
+      event: {
+        id: "evt_promo_pi_failed",
+        type: "payment_intent.payment_failed",
+        created: 1_700_000_003,
+        data: {
+          object: {
+            id: "pi_promo_fail",
+            metadata: {
+              type: "promotion",
+              promotionId: "promo-1",
+              creditApplied: "15",
+            },
+          },
+        },
+      },
+      startedAt: new Date("2026-08-03T12:25:00.000Z"),
+    });
+    const insertedCreditValues: Array<Record<string, unknown>> = [];
+    const tx = {
+      update: vi.fn(() => ({
+        set: vi.fn(() => ({
+          where: vi.fn(() => ({
+            returning: vi.fn().mockResolvedValue([
+              { id: "promo-1", sellerId: "seller-1" },
+            ]),
+          })),
+        })),
+      })),
+      insert: vi.fn(() => ({
+        values: vi.fn((vals: Record<string, unknown>) => {
+          insertedCreditValues.push(vals);
+          return {
+            onConflictDoNothing: vi.fn().mockResolvedValue([]),
+          };
+        }),
+      })),
+    };
+    mocks.dbTransaction.mockImplementation(async (callback) => callback(tx));
+
+    const result = await processStripeWebhookEvent("evt_promo_pi_failed");
+
+    expect(result).toEqual({ processed: true });
+    expect(insertedCreditValues[0]).toEqual(
+      expect.objectContaining({
+        userId: "seller-1",
+        amount: 15,
+        source: "refund",
+        stripeInvoiceId: "promotion-credit-restore:promo-1",
+      }),
+    );
+  });
+
+  it("does not grant Pro monthly credits on $0 invoices (amount_paid === 0)", async () => {
+    mocks.claimStripeWebhookEvent.mockResolvedValue({
+      state: "claimed",
+      event: {
+        id: "evt_invoice_zero",
+        type: "invoice.payment_succeeded",
+        created: 1_700_000_004,
+        data: {
+          object: {
+            id: "in_zero_1",
+            customer: "cus_pro_1",
+            amount_paid: 0,
+            parent: {
+              subscription_details: {
+                subscription: "sub_pro_1",
+              },
+            },
+          },
+        },
+      },
+      startedAt: new Date("2026-08-03T12:30:00.000Z"),
+    });
+
+    const result = await processStripeWebhookEvent("evt_invoice_zero");
+
+    expect(result).toEqual({ processed: true });
+    expect(mocks.userFindFirst).not.toHaveBeenCalled();
+    expect(mocks.dbInsertValues).not.toHaveBeenCalled();
   });
 });

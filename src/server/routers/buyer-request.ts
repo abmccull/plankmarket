@@ -12,6 +12,7 @@ import {
 import {
   buyerRequests,
   buyerRequestResponses,
+  disputeEvidence,
   notifications,
   media,
   conversations,
@@ -29,10 +30,13 @@ import {
   ne,
   gt,
   gte,
+  or,
 } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
+import zipcodes from "zipcodes";
 import { resolveBuyerRequestListingMatch } from "@/server/services/buyer-request-listing-match";
+import { normalizeUsStateCode } from "@/lib/selling-territory";
 
 /**
  * Maximum number of open requests a buyer may have at once.
@@ -43,6 +47,19 @@ const MAX_OPEN_REQUESTS = 5;
  * Number of days until a buyer request expires.
  */
 const REQUEST_EXPIRY_DAYS = 30;
+
+const stateZipCsvCache = new Map<string, string>();
+
+function getStateZipCsv(stateCode: string): string | null {
+  const normalized = normalizeUsStateCode(stateCode);
+  if (!normalized) return null;
+  const cached = stateZipCsvCache.get(normalized);
+  if (cached !== undefined) return cached;
+  const entries = zipcodes.lookupByState(normalized) ?? [];
+  const csv = entries.map((entry) => entry.zip).join(",");
+  stateZipCsvCache.set(normalized, csv);
+  return csv;
+}
 
 /**
  * Auto-generates a human-readable title from the request inputs.
@@ -65,30 +82,13 @@ export const buyerRequestRouter = createTRPCRouter({
 
   /**
    * Create a new buyer request.
-   * Enforces a limit of MAX_OPEN_REQUESTS open requests per buyer.
+   * Enforces a limit of MAX_OPEN_REQUESTS non-expired open requests per buyer atomically.
    */
   create: buyerProcedure
     .input(createBuyerRequestSchema)
     .mutation(async ({ ctx, input }) => {
-      // Enforce max open request limit
-      const [{ count }] = await ctx.db
-        .select({ count: sql<number>`cast(count(*) as integer)` })
-        .from(buyerRequests)
-        .where(
-          and(
-            eq(buyerRequests.buyerId, ctx.user.id),
-            eq(buyerRequests.status, "open")
-          )
-        );
-
-      if (count >= MAX_OPEN_REQUESTS) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: `You can have at most ${MAX_OPEN_REQUESTS} open requests at a time. Please close an existing request before creating a new one.`,
-        });
-      }
-
-      const expiresAt = new Date();
+      const now = new Date();
+      const expiresAt = new Date(now);
       expiresAt.setDate(expiresAt.getDate() + REQUEST_EXPIRY_DAYS);
 
       const title = generateRequestTitle(
@@ -97,50 +97,134 @@ export const buyerRequestRouter = createTRPCRouter({
         input.destinationZip
       );
 
-      const [request] = await ctx.db
-        .insert(buyerRequests)
-        .values({
-          buyerId: ctx.user.id,
-          title,
-          materialTypes: input.materialTypes,
-          minTotalSqFt: input.minTotalSqFt,
-          maxTotalSqFt: input.maxTotalSqFt,
-          priceMaxPerSqFt: input.priceMaxPerSqFt,
-          priceMinPerSqFt: input.priceMinPerSqFt,
-          destinationZip: input.destinationZip,
-          pickupOk: input.pickupOk,
-          pickupRadiusMiles: input.pickupRadiusMiles,
-          shippingOk: input.shippingOk,
-          specs: input.specs,
-          notes: input.notes,
-          urgency: input.urgency,
-          expiresAt,
-        })
-        .returning();
+      return ctx.db.transaction(async (tx) => {
+        if (typeof tx.execute === "function") {
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`buyer-requests:${ctx.user.id}`}))`,
+          );
+        }
 
-      if (!request) {
-        throw new TRPCError({
-          code: "INTERNAL_SERVER_ERROR",
-          message: "Failed to create request",
-        });
-      }
-
-      // Link uploaded media to this request (only unclaimed media)
-      if (input.mediaIds && input.mediaIds.length > 0) {
-        await ctx.db
-          .update(media)
-          .set({ buyerRequestId: request.id })
+        // Enforce max open (non-expired) request limit atomically
+        const [{ count }] = await tx
+          .select({ count: sql<number>`cast(count(*) as integer)` })
+          .from(buyerRequests)
           .where(
             and(
-              inArray(media.id, input.mediaIds),
-              isNull(media.buyerRequestId),
-              isNull(media.listingId),
-              eq(media.uploaderId, ctx.user.id),
+              eq(buyerRequests.buyerId, ctx.user.id),
+              eq(buyerRequests.status, "open"),
+              or(
+                isNull(buyerRequests.expiresAt),
+                gt(buyerRequests.expiresAt, now),
+              ),
             )
           );
-      }
 
-      return request;
+        if (count >= MAX_OPEN_REQUESTS) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `You can have at most ${MAX_OPEN_REQUESTS} open requests at a time. Please close an existing request before creating a new one.`,
+          });
+        }
+
+        // Validate reference photos before creating the request:
+        // must belong to buyer, be unclaimed, not marked for deletion, image MIME only,
+        // and never linked as dispute evidence.
+        if (input.mediaIds && input.mediaIds.length > 0) {
+          const candidateMedia = await tx
+            .select()
+            .from(media)
+            .where(inArray(media.id, input.mediaIds))
+            .for("update");
+
+          const evidenceMediaIds = new Set<string>();
+          if (tx.query?.disputeEvidence?.findMany) {
+            const evidenceRows = await tx.query.disputeEvidence.findMany({
+              where: inArray(disputeEvidence.mediaId, input.mediaIds),
+              columns: { mediaId: true },
+            });
+            for (const row of evidenceRows) {
+              evidenceMediaIds.add(row.mediaId);
+            }
+          } else {
+            const evidenceRows = await tx
+              .select({ mediaId: disputeEvidence.mediaId })
+              .from(disputeEvidence)
+              .where(inArray(disputeEvidence.mediaId, input.mediaIds));
+            for (const row of evidenceRows) {
+              evidenceMediaIds.add(row.mediaId);
+            }
+          }
+
+          const byId = new Map(candidateMedia.map((row) => [row.id, row]));
+          for (const mediaId of input.mediaIds) {
+            const row = byId.get(mediaId);
+            const isImage = Boolean(
+              row?.mimeType && row.mimeType.toLowerCase().startsWith("image/"),
+            );
+            if (
+              !row ||
+              row.uploaderId !== ctx.user.id ||
+              row.buyerRequestId !== null ||
+              row.listingId !== null ||
+              row.deletionClaimToken !== null ||
+              !isImage ||
+              evidenceMediaIds.has(mediaId)
+            ) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message:
+                  "A selected reference photo is unavailable or not a valid image. Please re-upload and try again.",
+              });
+            }
+          }
+        }
+
+        const [request] = await tx
+          .insert(buyerRequests)
+          .values({
+            buyerId: ctx.user.id,
+            title,
+            materialTypes: input.materialTypes,
+            minTotalSqFt: input.minTotalSqFt,
+            maxTotalSqFt: input.maxTotalSqFt,
+            priceMaxPerSqFt: input.priceMaxPerSqFt,
+            priceMinPerSqFt: input.priceMinPerSqFt,
+            destinationZip: input.destinationZip,
+            pickupOk: input.pickupOk,
+            pickupRadiusMiles: input.pickupRadiusMiles,
+            shippingOk: input.shippingOk,
+            specs: input.specs,
+            notes: input.notes,
+            urgency: input.urgency,
+            expiresAt,
+          })
+          .returning();
+
+        if (!request) {
+          throw new TRPCError({
+            code: "INTERNAL_SERVER_ERROR",
+            message: "Failed to create request",
+          });
+        }
+
+        // Link validated media to this request
+        if (input.mediaIds && input.mediaIds.length > 0) {
+          await tx
+            .update(media)
+            .set({ buyerRequestId: request.id })
+            .where(
+              and(
+                inArray(media.id, input.mediaIds),
+                isNull(media.buyerRequestId),
+                isNull(media.listingId),
+                isNull(media.deletionClaimToken),
+                eq(media.uploaderId, ctx.user.id),
+              )
+            );
+        }
+
+        return request;
+      });
     }),
 
   /**
@@ -155,6 +239,7 @@ export const buyerRequestRouter = createTRPCRouter({
     )
     .query(async ({ ctx, input }) => {
       const offset = (input.page - 1) * input.limit;
+      const now = new Date();
 
       const [items, countResult] = await Promise.all([
         ctx.db.query.buyerRequests.findMany({
@@ -164,7 +249,10 @@ export const buyerRequestRouter = createTRPCRouter({
           offset,
         }),
         ctx.db
-          .select({ count: sql<number>`cast(count(*) as integer)`, openCount: sql<number>`cast(count(*) filter (where ${buyerRequests.status} = 'open') as integer)` })
+          .select({
+            count: sql<number>`cast(count(*) as integer)`,
+            openCount: sql<number>`cast(count(*) filter (where ${buyerRequests.status} = 'open' and (${buyerRequests.expiresAt} is null or ${buyerRequests.expiresAt} > ${now})) as integer)`,
+          })
           .from(buyerRequests)
           .where(eq(buyerRequests.buyerId, ctx.user.id)),
       ]);
@@ -264,48 +352,100 @@ export const buyerRequestRouter = createTRPCRouter({
     }),
 
   /**
-   * Update a buyer request (notes + urgency).
-   * Only allowed on open/matched requests.
+   * Update a buyer request (notes, urgency, and open/closed status).
    */
   update: buyerProcedure
     .input(updateBuyerRequestSchema)
     .mutation(async ({ ctx, input }) => {
-      const request = await ctx.db.query.buyerRequests.findFirst({
-        where: eq(buyerRequests.id, input.id),
+      const now = new Date();
+      return ctx.db.transaction(async (tx) => {
+        if (input.status === "open" && typeof tx.execute === "function") {
+          await tx.execute(
+            sql`select pg_advisory_xact_lock(hashtext(${`buyer-requests:${ctx.user.id}`}))`,
+          );
+        }
+
+        const [request] = await tx
+          .select()
+          .from(buyerRequests)
+          .where(eq(buyerRequests.id, input.id))
+          .for("update");
+
+        if (!request) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Request not found",
+          });
+        }
+
+        if (request.buyerId !== ctx.user.id) {
+          throw new TRPCError({
+            code: "FORBIDDEN",
+            message: "You can only edit your own requests",
+          });
+        }
+
+        const isExpired =
+          request.status === "expired" ||
+          (request.expiresAt !== null && request.expiresAt.getTime() <= now.getTime());
+        if (isExpired) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Cannot edit an expired request",
+          });
+        }
+
+        const reopening =
+          request.status === "closed" && input.status === "open";
+        if (request.status === "closed" && !reopening) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Cannot edit a closed or expired request",
+          });
+        }
+
+        if (request.status === "matched" && input.status === "open") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Cannot reopen an already matched request",
+          });
+        }
+
+        if (reopening) {
+          const [{ count }] = await tx
+            .select({ count: sql<number>`cast(count(*) as integer)` })
+            .from(buyerRequests)
+            .where(
+              and(
+                eq(buyerRequests.buyerId, ctx.user.id),
+                eq(buyerRequests.status, "open"),
+                or(
+                  isNull(buyerRequests.expiresAt),
+                  gt(buyerRequests.expiresAt, now),
+                ),
+              ),
+            );
+          if (count >= MAX_OPEN_REQUESTS) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: `You can have at most ${MAX_OPEN_REQUESTS} open requests at a time. Please close an existing request before reopening this one.`,
+            });
+          }
+        }
+
+        const updates: Record<string, unknown> = { updatedAt: now };
+        if (input.notes !== undefined) updates.notes = input.notes;
+        if (input.urgency !== undefined) updates.urgency = input.urgency;
+        if (input.status !== undefined) updates.status = input.status;
+
+        const [updated] = await tx
+          .update(buyerRequests)
+          .set(updates)
+          .where(eq(buyerRequests.id, input.id))
+          .returning();
+
+        return updated;
       });
-
-      if (!request) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Request not found",
-        });
-      }
-
-      if (request.buyerId !== ctx.user.id) {
-        throw new TRPCError({
-          code: "FORBIDDEN",
-          message: "You can only edit your own requests",
-        });
-      }
-
-      if (request.status !== "open" && request.status !== "matched") {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Cannot edit a closed or expired request",
-        });
-      }
-
-      const updates: Record<string, unknown> = { updatedAt: new Date() };
-      if (input.notes !== undefined) updates.notes = input.notes;
-      if (input.urgency !== undefined) updates.urgency = input.urgency;
-
-      const [updated] = await ctx.db
-        .update(buyerRequests)
-        .set(updates)
-        .where(eq(buyerRequests.id, input.id))
-        .returning();
-
-      return updated;
     }),
 
   /**
@@ -801,18 +941,33 @@ export const buyerRequestRouter = createTRPCRouter({
     .input(buyerRequestFilterSchema)
     .query(async ({ ctx, input }) => {
       const offset = (input.page - 1) * input.limit;
+      const now = new Date();
 
       // Build conditions dynamically
-      const conditions = [eq(buyerRequests.status, "open")];
+      const conditions = [
+        eq(buyerRequests.status, "open"),
+        or(isNull(buyerRequests.expiresAt), gt(buyerRequests.expiresAt, now))!,
+      ];
 
       if (input.materialTypes && input.materialTypes.length > 0) {
         // Filter requests whose materialTypes array overlaps with filter
         conditions.push(
           sql`${buyerRequests.materialTypes} ?| array[${sql.join(
             input.materialTypes.map((m) => sql`${m}`),
-            sql`, `
-          )}]`
+            sql`, `,
+          )}]::text[]`,
         );
+      }
+
+      if (input.destinationState?.trim()) {
+        const stateZipCsv = getStateZipCsv(input.destinationState);
+        if (stateZipCsv && stateZipCsv.length > 0) {
+          conditions.push(
+            sql`${buyerRequests.destinationZip} = ANY(string_to_array(${stateZipCsv}, ','))`,
+          );
+        } else {
+          conditions.push(sql<boolean>`false`);
+        }
       }
 
       if (input.minSqFt !== undefined) {

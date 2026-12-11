@@ -1,12 +1,20 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { SpecificationReview } from "@/components/admin/specification-review";
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { trpc } from "@/lib/trpc/client";
 import { DataTable, DataTableColumnHeader } from "@/components/admin/data-table";
 import { Button } from "@/components/ui/button";
+import { Card, CardContent } from "@/components/ui/card";
 import { ListingStatusBadge } from "@/components/dashboard/status-badge";
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from "@/components/ui/select";
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -27,6 +35,7 @@ import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
 import { Input } from "@/components/ui/input";
 import { Badge } from "@/components/ui/badge";
+import { QueryErrorState, StatePanelLoading } from "@/components/ui/state-panel";
 import { toast } from "sonner";
 import {
   Loader2,
@@ -35,12 +44,14 @@ import {
   FlagOff,
   ExternalLink,
   ReceiptText,
+  Search,
+  X,
 } from "lucide-react";
 import { formatCurrency, formatDate, getErrorMessage } from "@/lib/utils";
 import type { ColumnDef } from "@tanstack/react-table";
 import type { ListingStatus } from "@/types";
 
-interface Listing {
+interface ListingRow {
   id: string;
   title: string;
   seller: {
@@ -52,29 +63,55 @@ interface Listing {
   stripeTaxCode: string | null;
   taxCodeStatus: "unassigned" | "pending_review" | "verified";
   createdAt: Date | string;
-  [key: string]: unknown;
 }
 
 export default function AdminListingsPage() {
-  const { data: listingsData, isLoading } = trpc.admin.getListings.useQuery({ page: 1, limit: 50 });
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedQuery, setDebouncedQuery] = useState("");
+  const [statusFilter, setStatusFilter] = useState<string>("all");
+  const [taxStatusFilter, setTaxStatusFilter] = useState<string>("all");
+  const [page, setPage] = useState(1);
+  const limit = 25;
+
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedQuery(searchInput.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
+  const listingsQuery = trpc.admin.getListings.useQuery({
+    query: debouncedQuery || undefined,
+    status:
+      statusFilter === "all" ? undefined : (statusFilter as ListingStatus),
+    taxCodeStatus:
+      taxStatusFilter === "all"
+        ? undefined
+        : (taxStatusFilter as "unassigned" | "pending_review" | "verified"),
+    page,
+    limit,
+  });
   const utils = trpc.useUtils();
 
   const [specReviewId, setSpecReviewId] = useState<string | null>(null);
   const [flagDialogOpen, setFlagDialogOpen] = useState(false);
   const [unflagDialogOpen, setUnflagDialogOpen] = useState(false);
-  const [selectedListing, setSelectedListing] = useState<Listing | null>(null);
+  const [selectedListing, setSelectedListing] = useState<ListingRow | null>(
+    null,
+  );
   const [flagReason, setFlagReason] = useState("");
   const [taxDialogOpen, setTaxDialogOpen] = useState(false);
-  const [taxReviewAction, setTaxReviewAction] = useState<
-    "verify" | "clear"
-  >("verify");
+  const [taxReviewAction, setTaxReviewAction] = useState<"verify" | "clear">(
+    "verify",
+  );
   const [taxCode, setTaxCode] = useState("");
   const [taxClearReason, setTaxClearReason] = useState("");
 
   const flagMutation = trpc.admin.flagListing.useMutation({
     onSuccess: () => {
       toast.success("Listing flagged and removed from marketplace");
-      utils.admin.getListings.invalidate();
+      void utils.admin.getListings.invalidate();
       setFlagDialogOpen(false);
       setFlagReason("");
     },
@@ -86,7 +123,7 @@ export default function AdminListingsPage() {
   const unflagMutation = trpc.admin.unflagListing.useMutation({
     onSuccess: () => {
       toast.success("Listing restored to marketplace");
-      utils.admin.getListings.invalidate();
+      void utils.admin.getListings.invalidate();
       setUnflagDialogOpen(false);
     },
     onError: (err) => {
@@ -101,8 +138,8 @@ export default function AdminListingsPage() {
           ? "Tax code verified"
           : "Tax code cleared",
       );
-      utils.admin.getListings.invalidate();
-      utils.admin.getTaxReadiness.invalidate();
+      void utils.admin.getListings.invalidate();
+      void utils.admin.getTaxReadiness.invalidate();
       setTaxDialogOpen(false);
       setTaxCode("");
       setTaxClearReason("");
@@ -112,7 +149,19 @@ export default function AdminListingsPage() {
     },
   });
 
-  const columns: ColumnDef<Listing>[] = [
+  const hasFilters = Boolean(
+    searchInput || statusFilter !== "all" || taxStatusFilter !== "all",
+  );
+
+  const clearFilters = () => {
+    setSearchInput("");
+    setDebouncedQuery("");
+    setStatusFilter("all");
+    setTaxStatusFilter("all");
+    setPage(1);
+  };
+
+  const columns: ColumnDef<ListingRow>[] = [
     {
       accessorKey: "title",
       header: ({ column }) => (
@@ -123,13 +172,14 @@ export default function AdminListingsPage() {
       ),
     },
     {
-      accessorKey: "seller",
+      id: "seller",
+      accessorFn: (row) => row.seller.businessName || row.seller.name,
       header: "Seller",
       cell: ({ row }) =>
         row.original.seller.businessName || row.original.seller.name,
     },
     {
-      accessorKey: "pricePerSqFt",
+      accessorKey: "askPricePerSqFt",
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Price" />
       ),
@@ -176,14 +226,25 @@ export default function AdminListingsPage() {
       cell: ({ row }) => (
         <DropdownMenu>
           <DropdownMenuTrigger asChild>
-            <Button variant="ghost" size="icon" className="h-8 w-8" aria-label={`Actions for ${row.original.title}`}>
-              <MoreHorizontal className="h-4 w-4" />
+            <Button
+              variant="ghost"
+              size="icon"
+              className="h-8 w-8"
+              aria-label={`Actions for ${row.original.title}`}
+            >
+              <MoreHorizontal className="h-4 w-4" aria-hidden="true" />
             </Button>
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
-            <DropdownMenuItem onClick={() => setSpecReviewId(row.original.id)}>Review product specifications</DropdownMenuItem>
+            <DropdownMenuItem onClick={() => setSpecReviewId(row.original.id)}>
+              Review product specifications
+            </DropdownMenuItem>
             <DropdownMenuItem asChild>
-              <a href={`/listings/${row.original.id}`} target="_blank" rel="noopener noreferrer">
+              <a
+                href={`/listings/${row.original.id}`}
+                target="_blank"
+                rel="noopener noreferrer"
+              >
                 <ExternalLink className="mr-2 h-4 w-4" />
                 View Listing
               </a>
@@ -247,25 +308,138 @@ export default function AdminListingsPage() {
         <div>
           <h1 className="text-3xl font-bold">Listing Management</h1>
           <p className="text-muted-foreground mt-1">
-            Manage all listings on the platform
+            Manage listings, specification reviews, and tax code readiness
           </p>
         </div>
       </div>
 
-      {isLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-        </div>
-      ) : listingsData ? (
-        <DataTable columns={columns} data={listingsData.listings} />
-      ) : (
-        <div className="text-center py-12">
-          <p className="text-muted-foreground">No listings found</p>
-        </div>
-      )}
+      {/* Filters */}
+      <Card>
+        <CardContent className="pt-6">
+          <div className="flex flex-wrap items-end gap-3">
+            <div className="min-w-[220px] flex-1 space-y-1.5">
+              <Label htmlFor="listingSearch" className="text-xs">
+                Search listing title
+              </Label>
+              <div className="relative">
+                <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
+                <Input
+                  id="listingSearch"
+                  placeholder="Search listings..."
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  className="pl-8"
+                />
+              </div>
+            </div>
 
-      <Dialog open={specReviewId !== null} onOpenChange={open => { if (!open) setSpecReviewId(null); }}><DialogContent className="max-h-[85vh] overflow-y-auto"><DialogHeader><DialogTitle>Review product specifications</DialogTitle></DialogHeader>{specReviewId && <SpecificationReview key={specReviewId} listingId={specReviewId} onComplete={() => { setSpecReviewId(null); void utils.admin.getListings.invalidate(); toast.success("Specification evidence review saved"); }} />}</DialogContent></Dialog>
-      {/* Flag Listing Dialog */}
+            <div className="w-[160px] space-y-1.5">
+              <Label htmlFor="listingStatusFilter" className="text-xs">
+                Status
+              </Label>
+              <Select
+                value={statusFilter}
+                onValueChange={(value) => {
+                  setStatusFilter(value);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger id="listingStatusFilter">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All statuses</SelectItem>
+                  <SelectItem value="active">Active</SelectItem>
+                  <SelectItem value="draft">Draft</SelectItem>
+                  <SelectItem value="sold">Sold</SelectItem>
+                  <SelectItem value="expired">Expired</SelectItem>
+                  <SelectItem value="archived">Archived</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            <div className="w-[180px] space-y-1.5">
+              <Label htmlFor="listingTaxFilter" className="text-xs">
+                Tax code status
+              </Label>
+              <Select
+                value={taxStatusFilter}
+                onValueChange={(value) => {
+                  setTaxStatusFilter(value);
+                  setPage(1);
+                }}
+              >
+                <SelectTrigger id="listingTaxFilter">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value="all">All tax states</SelectItem>
+                  <SelectItem value="verified">Verified</SelectItem>
+                  <SelectItem value="pending_review">Pending review</SelectItem>
+                  <SelectItem value="unassigned">Unassigned</SelectItem>
+                </SelectContent>
+              </Select>
+            </div>
+
+            {hasFilters && (
+              <Button variant="ghost" size="sm" onClick={clearFilters}>
+                <X className="mr-1 h-4 w-4" />
+                Clear
+              </Button>
+            )}
+          </div>
+        </CardContent>
+      </Card>
+
+      {listingsQuery.isLoading ? (
+        <StatePanelLoading label="Loading listings" rows={5} />
+      ) : listingsQuery.isError ? (
+        <QueryErrorState
+          title="Listings unavailable"
+          description="We could not load marketplace listings. Try again to reload."
+          onRetry={() => void listingsQuery.refetch()}
+          isRetrying={listingsQuery.isFetching}
+        />
+      ) : listingsQuery.data ? (
+        <DataTable
+          columns={columns}
+          data={listingsQuery.data.listings as ListingRow[]}
+          serverPagination={{
+            page: listingsQuery.data.page,
+            totalPages: listingsQuery.data.totalPages,
+            total: listingsQuery.data.total,
+            limit: listingsQuery.data.limit,
+            itemLabel: "listings",
+            onPageChange: setPage,
+          }}
+        />
+      ) : null}
+
+      <Dialog
+        open={specReviewId !== null}
+        onOpenChange={(open) => {
+          if (!open) setSpecReviewId(null);
+        }}
+      >
+        <DialogContent className="max-h-[85vh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>Review product specifications</DialogTitle>
+          </DialogHeader>
+          {specReviewId && (
+            <SpecificationReview
+              key={specReviewId}
+              listingId={specReviewId}
+              onComplete={() => {
+                setSpecReviewId(null);
+                void utils.admin.getListings.invalidate();
+                toast.success("Specification evidence review saved");
+              }}
+            />
+          )}
+        </DialogContent>
+      </Dialog>
+
+      {/* Tax Code Dialog */}
       <AlertDialog open={taxDialogOpen} onOpenChange={setTaxDialogOpen}>
         <AlertDialogContent>
           <AlertDialogHeader>
@@ -298,9 +472,7 @@ export default function AdminListingsPage() {
                 <Textarea
                   id="taxClearReason"
                   value={taxClearReason}
-                  onChange={(event) =>
-                    setTaxClearReason(event.target.value)
-                  }
+                  onChange={(event) => setTaxClearReason(event.target.value)}
                   rows={3}
                   placeholder="Why is this tax code no longer approved?"
                 />
@@ -337,9 +509,7 @@ export default function AdminListingsPage() {
               {taxCodeMutation.isPending && (
                 <Loader2 className="mr-2 h-4 w-4 animate-spin" />
               )}
-              {taxReviewAction === "verify"
-                ? "Verify code"
-                : "Clear code"}
+              {taxReviewAction === "verify" ? "Verify code" : "Clear code"}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>
@@ -398,7 +568,8 @@ export default function AdminListingsPage() {
             <AlertDialogTitle>Restore Listing</AlertDialogTitle>
             <AlertDialogDescription>
               This will restore &quot;{selectedListing?.title}&quot; to the
-              marketplace and notify the seller.
+              marketplace and notify the seller (requires the seller account to
+              be active and verified).
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>

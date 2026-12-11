@@ -114,6 +114,7 @@ export interface ResolveAutomaticMarkdownUpdateInput {
   listingStatus?: string | null;
   currentAskPricePerSqFt?: number | null;
   currentBuyNowPricePerSqFt?: number | null;
+  floorPrice?: number | null;
   automaticMarkdownEnabled?: boolean | null;
   automaticMarkdownFloorPercent?: number | null;
   automaticMarkdownIntervalDays?: number | null;
@@ -130,6 +131,7 @@ export interface AutomaticMarkdownListingUpdateDecision {
     | "disabled"
     | "listing_not_active"
     | "completed"
+    | "floor_reached"
     | "step_not_due"
     | "invalid_current_price"
     | "invalid_current_buy_now_price"
@@ -921,12 +923,50 @@ export function resolveAutomaticMarkdownListingUpdate(
     };
   }
 
+  const explicitFloorPrice = isPositiveNumber(input.floorPrice)
+    ? roundCurrency(input.floorPrice)
+    : 0;
+  const clampedAskPrice = roundCurrency(
+    Math.max(targetState.currentBaseUnitPrice, explicitFloorPrice),
+  );
+  const targetAskPrice = Math.min(currentAskPrice, clampedAskPrice);
+
   const buyNowRatio =
     currentBuyNowPrice != null ? currentBuyNowPrice / currentAskPrice : null;
+  const rawTargetBuyNowPrice =
+    buyNowRatio == null ? null : roundCurrency(targetAskPrice * buyNowRatio);
   const targetBuyNowPrice =
-    buyNowRatio == null
+    rawTargetBuyNowPrice == null
       ? null
-      : roundCurrency(targetState.currentBaseUnitPrice * buyNowRatio);
+      : Math.min(
+          currentBuyNowPrice!,
+          Math.max(rawTargetBuyNowPrice, explicitFloorPrice),
+        );
+
+  const askUnchanged = targetAskPrice >= currentAskPrice;
+  const buyNowUnchanged =
+    currentBuyNowPrice == null ||
+    targetBuyNowPrice == null ||
+    targetBuyNowPrice >= currentBuyNowPrice;
+
+  if (askUnchanged && buyNowUnchanged) {
+    return {
+      status: "noop",
+      reason: "floor_reached",
+      evaluatedAt,
+      currentStep,
+      targetStep,
+      appliedSteps: 0,
+      baseUnitPrice: inferredBaseUnitPrice,
+      currentAskPricePerSqFt: currentAskPrice,
+      targetAskPricePerSqFt: currentAskPrice,
+      currentBuyNowPricePerSqFt: currentBuyNowPrice,
+      targetBuyNowPricePerSqFt: currentBuyNowPrice,
+      targetPercentOfOriginal: targetState.state.percentOfOriginal,
+      dueAt,
+      lastAppliedAt: toDate(input.automaticMarkdownLastAppliedAt),
+    };
+  }
 
   return {
     status: "ready",
@@ -937,7 +977,7 @@ export function resolveAutomaticMarkdownListingUpdate(
     appliedSteps: targetStep - currentStep,
     baseUnitPrice: inferredBaseUnitPrice,
     currentAskPricePerSqFt: currentAskPrice,
-    targetAskPricePerSqFt: targetState.currentBaseUnitPrice,
+    targetAskPricePerSqFt: targetAskPrice,
     currentBuyNowPricePerSqFt: currentBuyNowPrice,
     targetBuyNowPricePerSqFt: targetBuyNowPrice,
     targetPercentOfOriginal: targetState.state.percentOfOriginal,

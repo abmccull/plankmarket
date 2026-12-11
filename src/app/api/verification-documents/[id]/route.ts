@@ -24,6 +24,6 @@ export async function GET(_request: Request, {params}: {params:Promise<{id:strin
   if (!row || row.deletedAt || !row.readyAt || (actor.role!=="admin" && row.userId!==actor.id)) return new NextResponse(null,{status:404});
   try {
     const {data}=await readPrivateVerificationDocument(verificationDocumentReference(id));
-    return new NextResponse(data,{headers:{"Content-Type":row.mimeType,"Content-Disposition":`attachment; filename="${sanitizeDownloadFileName(row.fileName,row.mimeType as "application/pdf"|"image/png"|"image/jpeg")}"`,"Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
+    return new NextResponse(data,{headers:{"Content-Type":row.mimeType,"Content-Disposition":`attachment; filename="${sanitizeDownloadFileName(row.fileName,row.mimeType as "application/pdf"|"image/png"|"image/jpeg")}"`,"Content-Security-Policy":"default-src 'none'; sandbox","Cache-Control":"private, no-store","X-Content-Type-Options":"nosniff"}});
   } catch { return new NextResponse("Document unavailable. Try again.",{status:503}); }
 }

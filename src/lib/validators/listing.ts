@@ -442,12 +442,41 @@ export const listingSellingRulesSchema = z
   .superRefine(applySellingRuleCrossFieldValidation);
 
 export const listingFormSchema = listingFormSchemaBase.superRefine(
-  applySellingRuleCrossFieldValidation,
+  (data, ctx) => {
+    applySellingRuleCrossFieldValidation(data, ctx);
+    if (
+      data.floorPrice != null &&
+      data.askPricePerSqFt != null &&
+      data.floorPrice > data.askPricePerSqFt
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["floorPrice"],
+        message: "Floor price cannot exceed asking price per sq ft",
+      });
+    }
+  },
 );
 
 export const listingFormUpdateSchema = listingFormSchemaBase
   .partial()
-  .superRefine(applySellingRuleCrossFieldValidation);
+  .extend({
+    status: z.enum(["draft", "active"]).optional(),
+  })
+  .superRefine((data, ctx) => {
+    applySellingRuleCrossFieldValidation(data, ctx);
+    if (
+      data.floorPrice != null &&
+      data.askPricePerSqFt != null &&
+      data.floorPrice > data.askPricePerSqFt
+    ) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        path: ["floorPrice"],
+        message: "Floor price cannot exceed asking price per sq ft",
+      });
+    }
+  });
 
 export const MAX_PUBLIC_FILTER_VALUES = 25;
 export const MAX_PUBLIC_FILTER_TEXT_LENGTH = 100;
@@ -593,7 +622,7 @@ export const listingFilterSchema = z.object({
 });
 
 export const csvListingRowSchemaBase = z.object({
-    title: z.string().min(1),
+    title: z.string().min(1).superRefine(noContactInfo("title")),
     materialType: z.enum([
       "hardwood",
       "engineered",
@@ -667,7 +696,7 @@ export const csvListingRowSchemaBase = z.object({
     locationState: optionalNormalizedUsStateSchema("State"),
     locationZip: z.string().min(5, "ZIP code is required"),
     buyNowPrice: z.coerce.number().optional(),
-    description: z.string().optional(),
+    description: z.string().superRefine(noContactInfo("description")).optional(),
     palletWeight: z.coerce.number().positive("Pallet weight is required"),
     palletLength: z.coerce.number().positive("Pallet length is required"),
     palletWidth: z.coerce.number().positive("Pallet width is required"),

@@ -89,8 +89,9 @@ export function SellerPaymentNotReadyDialog({
         <DialogHeader>
           <DialogTitle>Payment Setup Needed</DialogTitle>
           <DialogDescription>
-            {sellerName} hasn&apos;t finished setting up payment processing yet. We&apos;ve
-            sent them a notification to complete their setup.
+            {sellerName} hasn&apos;t finished setting up payment processing yet.
+            Let the seller know you&apos;re interested — choosing either option
+            below notifies them to complete payment setup.
           </DialogDescription>
         </DialogHeader>
 

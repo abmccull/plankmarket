@@ -4,11 +4,15 @@ import { Badge } from "@/components/ui/badge";
 import { Button } from "@/components/ui/button";
 import { ArrowRight } from "lucide-react";
 import { CarryingCostCalculator } from "@/components/marketing/carrying-cost-calculator";
+import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
 
 export const metadata: Metadata = {
-  title: "Inventory Carrying Cost Calculator | PlankMarket",
+  title: "Inventory Carrying Cost Calculator",
   description:
     "Calculate the true cost of holding surplus flooring inventory. See warehouse, insurance, depreciation, and opportunity costs vs. selling at liquidation prices today.",
+  alternates: {
+    canonical: "/tools/carrying-cost-calculator",
+  },
   openGraph: {
     title: "How Much Is Your Surplus Flooring Costing You Each Month?",
     description:
@@ -65,7 +69,9 @@ export default function CarryingCostCalculatorPage() {
                 <p>
                   Rack space, climate control, property tax allocation, and
                   utilities. Industry averages range from $0.50 to $1.25 per
-                  square foot per month depending on location and facility type.
+                  square foot of warehouse floor space per month, applied to the
+                  pallet footprint of your boxed flooring (~18 sq ft of
+                  warehouse space per 1,000 sq ft of flooring).
                 </p>
               </div>
               <div>
@@ -119,16 +125,18 @@ export default function CarryingCostCalculatorPage() {
               </h2>
               <p className="text-white/80 mb-8 max-w-xl mx-auto text-lg leading-relaxed">
                 List your surplus on PlankMarket and get it in front of verified
-                buyers in supported markets. A 5% seller marketplace fee plus
-                disclosed inventory payment processing applies when it sells.
-                No listing fee.
+                buyers in supported markets. A{" "}
+                {PUBLIC_COMMERCIAL_COPY.sellerMarketplaceFeePercent}% seller
+                marketplace fee plus disclosed inventory payment processing (
+                {PUBLIC_COMMERCIAL_COPY.sellerProcessingLabel}) applies when it
+                sells. No listing fee.
               </p>
-              <Link href="/register?role=seller">
-                <Button size="xl" variant="gold">
+              <Button asChild size="xl" variant="gold">
+                <Link href="/register?role=seller">
                   List Your Surplus Inventory
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
+                  <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
             </div>
           </div>
         </div>
@@ -136,3 +144,4 @@ export default function CarryingCostCalculatorPage() {
     </>
   );
 }
+

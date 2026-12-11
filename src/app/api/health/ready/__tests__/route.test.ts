@@ -70,7 +70,7 @@ describe("GET /api/health/ready", () => {
           buildSha: "89abcdef0123456789abcdef0123456789abcdef",
           commercialPolicyVersion: 1,
           packageVersion: "0.1.0",
-          schemaVersion: "0039",
+          schemaVersion: "0040",
         },
         service: "plankmarket",
       },
@@ -137,5 +137,41 @@ describe("GET /api/health/ready", () => {
         checks: { database: "ok", schema: "not_ready" },
       }),
     );
+  });
+
+  it("prefers dedicated HEALTH_READY_SECRET over CRON_SECRET when configured", async () => {
+    const previousHealthSecret = process.env.HEALTH_READY_SECRET;
+    process.env.HEALTH_READY_SECRET = "fedcba9876543210fedcba9876543210";
+    mocks.execute.mockResolvedValue([
+      {
+        schemaReady: true,
+        missingArtifactCount: 0,
+        missingArtifacts: [],
+      },
+    ]);
+
+    try {
+      const cronAttempt = await GET(
+        new Request("https://www.plankmarket.com/api/health/ready", {
+          headers: { authorization: `Bearer ${process.env.CRON_SECRET}` },
+        }),
+      );
+      expect(cronAttempt.status).toBe(401);
+
+      const dedicatedAttempt = await GET(
+        new Request("https://www.plankmarket.com/api/health/ready", {
+          headers: {
+            authorization: `Bearer ${process.env.HEALTH_READY_SECRET}`,
+          },
+        }),
+      );
+      expect(dedicatedAttempt.status).toBe(200);
+    } finally {
+      if (previousHealthSecret === undefined) {
+        delete process.env.HEALTH_READY_SECRET;
+      } else {
+        process.env.HEALTH_READY_SECRET = previousHealthSecret;
+      }
+    }
   });
 });

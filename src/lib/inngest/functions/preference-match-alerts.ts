@@ -27,7 +27,12 @@ export const preferenceMatchAlerts = inngest.createFunction(
         where: eq(listings.id, listingId),
         with: {
           seller: {
-            columns: { id: true, name: true },
+            columns: {
+              id: true,
+              name: true,
+              active: true,
+              verificationStatus: true,
+            },
           },
         },
       });
@@ -39,7 +44,7 @@ export const preferenceMatchAlerts = inngest.createFunction(
     const directPurchaseUnitPrice = getDirectPurchaseUnitPrice(listing);
 
     const matchingBuyers = await step.run("find-matching-buyers", async () => {
-      // Fetch all buyer preferences
+      // Fetch all active buyer preferences
       const allBuyerPrefs = await db
         .select({
           userId: userPreferences.userId,
@@ -59,6 +64,7 @@ export const preferenceMatchAlerts = inngest.createFunction(
         .where(
           and(
             eq(userPreferences.role, "buyer"),
+            eq(users.active, true),
             // Only buyers who have set at least one preferred material type
             sql`${userPreferences.preferredMaterialTypes} IS NOT NULL`,
             // Buyer's preferredMaterialTypes includes the listing's materialType
@@ -159,7 +165,7 @@ export const preferenceMatchAlerts = inngest.createFunction(
                 userId: buyer.userId,
                 type: "listing_match",
                 title: "New listing matches your preferences",
-                message: `A new ${escapeHtml(listing.materialType.replace("_", " "))} listing "${escapeHtml(listing.title)}" is available for $${directPurchaseUnitPrice.toFixed(2)}/sq ft direct purchase.`,
+                message: `A new ${listing.materialType.replace(/_/g, " ")} listing "${listing.title}" is available for $${directPurchaseUnitPrice.toFixed(2)}/sq ft direct purchase.`,
                 data: {
                   listingId: listing.id,
                   listingSlug: listing.slug,
@@ -190,7 +196,7 @@ export const preferenceMatchAlerts = inngest.createFunction(
               message: {
                 from: env.EMAIL_FROM,
                 to: buyer.buyerEmail,
-                subject: `New listing matches your preferences: ${escapeHtml(listing.title)}`,
+                subject: `New listing matches your preferences: ${listing.title}`,
                 html: `
                 <p>Hi ${escapeHtml(buyer.buyerName ?? "")},</p>
                 <p>A new listing that matches your material preferences just went live on PlankMarket.</p>
@@ -215,7 +221,7 @@ export const preferenceMatchAlerts = inngest.createFunction(
                     listing.locationState
                       ? `<tr>
                     <td style="padding:8px 0;font-weight:bold;color:#555;">Location</td>
-                    <td style="padding:8px 0;">${listing.locationCity ? `${escapeHtml(listing.locationCity)}, ` : ""}${escapeHtml(listing.locationState ?? "")}${listing.locationZip ? ` ${escapeHtml(listing.locationZip)}` : ""}</td>
+                    <td style="padding:8px 0;">${escapeHtml(listing.locationState)}</td>
                   </tr>`
                       : ""
                   }

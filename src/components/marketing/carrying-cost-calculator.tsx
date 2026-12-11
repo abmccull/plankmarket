@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import {
   Card,
@@ -30,6 +30,12 @@ import {
   Clock,
 } from "lucide-react";
 import { formatCurrency } from "@/lib/utils";
+import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
+
+// Packaged flooring stacks ~1,000 sq ft per standard 48"x40" pallet,
+// which occupies ~18 sq ft of warehouse floor space including rack/aisle allocation.
+export const FLOORING_SQFT_PER_PALLET = 1000;
+export const WAREHOUSE_SQFT_PER_PALLET = 18;
 
 const INVENTORY_TYPES = [
   { value: "overstock", label: "Overstock (current product)", rate: "2", description: "Still in production, just excess quantity. Loses ~1.5-3% per month from carrying costs and market pressure." },
@@ -41,7 +47,7 @@ const INVENTORY_TYPES = [
   { value: "custom", label: "Custom rate", rate: "", description: "Set your own monthly depreciation rate." },
 ] as const;
 
-interface CalculatorInputs {
+export interface CalculatorInputs {
   inventoryValue: string;
   sqft: string;
   warehouseCostPerSqFt: string;
@@ -59,9 +65,14 @@ function parseNum(val: string): number {
   return isNaN(n) ? 0 : n;
 }
 
-function calculate(inputs: CalculatorInputs) {
+export function estimateWarehouseFootprintSqFt(flooringSqFt: number): number {
+  if (flooringSqFt <= 0) return 0;
+  return (flooringSqFt / FLOORING_SQFT_PER_PALLET) * WAREHOUSE_SQFT_PER_PALLET;
+}
+
+export function calculateCarryingCosts(inputs: CalculatorInputs) {
   const value = parseNum(inputs.inventoryValue);
-  const sqft = parseNum(inputs.sqft);
+  const flooringSqft = parseNum(inputs.sqft);
   const warehouseRate = parseNum(inputs.warehouseCostPerSqFt);
   const insuranceRate = parseNum(inputs.insuranceRate);
   const capitalRate = parseNum(inputs.capitalRate);
@@ -70,8 +81,12 @@ function calculate(inputs: CalculatorInputs) {
   const discount = parseNum(inputs.liquidationDiscount);
   const sellThrough = parseNum(inputs.monthlySellThrough) / 100;
 
+  const estimatedPallets =
+    flooringSqft > 0 ? Math.ceil(flooringSqft / FLOORING_SQFT_PER_PALLET) : 0;
+  const initialWarehouseSqft = estimateWarehouseFootprintSqFt(flooringSqft);
+
   // Month-1 costs (displayed in the breakdown card)
-  const monthlyStorage = sqft * warehouseRate;
+  const monthlyStorage = initialWarehouseSqft * warehouseRate;
   const monthlyInsurance = value * (insuranceRate / 100);
   const monthlyDepreciation = value * depRate;
   const monthlyCapitalCost = value * (capitalRate / 100 / 12);
@@ -79,35 +94,31 @@ function calculate(inputs: CalculatorInputs) {
   const monthlyCashCosts = monthlyStorage + monthlyInsurance + monthlyCapitalCost;
   const totalMonthly = monthlyCashCosts + monthlyDepreciation;
 
-  // Month-by-month simulation.
+  // Month-by-month compounding simulation.
   // Each month: inventory value shrinks from depreciation (value erosion) and
   // sell-through (revenue recovered). Cash costs (storage, insurance, capital)
-  // are calculated on the current depreciated value and declining sqft.
-  // Depreciation is NOT added to cash costs — it shows up as lower remaining value.
+  // are calculated on the current depreciated value and declining warehouse footprint.
   let cumulativeCashCosts = 0;
   let totalDepreciationLoss = 0;
   let remainingValue = value;
-  let remainingSqft = sqft;
+  let remainingWarehouseSqft = initialWarehouseSqft;
   let revenueRecovered = 0;
 
   for (let m = 0; m < months; m++) {
-    // Cash costs for this month (on current remaining value/sqft)
-    const mStorage = remainingSqft * warehouseRate;
+    const mStorage = remainingWarehouseSqft * warehouseRate;
     const mInsurance = remainingValue * (insuranceRate / 100);
     const mCapital = remainingValue * (capitalRate / 100 / 12);
     cumulativeCashCosts += mStorage + mInsurance + mCapital;
 
-    // Depreciation erodes the inventory's market value
     const mDepLoss = remainingValue * depRate;
     totalDepreciationLoss += mDepLoss;
     remainingValue -= mDepLoss;
 
-    // Sell-through: revenue recovered at current (depreciated) value
     if (sellThrough > 0) {
       const sold = remainingValue * sellThrough;
       revenueRecovered += sold;
       remainingValue -= sold;
-      remainingSqft *= (1 - sellThrough);
+      remainingWarehouseSqft *= 1 - sellThrough;
     }
   }
 
@@ -127,17 +138,18 @@ function calculate(inputs: CalculatorInputs) {
   if (totalMonthly > 0) {
     let cumLoss = 0;
     let remVal = value;
-    let remSqft = sqft;
+    let remWarehouseSqft = initialWarehouseSqft;
     for (let m = 1; m <= 120; m++) {
-      cumLoss += remSqft * warehouseRate
-        + remVal * (insuranceRate / 100)
-        + remVal * (capitalRate / 100 / 12);
+      cumLoss +=
+        remWarehouseSqft * warehouseRate +
+        remVal * (insuranceRate / 100) +
+        remVal * (capitalRate / 100 / 12);
       const dep = remVal * depRate;
       cumLoss += dep;
       remVal -= dep;
       if (sellThrough > 0) {
-        remVal *= (1 - sellThrough);
-        remSqft *= (1 - sellThrough);
+        remVal *= 1 - sellThrough;
+        remWarehouseSqft *= 1 - sellThrough;
       }
       if (cumLoss >= discountLoss) {
         breakEvenMonths = m;
@@ -147,6 +159,8 @@ function calculate(inputs: CalculatorInputs) {
   }
 
   return {
+    estimatedPallets,
+    warehouseFootprintSqFt: initialWarehouseSqft,
     monthlyStorage,
     monthlyInsurance,
     monthlyDepreciation,
@@ -166,25 +180,73 @@ function calculate(inputs: CalculatorInputs) {
   };
 }
 
-export function CarryingCostCalculator() {
-  const [inputs, setInputs] = useState<CalculatorInputs>({
-    inventoryValue: "",
-    sqft: "",
-    warehouseCostPerSqFt: "0.75",
-    insuranceRate: "0.5",
-    capitalRate: "12",
-    depreciationRate: "4",
-    inventoryType: "slow-moving",
-    months: 6,
-    liquidationDiscount: "40",
-    monthlySellThrough: "",
-  });
+const DEFAULT_CALCULATOR_INPUTS: CalculatorInputs = {
+  inventoryValue: "",
+  sqft: "",
+  warehouseCostPerSqFt: "0.75",
+  insuranceRate: "0.5",
+  capitalRate: "12",
+  depreciationRate: "4",
+  inventoryType: "slow-moving",
+  months: 6,
+  liquidationDiscount: "40",
+  monthlySellThrough: "",
+};
 
-  const update = (field: keyof CalculatorInputs, value: string | number) => {
-    setInputs((prev) => ({ ...prev, [field]: value }));
+const noopSubscribe = () => () => {};
+function getLocationSearch(): string {
+  return typeof window === "undefined" ? "" : window.location.search;
+}
+function getServerLocationSearch(): string {
+  return "";
+}
+
+function parseQueryDefaults(search: string): Partial<CalculatorInputs> {
+  if (!search) return {};
+  const params = new URLSearchParams(search);
+  const paramValue = params.get("value");
+  const paramMonths = params.get("months");
+  const paramDiscount = params.get("discount");
+  const parsed: Partial<CalculatorInputs> = {};
+  if (paramValue && /^\d+(\.\d+)?$/.test(paramValue.replace(/,/g, ""))) {
+    const numericVal = Number(paramValue.replace(/,/g, ""));
+    if (Number.isFinite(numericVal) && numericVal > 0) {
+      parsed.inventoryValue = numericVal.toLocaleString("en-US");
+    }
+  }
+  if (paramMonths) {
+    const parsedMonths = Number.parseInt(paramMonths, 10);
+    if (Number.isFinite(parsedMonths) && parsedMonths >= 1 && parsedMonths <= 24) {
+      parsed.months = parsedMonths;
+    }
+  }
+  if (paramDiscount) {
+    const parsedDiscount = Number.parseFloat(paramDiscount);
+    if (Number.isFinite(parsedDiscount) && parsedDiscount >= 0 && parsedDiscount <= 95) {
+      parsed.liquidationDiscount = String(parsedDiscount);
+    }
+  }
+  return parsed;
+}
+
+export function CarryingCostCalculator() {
+  const search = useSyncExternalStore(
+    noopSubscribe,
+    getLocationSearch,
+    getServerLocationSearch,
+  );
+  const [overrides, setOverrides] = useState<Partial<CalculatorInputs>>({});
+  const inputs: CalculatorInputs = {
+    ...DEFAULT_CALCULATOR_INPUTS,
+    ...parseQueryDefaults(search),
+    ...overrides,
   };
 
-  const results = calculate(inputs);
+  const update = (field: keyof CalculatorInputs, value: string | number) => {
+    setOverrides((prev) => ({ ...prev, [field]: value }));
+  };
+
+  const results = calculateCarryingCosts(inputs);
   const hasValue = parseNum(inputs.inventoryValue) > 0;
 
   return (
@@ -216,7 +278,7 @@ export function CarryingCostCalculator() {
           </div>
 
           <div className="space-y-1.5">
-            <Label htmlFor="calc-sqft">Square footage of inventory</Label>
+            <Label htmlFor="calc-sqft">Flooring lot size (sq ft)</Label>
             <Input
               id="calc-sqft"
               type="text"
@@ -225,6 +287,11 @@ export function CarryingCostCalculator() {
               value={inputs.sqft}
               onChange={(e) => update("sqft", e.target.value)}
             />
+            <p className="text-xs text-muted-foreground">
+              {results.estimatedPallets > 0
+                ? `Est. ${results.estimatedPallets.toLocaleString()} pallet${results.estimatedPallets === 1 ? "" : "s"} (~${Math.round(results.warehouseFootprintSqFt).toLocaleString()} sq ft warehouse floor footprint)`
+                : "Converted to pallet warehouse footprint (~18 sq ft of floor/aisle space per 1,000 sq ft of boxed flooring)."}
+            </p>
           </div>
 
           <Separator />
@@ -382,7 +449,7 @@ export function CarryingCostCalculator() {
             </summary>
             <div className="mt-4 space-y-4">
               <div className="space-y-1.5">
-                <Label htmlFor="calc-warehouse">Warehouse cost ($/sq ft/month)</Label>
+                <Label htmlFor="calc-warehouse">Warehouse floor rent ($/warehouse sq ft/month)</Label>
                 <div className="relative">
                   <span className="absolute left-3 top-1/2 -translate-y-1/2 text-muted-foreground text-sm">$</span>
                   <Input
@@ -394,6 +461,9 @@ export function CarryingCostCalculator() {
                     className="pl-7"
                   />
                 </div>
+                <p className="text-xs text-muted-foreground">
+                  Applied to estimated pallet footprint (~18 warehouse sq ft per 1,000 sq ft of flooring).
+                </p>
               </div>
               <div className="space-y-1.5">
                 <Label htmlFor="calc-insurance">Insurance rate (monthly %)</Label>
@@ -504,7 +574,7 @@ export function CarryingCostCalculator() {
 
         {/* Recovery comparison */}
         {hasValue && (
-          <Card className="border-destructive/20">
+          <Card className={results.costOfWaiting >= 0 ? "border-destructive/20" : "border-secondary/30"}>
             <CardHeader className="pb-3">
               <CardTitle className="font-display text-lg">
                 Recovery Comparison
@@ -540,17 +610,31 @@ export function CarryingCostCalculator() {
               </div>
 
               {/* Delta */}
-              <div className="rounded-lg bg-destructive/10 border border-destructive/30 p-4 text-center">
-                <div className="text-sm font-medium text-destructive mb-1">
-                  Holding costs you
+              {results.costOfWaiting >= 0 ? (
+                <div className="rounded-lg bg-destructive/10 border border-destructive/30 p-4 text-center">
+                  <div className="text-sm font-medium text-destructive mb-1">
+                    Holding costs you
+                  </div>
+                  <div className="text-3xl font-bold tabular-nums text-destructive">
+                    {formatCurrency(results.costOfWaiting)}
+                  </div>
+                  <div className="text-sm text-muted-foreground mt-2">
+                    over {inputs.months} {inputs.months === 1 ? "month" : "months"}
+                  </div>
                 </div>
-                <div className="text-3xl font-bold tabular-nums text-destructive">
-                  {formatCurrency(results.costOfWaiting)}
+              ) : (
+                <div className="rounded-lg bg-secondary/10 border border-secondary/30 p-4 text-center">
+                  <div className="text-sm font-medium text-secondary mb-1">
+                    Normal sell-through outperforms immediate liquidation by
+                  </div>
+                  <div className="text-3xl font-bold tabular-nums text-secondary">
+                    {formatCurrency(Math.abs(results.costOfWaiting))}
+                  </div>
+                  <div className="text-sm text-muted-foreground mt-2">
+                    over {inputs.months} {inputs.months === 1 ? "month" : "months"} — consider liquidating only slower-moving SKUs
+                  </div>
                 </div>
-                <div className="text-sm text-muted-foreground mt-2">
-                  over {inputs.months} {inputs.months === 1 ? "month" : "months"}
-                </div>
-              </div>
+              )}
 
               {/* Break-even insight */}
               {results.breakEvenMonths < Infinity && results.breakEvenMonths > 0 && (
@@ -564,15 +648,18 @@ export function CarryingCostCalculator() {
 
               {/* CTA */}
               <div className="pt-2">
-                <Link href="/register?role=seller">
-                  <Button variant="gold" size="lg" className="w-full">
+                <Button asChild variant="gold" size="lg" className="w-full">
+                  <Link href="/register?role=seller">
                     List Your Surplus Inventory
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
+                    <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
                 <p className="text-xs text-muted-foreground text-center mt-2">
-                  Free to list. A 5% seller marketplace fee plus disclosed
-                  inventory payment processing applies when you sell.
+                  Free to list up to 10 active lots. A{" "}
+                  {PUBLIC_COMMERCIAL_COPY.sellerMarketplaceFeePercent}% seller
+                  marketplace fee plus disclosed inventory payment processing (
+                  {PUBLIC_COMMERCIAL_COPY.sellerProcessingLabel}) applies when
+                  you sell.
                 </p>
               </div>
             </CardContent>

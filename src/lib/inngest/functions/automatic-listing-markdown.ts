@@ -5,11 +5,15 @@ import {
   agentActions,
   listings,
   notifications,
+  users,
 } from "@/server/db/schema";
 import { and, eq, gt } from "drizzle-orm";
 import { resolveAutomaticMarkdownListingUpdate } from "@/lib/listing-pricing";
 
 const AUTOMATIC_MARKDOWN_BATCH_SIZE = 100;
+
+const AUTOMATIC_MARKDOWN_EVENT_PREFIX = "automatic-listing-markdown:";
+const AUTOMATIC_MARKDOWN_CURSOR_DELIMITER = "|after:";
 
 interface AutomaticListingMarkdownPageEvent {
   data: {
@@ -17,21 +21,43 @@ interface AutomaticListingMarkdownPageEvent {
   };
 }
 
+export function buildAutomaticMarkdownContinuationEventId(
+  runId: string,
+  afterListingId: string,
+): string {
+  return `${AUTOMATIC_MARKDOWN_EVENT_PREFIX}${runId}${AUTOMATIC_MARKDOWN_CURSOR_DELIMITER}${afterListingId}`;
+}
+
+export function extractAutomaticMarkdownRunId(
+  eventId?: string | null,
+): string | null {
+  if (!eventId || !eventId.startsWith(AUTOMATIC_MARKDOWN_EVENT_PREFIX)) {
+    return null;
+  }
+  const rest = eventId.slice(AUTOMATIC_MARKDOWN_EVENT_PREFIX.length);
+  const cursorIdx = rest.indexOf(AUTOMATIC_MARKDOWN_CURSOR_DELIMITER);
+  const runId = cursorIdx >= 0 ? rest.slice(0, cursorIdx) : rest;
+  return runId.length > 0 ? runId : null;
+}
+
 async function loadAutomaticMarkdownCandidateIds(afterListingId?: string) {
   const where = afterListingId
     ? and(
         eq(listings.status, "active"),
         eq(listings.automaticMarkdownEnabled, true),
+        eq(users.active, true),
         gt(listings.id, afterListingId),
       )
     : and(
         eq(listings.status, "active"),
         eq(listings.automaticMarkdownEnabled, true),
+        eq(users.active, true),
       );
 
   const rows = await db
     .select({ id: listings.id })
     .from(listings)
+    .innerJoin(users, eq(listings.sellerId, users.id))
     .where(where)
     .orderBy(listings.id)
     .limit(AUTOMATIC_MARKDOWN_BATCH_SIZE + 1);
@@ -46,9 +72,11 @@ export const automaticListingMarkdownScheduler = inngest.createFunction(
   },
   { cron: "0 5 * * *" },
   async ({ step }) => {
-    const queuedAt = new Date().toISOString();
+    const queuedAt = await step.run("capture-run-id", async () =>
+      new Date().toISOString(),
+    );
     await step.sendEvent("queue-automatic-listing-markdown-page", {
-      id: `automatic-listing-markdown:${queuedAt}`,
+      id: `${AUTOMATIC_MARKDOWN_EVENT_PREFIX}${queuedAt}`,
       name: PLANKMARKET_EVENTS.automaticListingMarkdownPage,
       data: {},
     });
@@ -84,11 +112,23 @@ export async function processAutomaticListingMarkdownPage(
         return { listingId, applied: false, reason: "listing_missing" } as const;
       }
 
+      const [seller] = await tx
+        .select({ active: users.active })
+        .from(users)
+        .where(eq(users.id, listing.sellerId))
+        .limit(1);
+
+      if (!seller || seller.active !== true) {
+        return { listingId, applied: false, reason: "seller_inactive" } as const;
+      }
+
       const decision = resolveAutomaticMarkdownListingUpdate({
         listingStatus: listing.status,
         currentAskPricePerSqFt: Number(listing.askPricePerSqFt),
         currentBuyNowPricePerSqFt:
           listing.buyNowPrice == null ? null : Number(listing.buyNowPrice),
+        floorPrice:
+          listing.floorPrice == null ? null : Number(listing.floorPrice),
         automaticMarkdownEnabled: listing.automaticMarkdownEnabled,
         automaticMarkdownFloorPercent:
           listing.automaticMarkdownFloorPercent,
@@ -142,6 +182,8 @@ export async function processAutomaticListingMarkdownPage(
           newAskPrice,
           oldBuyNowPrice,
           newBuyNowPrice,
+          floorPrice:
+            listing.floorPrice == null ? null : Number(listing.floorPrice),
           floorPercent: listing.automaticMarkdownFloorPercent,
           intervalDays: listing.automaticMarkdownIntervalDays,
           dueAt: dueAtIso,
@@ -198,14 +240,24 @@ export const automaticListingMarkdown = inngest.createFunction(
   },
   { event: PLANKMARKET_EVENTS.automaticListingMarkdownPage },
   async ({ event, step }) => {
-    const page = event.data as AutomaticListingMarkdownPageEvent["data"];
+    const page = (event.data ?? {}) as AutomaticListingMarkdownPageEvent["data"];
+    const runId =
+      extractAutomaticMarkdownRunId(event.id) ??
+      (typeof event.ts === "number" && Number.isFinite(event.ts)
+        ? new Date(event.ts).toISOString().slice(0, 10)
+        : await step.run("capture-fallback-run-id", async () =>
+            new Date().toISOString().slice(0, 10),
+          ));
     const result = await step.run("apply-automatic-markdown-page", async () => {
       return processAutomaticListingMarkdownPage(page);
     });
 
     if (result.nextCursor) {
       await step.sendEvent("queue-next-automatic-listing-markdown-page", {
-        id: `automatic-listing-markdown:${result.nextCursor.afterListingId}`,
+        id: buildAutomaticMarkdownContinuationEventId(
+          runId,
+          result.nextCursor.afterListingId,
+        ),
         name: PLANKMARKET_EVENTS.automaticListingMarkdownPage,
         data: {
           afterListingId: result.nextCursor.afterListingId,
@@ -216,3 +268,4 @@ export const automaticListingMarkdown = inngest.createFunction(
     return result;
   },
 );
+

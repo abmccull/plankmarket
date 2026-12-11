@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import Link from "next/link";
 import { trpc } from "@/lib/trpc/client";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -57,7 +58,8 @@ export function EditSavedSearchDialog({
 
   const updateSearch = trpc.search.updateSavedSearch.useMutation();
   const badges = getFilterBadges(search.filters);
-  const browseUrl = `/listings?${filtersToSearchParams(search.filters)}`;
+  const filterQuery = filtersToSearchParams(search.filters);
+  const browseUrl = `/listings${filterQuery ? `?${filterQuery}` : ""}`;
 
   const toggleChannel = (channel: AlertChannel) => {
     setAlertChannels((prev) => {
@@ -124,12 +126,12 @@ export function EditSavedSearchDialog({
                 </span>
               )}
             </div>
-            <a
+            <Link
               href={browseUrl}
-              className="text-xs text-primary hover:underline"
+              className="text-xs text-primary hover:underline inline-block"
             >
               View or modify filters on the browse page
-            </a>
+            </Link>
           </div>
 
           {/* Alert toggle */}
@@ -138,6 +140,7 @@ export function EditSavedSearchDialog({
             <button
               type="button"
               role="switch"
+              aria-label="Enable search alerts"
               aria-checked={alertEnabled}
               onClick={() => setAlertEnabled(!alertEnabled)}
               className={`relative inline-flex h-6 w-11 shrink-0 cursor-pointer rounded-full border-2 border-transparent transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 ${
@@ -155,11 +158,12 @@ export function EditSavedSearchDialog({
           {/* Frequency */}
           <div className={`space-y-2 ${!alertEnabled ? "opacity-50 pointer-events-none" : ""}`}>
             <Label>Frequency</Label>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               {FREQUENCY_OPTIONS.map((opt) => (
                 <button
                   key={opt.value}
                   type="button"
+                  aria-pressed={alertFrequency === opt.value}
                   onClick={() => setAlertFrequency(opt.value)}
                   className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
                     alertFrequency === opt.value
@@ -176,13 +180,14 @@ export function EditSavedSearchDialog({
           {/* Channels */}
           <div className={`space-y-2 ${!alertEnabled ? "opacity-50 pointer-events-none" : ""}`}>
             <Label>Channels</Label>
-            <div className="flex gap-2">
+            <div className="flex flex-wrap gap-2">
               {CHANNEL_OPTIONS.map((opt) => {
                 const active = alertChannels.includes(opt.value);
                 return (
                   <button
                     key={opt.value}
                     type="button"
+                    aria-pressed={active}
                     onClick={() => toggleChannel(opt.value)}
                     className={`rounded-md px-3 py-1.5 text-sm font-medium transition-colors ${
                       active
@@ -200,10 +205,15 @@ export function EditSavedSearchDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={() => onOpenChange(false)}>
+          <Button
+            type="button"
+            variant="outline"
+            onClick={() => onOpenChange(false)}
+          >
             Cancel
           </Button>
           <Button
+            type="button"
             onClick={handleSave}
             disabled={updateSearch.isPending || !name.trim()}
           >

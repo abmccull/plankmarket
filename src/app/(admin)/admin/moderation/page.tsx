@@ -13,45 +13,69 @@ import {
   SelectValue,
 } from "@/components/ui/select";
 import { Textarea } from "@/components/ui/textarea";
+import { QueryErrorState, StatePanelLoading } from "@/components/ui/state-panel";
 import { toast } from "sonner";
-import { Loader2, CheckCircle2, XCircle, AlertTriangle, Shield } from "lucide-react";
+import {
+  Loader2,
+  CheckCircle2,
+  XCircle,
+  AlertTriangle,
+  Shield,
+} from "lucide-react";
 import { getErrorMessage } from "@/lib/utils";
 import { formatDistanceToNow } from "date-fns";
 
 export default function ModerationPage() {
-  const [filter, setFilter] = useState<"unreviewed" | "reviewed" | "all">("unreviewed");
+  const [filter, setFilter] = useState<"unreviewed" | "reviewed" | "all">(
+    "unreviewed",
+  );
   const [page, setPage] = useState(1);
+  const [reviewingId, setReviewingId] = useState<string | null>(null);
 
-  const { data, isLoading, refetch } = trpc.admin.getContentViolations.useQuery({
+  const violationsQuery = trpc.admin.getContentViolations.useQuery({
     reviewed: filter === "all" ? undefined : filter === "reviewed",
     page,
     limit: 20,
   });
 
   const reviewMutation = trpc.admin.reviewContentViolation.useMutation({
-    onSuccess: () => {
-      toast.success("Violation reviewed");
-      refetch();
+    onSuccess: (_data, variables) => {
+      toast.success(
+        variables.falsePositive
+          ? "Marked as false positive and adjusted user strike counter"
+          : "Violation confirmed",
+      );
+      setReviewingId(null);
+      void violationsQuery.refetch();
     },
     onError: (error) => {
       toast.error(getErrorMessage(error));
+      setReviewingId(null);
     },
   });
 
+  const data = violationsQuery.data;
+
   return (
     <div className="space-y-6">
-      <div className="flex items-center justify-between">
+      <div className="flex flex-wrap items-center justify-between gap-4">
         <div>
           <h1 className="text-2xl font-bold flex items-center gap-2">
             <Shield className="h-6 w-6" />
             Content Moderation
           </h1>
           <p className="text-muted-foreground mt-1">
-            Review flagged content violations
+            Review flagged content violations and anti-circumvention strikes
           </p>
         </div>
-        <Select value={filter} onValueChange={(v) => { setFilter(v as typeof filter); setPage(1); }}>
-          <SelectTrigger className="w-[180px]">
+        <Select
+          value={filter}
+          onValueChange={(v) => {
+            setFilter(v as typeof filter);
+            setPage(1);
+          }}
+        >
+          <SelectTrigger className="w-[180px]" aria-label="Filter violations">
             <SelectValue />
           </SelectTrigger>
           <SelectContent>
@@ -62,10 +86,15 @@ export default function ModerationPage() {
         </Select>
       </div>
 
-      {isLoading ? (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
+      {violationsQuery.isLoading ? (
+        <StatePanelLoading label="Loading content violations" rows={4} />
+      ) : violationsQuery.isError ? (
+        <QueryErrorState
+          title="Moderation queue unavailable"
+          description="We could not load content violations. Try again to reload."
+          onRetry={() => void violationsQuery.refetch()}
+          isRetrying={violationsQuery.isFetching}
+        />
       ) : !data?.violations.length ? (
         <Card>
           <CardContent className="py-12 text-center text-muted-foreground">
@@ -79,13 +108,15 @@ export default function ModerationPage() {
               key={violation.id}
               violation={violation}
               onReview={(falsePositive, notes) => {
+                setReviewingId(violation.id);
                 reviewMutation.mutate({
                   violationId: violation.id,
                   falsePositive,
                   adminNotes: notes,
                 });
               }}
-              isReviewing={reviewMutation.isPending}
+              isReviewing={reviewingId === violation.id}
+              anyPending={reviewingId !== null}
             />
           ))}
 
@@ -123,6 +154,7 @@ function ViolationCard({
   violation,
   onReview,
   isReviewing,
+  anyPending,
 }: {
   violation: {
     id: string;
@@ -132,7 +164,7 @@ function ViolationCard({
     reviewed: boolean;
     falsePositive: boolean;
     adminNotes: string | null;
-    createdAt: Date;
+    createdAt: Date | string;
     user: {
       id: string;
       name: string;
@@ -143,21 +175,30 @@ function ViolationCard({
   };
   onReview: (falsePositive: boolean, notes?: string) => void;
   isReviewing: boolean;
+  anyPending: boolean;
 }) {
   const [notes, setNotes] = useState("");
-  const detections = violation.detections as Array<{ type: string; match: string; level: string }>;
+  const detections = Array.isArray(violation.detections)
+    ? (violation.detections as Array<{
+        type?: string;
+        match?: string;
+        level?: string;
+      }>)
+    : [];
 
   return (
     <Card>
       <CardHeader className="pb-3">
-        <div className="flex items-start justify-between">
+        <div className="flex items-start justify-between gap-2">
           <div>
             <CardTitle className="text-base">
               {violation.user.businessName || violation.user.name}
             </CardTitle>
             <p className="text-xs text-muted-foreground">
               {violation.user.email} &middot; {violation.user.role} &middot;{" "}
-              {formatDistanceToNow(new Date(violation.createdAt), { addSuffix: true })}
+              {formatDistanceToNow(new Date(violation.createdAt), {
+                addSuffix: true,
+              })}
             </p>
           </div>
           <div className="flex items-center gap-2">
@@ -190,13 +231,15 @@ function ViolationCard({
         </div>
 
         {/* Detections */}
-        <div className="flex flex-wrap gap-2">
-          {detections.map((d, i) => (
-            <Badge key={i} variant="destructive" className="text-xs">
-              {d.type}: {d.match}
-            </Badge>
-          ))}
-        </div>
+        {detections.length > 0 && (
+          <div className="flex flex-wrap gap-2">
+            {detections.map((d, i) => (
+              <Badge key={i} variant="destructive" className="text-xs">
+                {d.type ?? "match"}: {d.match ?? String(d)}
+              </Badge>
+            ))}
+          </div>
+        )}
 
         {/* Admin notes (if reviewed) */}
         {violation.reviewed && violation.adminNotes && (
@@ -220,18 +263,26 @@ function ViolationCard({
                 size="sm"
                 variant="outline"
                 onClick={() => onReview(true, notes || undefined)}
-                disabled={isReviewing}
+                disabled={anyPending}
               >
-                <CheckCircle2 className="h-3 w-3 mr-1" />
+                {isReviewing ? (
+                  <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                ) : (
+                  <CheckCircle2 className="h-3 w-3 mr-1" />
+                )}
                 False Positive
               </Button>
               <Button
                 size="sm"
                 variant="destructive"
                 onClick={() => onReview(false, notes || undefined)}
-                disabled={isReviewing}
+                disabled={anyPending}
               >
-                <XCircle className="h-3 w-3 mr-1" />
+                {isReviewing ? (
+                  <Loader2 className="h-3 w-3 mr-1 animate-spin" />
+                ) : (
+                  <XCircle className="h-3 w-3 mr-1" />
+                )}
                 Confirm Violation
               </Button>
             </div>

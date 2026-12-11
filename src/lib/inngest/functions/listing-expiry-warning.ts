@@ -1,24 +1,30 @@
 import { inngest } from "../client";
 import { db } from "@/server/db";
 import { listings } from "@/server/db/schema/listings";
+import { buyerRequests } from "@/server/db/schema/buyer-requests";
+import { orders } from "@/server/db/schema/orders";
 import { users } from "@/server/db/schema/users";
-import { eq, and, lte, gte } from "drizzle-orm";
+import { eq, and, lte, gte, isNotNull, sql } from "drizzle-orm";
 import { sendEmailOrThrow } from "@/lib/email/delivery";
 import { buildEmailIdempotencyKey } from "@/lib/email/delivery-policy";
 import { env } from "@/env";
 import { escapeHtml } from "@/lib/utils";
+
+function sanitizeSubjectText(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
 
 export const listingExpiryWarning = inngest.createFunction(
   { id: "listing-expiry-warning", name: "Send Listing Expiry Warnings" },
   { cron: "0 9 * * *" }, // Daily at 9 AM
   async ({ step }) => {
     const results = await step.run("fetch-expiring-listings", async () => {
-      // Find listings expiring in 7 days
+      // Find active listings from active sellers expiring in 7 days
       const sevenDaysFromNow = new Date(
-        Date.now() + 7 * 24 * 60 * 60 * 1000
+        Date.now() + 7 * 24 * 60 * 60 * 1000,
       );
       const eightDaysFromNow = new Date(
-        Date.now() + 8 * 24 * 60 * 60 * 1000
+        Date.now() + 8 * 24 * 60 * 60 * 1000,
       );
 
       const expiringListings = await db
@@ -35,9 +41,10 @@ export const listingExpiryWarning = inngest.createFunction(
         .where(
           and(
             eq(listings.status, "active"),
+            eq(users.active, true),
             gte(listings.expiresAt, sevenDaysFromNow),
-            lte(listings.expiresAt, eightDaysFromNow)
-          )
+            lte(listings.expiresAt, eightDaysFromNow),
+          ),
         );
 
       return expiringListings;
@@ -61,7 +68,7 @@ export const listingExpiryWarning = inngest.createFunction(
             message: {
               from: env.EMAIL_FROM,
               to: listing.sellerEmail,
-              subject: `Your listing "${escapeHtml(listing.listingTitle)}" expires in 7 days`,
+              subject: `Your listing "${sanitizeSubjectText(listing.listingTitle)}" expires in 7 days`,
               html: `
               <p>Hi ${escapeHtml(listing.sellerName ?? "")},</p>
               <p>Your listing "<strong>${escapeHtml(listing.listingTitle)}</strong>" will expire in 7 days on ${listing.expiresAt ? new Date(listing.expiresAt).toLocaleDateString() : "soon"}.</p>
@@ -80,7 +87,7 @@ export const listingExpiryWarning = inngest.createFunction(
           failures.push(error);
           console.error(
             `Failed to send expiry warning for listing ${listing.listingId}:`,
-            error
+            error,
           );
         }
       }
@@ -96,5 +103,77 @@ export const listingExpiryWarning = inngest.createFunction(
     });
 
     return { expiringListings: results.length, emailsSent };
-  }
+  },
 );
+
+export const expireStaleEntities = inngest.createFunction(
+  {
+    id: "expire-stale-entities",
+    name: "Expire Overdue Listings & Buyer Requests",
+  },
+  { cron: "0 2 * * *" }, // Daily at 2 AM UTC
+  async ({ step }) => {
+    const runAtIso = await step.run("capture-expiry-timestamp", async () =>
+      new Date().toISOString(),
+    );
+    const runAt = new Date(runAtIso);
+
+    const expiredListingsCount = await step.run(
+      "expire-overdue-listings",
+      async () => {
+        const expired = await db
+          .update(listings)
+          .set({
+            status: "expired",
+            updatedAt: runAt,
+          })
+          .where(
+            and(
+              eq(listings.status, "active"),
+              isNotNull(listings.expiresAt),
+              lte(listings.expiresAt, runAt),
+              sql`not exists (
+                select 1
+                from ${orders}
+                where ${orders.listingId} = ${listings.id}
+                  and ${orders.status} = 'pending'
+                  and ${orders.inventoryReleasedAt} is null
+              )`,
+            ),
+          )
+          .returning({ id: listings.id });
+
+        return expired.length;
+      },
+    );
+
+    const expiredRequestsCount = await step.run(
+      "expire-overdue-buyer-requests",
+      async () => {
+        const expired = await db
+          .update(buyerRequests)
+          .set({
+            status: "expired",
+            updatedAt: runAt,
+          })
+          .where(
+            and(
+              eq(buyerRequests.status, "open"),
+              isNotNull(buyerRequests.expiresAt),
+              lte(buyerRequests.expiresAt, runAt),
+            ),
+          )
+          .returning({ id: buyerRequests.id });
+
+        return expired.length;
+      },
+    );
+
+    return {
+      runAt: runAtIso,
+      expiredListingsCount,
+      expiredRequestsCount,
+    };
+  },
+);
+

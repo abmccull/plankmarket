@@ -5,7 +5,6 @@ import {
   Card,
   CardContent,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -31,6 +30,7 @@ import {
   FileCheck,
   ShieldAlert,
 } from "lucide-react";
+import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
 
 export const metadata: Metadata = {
   title: "Terms of Service",
@@ -114,19 +114,19 @@ export default function TermsOfServicePage() {
     {
       icon: DollarSign,
       number: "6",
-      title: "Transaction Fees",
+      title: "Transaction Fees and Refunds",
       content: (
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">PlankMarket charges the following fees:</p>
           <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Buyer Fee:</strong> 5% of the inventory subtotal only, added to the buyer&apos;s total at checkout</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Seller Fee:</strong> 5% of the inventory subtotal, deducted from seller payout</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Seller Processing Fee:</strong> 2.9% + $0.30 calculated on inventory subtotal only and deducted from seller payout</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Buyer Fee:</strong> {PUBLIC_COMMERCIAL_COPY.buyerMarketplaceFeePercent}% of the inventory subtotal only, added to the buyer&apos;s total at checkout</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Seller Fee:</strong> {PUBLIC_COMMERCIAL_COPY.sellerMarketplaceFeePercent}% of the inventory subtotal, deducted from seller payout</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Seller Processing Fee:</strong> {PUBLIC_COMMERCIAL_COPY.sellerProcessingLabel} calculated on inventory subtotal only and deducted from seller payout</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Platform Processing Share:</strong> PlankMarket absorbs processing costs attributable to shipping and any remaining processor share not assigned to seller</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span><strong>Shipping Charge:</strong> Shipping is quoted separately at checkout. The quoted amount may include carrier charges plus PlankMarket shipping margin and is charged to the buyer unless otherwise agreed</li>
           </ul>
           <p className="text-sm text-muted-foreground">
-            All fees are subject to change with 30 days notice. Fees are non-refundable except as required by law or as explicitly stated in our refund policy.
+            All fees are subject to change with 30 days notice. Before a seller transfer is recorded, approved refunds return the full remaining captured balance, including buyer and seller marketplace fees. After a seller transfer is recorded, approved partial refunds receive proportional marketplace fee adjustments; third-party processor fees remain subject to Stripe&apos;s refund terms and applicable law.
           </p>
         </div>
       ),
@@ -138,21 +138,14 @@ export default function TermsOfServicePage() {
       content: (
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            When a buyer completes a purchase, Stripe processes a platform
-            charge. After live carrier pickup is confirmed and the configured
-            release delay passes, PlankMarket initiates a separate transfer to
-            the seller&apos;s connected Stripe account if payment, shipment,
-            refund, and dispute checks still pass. The transfer is withheld when
-            live pickup evidence is missing, the shipment is a dry-run, the
-            charge is refunded or disputed, or a marketplace dispute is open.
-            Bank availability depends on Stripe and the connected
-            account&apos;s payout schedule.
+            {PUBLIC_COMMERCIAL_COPY.paymentHoldModel}{" "}
+            {PUBLIC_COMMERCIAL_COPY.sellerTransferWithhold} Bank availability
+            depends on Stripe and the connected account&apos;s payout schedule.
           </p>
           <p className="text-sm text-muted-foreground">
             PlankMarket uses Stripe payment processing followed by a seller
-            Connect transfer. By using the platform, you acknowledge that
-            PlankMarket is not a regulated escrow service and is not acting as a
-            trustee, fiduciary, or regulated funds custodian.
+            Connect transfer. By using the platform, you acknowledge that{" "}
+            {PUBLIC_COMMERCIAL_COPY.notRegulatedEscrow}
           </p>
         </div>
       ),
@@ -376,7 +369,7 @@ export default function TermsOfServicePage() {
       title: "Governing Law",
       content: (
         <p className="text-sm text-muted-foreground">
-          These Terms of Service shall be governed by and construed in accordance with the laws of the State of Wyoming, without regard to its conflict of law provisions. Any disputes arising from these terms shall be subject to the exclusive jurisdiction of the courts located in Wyoming.
+          These Terms of Service shall be governed by and construed in accordance with the laws of the State of Wyoming, without regard to its conflict of law provisions. Subject to the dispute resolution and arbitration provisions of Section 11, any disputes not subject to arbitration (including actions to compel arbitration or enforce an arbitral award) shall be subject to the exclusive jurisdiction of the state and federal courts located in Wyoming.
         </p>
       ),
     },
@@ -405,8 +398,8 @@ export default function TermsOfServicePage() {
     <>
       {/* Hero Section */}
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
 
         <div className="container mx-auto px-4 relative z-10">
           <div className="mx-auto max-w-3xl text-center">
@@ -434,13 +427,13 @@ export default function TermsOfServicePage() {
               <Card key={section.number}>
                 <CardHeader className="flex-row items-start gap-4 pb-3">
                   <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary/10 to-secondary/10 flex items-center justify-center shrink-0">
-                    <section.icon className="h-5 w-5 text-primary" />
+                    <section.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                   </div>
-                  <CardTitle className="text-lg font-display pt-1.5">
+                  <h2 className="text-lg font-display font-semibold leading-none tracking-tight pt-1.5">
                     {section.number}. {section.title}
-                  </CardTitle>
+                  </h2>
                 </CardHeader>
-                <CardContent className="pl-[4.5rem]">
+                <CardContent className="sm:pl-[4.5rem]">
                   {section.content}
                 </CardContent>
               </Card>
@@ -455,23 +448,23 @@ export default function TermsOfServicePage() {
           <div className="max-w-3xl mx-auto text-center">
             <Separator className="mb-8" />
             <div className="flex items-center justify-center gap-2 mb-4">
-              <Gavel className="h-5 w-5 text-primary" />
+              <Gavel className="h-5 w-5 text-primary" aria-hidden="true" />
               <h2 className="font-display text-xl">Related Policies</h2>
             </div>
             <p className="text-sm text-muted-foreground mb-6">
               Please also review our other policies that govern your use of PlankMarket.
             </p>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-              <Link href="/privacy">
-                <Button variant="outline">
-                  Privacy Policy <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
-              <Link href="/contact">
-                <Button variant="outline">
-                  Contact Us <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
+              <Button asChild variant="outline">
+                <Link href="/privacy">
+                  Privacy Policy <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
+              <Button asChild variant="outline">
+                <Link href="/contact">
+                  Contact Us <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
             </div>
           </div>
         </div>

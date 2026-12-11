@@ -1,5 +1,5 @@
 import {
-  applyBasisPoints,
+  BASIS_POINTS_PER_UNIT,
   basisPointsToPercent,
   basisPointsToRate,
   CURRENT_COMMERCIAL_POLICY,
@@ -39,12 +39,20 @@ export const BUYER_MARKETPLACE_FEE_PERCENT =
 export const SELLER_MARKETPLACE_FEE_PERCENT =
   basisPointsToPercent(CURRENT_COMMERCIAL_POLICY.sellerMarketplaceFeeBps);
 
-function roundMoney(value: number): number {
-  return Math.round(value * 100) / 100;
-}
-
 function normalizeMoney(value: number): number {
   return Number.isFinite(value) ? Math.max(0, value) : 0;
+}
+
+function toCents(value: number): number {
+  return Math.round(normalizeMoney(value) * 100);
+}
+
+function fromCents(cents: number): number {
+  return Math.round(cents) / 100;
+}
+
+function applyBasisPointsCents(amountCents: number, basisPoints: number): number {
+  return Math.round((amountCents * basisPoints) / BASIS_POINTS_PER_UNIT);
 }
 
 /**
@@ -61,49 +69,40 @@ export function calculateOrderFees(
   sellerFreightContribution = 0,
   policy: CommercialPolicy = CURRENT_COMMERCIAL_POLICY,
 ): OrderFeeBreakdown {
-  const safeSubtotal = normalizeMoney(subtotal);
-  const safeBuyerFreightCharge = normalizeMoney(buyerFreightCharge);
-  const safeSellerFreightContribution = normalizeMoney(
-    sellerFreightContribution,
-  );
+  const subtotalCents = toCents(subtotal);
+  const buyerFreightCents = toCents(buyerFreightCharge);
+  const sellerFreightCents = toCents(sellerFreightContribution);
 
-  const buyerFee = applyBasisPoints(
-    safeSubtotal,
+  const buyerFeeCents = applyBasisPointsCents(
+    subtotalCents,
     policy.buyerMarketplaceFeeBps,
   );
-  const totalCharge = roundMoney(
-    safeSubtotal + safeBuyerFreightCharge + buyerFee,
-  );
-  const sellerFee = applyBasisPoints(
-    safeSubtotal,
+  const totalChargeCents = subtotalCents + buyerFreightCents + buyerFeeCents;
+  const sellerFeeCents = applyBasisPointsCents(
+    subtotalCents,
     policy.sellerMarketplaceFeeBps,
   );
-  const sellerStripeFee = roundMoney(
-    basisPointsToRate(policy.paymentProcessingRateBps) * safeSubtotal +
-      policy.paymentProcessingFixedFeeCents / 100,
+  const sellerStripeFeeCents =
+    applyBasisPointsCents(subtotalCents, policy.paymentProcessingRateBps) +
+    policy.paymentProcessingFixedFeeCents;
+  const totalStripeFeeCents =
+    applyBasisPointsCents(totalChargeCents, policy.paymentProcessingRateBps) +
+    policy.paymentProcessingFixedFeeCents;
+  const platformStripeFeeCents = Math.max(
+    0,
+    totalStripeFeeCents - sellerStripeFeeCents,
   );
-  const totalStripeFee = roundMoney(
-    basisPointsToRate(policy.paymentProcessingRateBps) * totalCharge +
-      policy.paymentProcessingFixedFeeCents / 100,
-  );
-  const platformStripeFee = roundMoney(
-    Math.max(0, totalStripeFee - sellerStripeFee),
-  );
-  const sellerPayout = roundMoney(
-    safeSubtotal -
-      sellerFee -
-      sellerStripeFee -
-      safeSellerFreightContribution,
-  );
+  const sellerPayoutCents =
+    subtotalCents - sellerFeeCents - sellerStripeFeeCents - sellerFreightCents;
 
   return {
-    buyerFee,
-    totalCharge,
-    sellerFee,
-    sellerStripeFee,
-    totalStripeFee,
-    platformStripeFee,
-    sellerPayout,
+    buyerFee: fromCents(buyerFeeCents),
+    totalCharge: fromCents(totalChargeCents),
+    sellerFee: fromCents(sellerFeeCents),
+    sellerStripeFee: fromCents(sellerStripeFeeCents),
+    totalStripeFee: fromCents(totalStripeFeeCents),
+    platformStripeFee: fromCents(platformStripeFeeCents),
+    sellerPayout: fromCents(sellerPayoutCents),
   };
 }
 
@@ -118,18 +117,18 @@ export function applyPlatformLiableTaxToOrderFees(
   taxAmount: number,
   policy: CommercialPolicy = CURRENT_COMMERCIAL_POLICY,
 ): OrderFeeBreakdown {
-  const safeTaxAmount = normalizeMoney(taxAmount);
-  const totalCharge = roundMoney(fees.totalCharge + safeTaxAmount);
-  const totalStripeFee = roundMoney(
-    basisPointsToRate(policy.paymentProcessingRateBps) * totalCharge +
-      policy.paymentProcessingFixedFeeCents / 100,
-  );
+  const taxCents = toCents(taxAmount);
+  const totalChargeCents = toCents(fees.totalCharge) + taxCents;
+  const sellerStripeFeeCents = toCents(fees.sellerStripeFee);
+  const totalStripeFeeCents =
+    applyBasisPointsCents(totalChargeCents, policy.paymentProcessingRateBps) +
+    policy.paymentProcessingFixedFeeCents;
   return {
     ...fees,
-    totalCharge,
-    totalStripeFee,
-    platformStripeFee: roundMoney(
-      Math.max(0, totalStripeFee - fees.sellerStripeFee),
+    totalCharge: fromCents(totalChargeCents),
+    totalStripeFee: fromCents(totalStripeFeeCents),
+    platformStripeFee: fromCents(
+      Math.max(0, totalStripeFeeCents - sellerStripeFeeCents),
     ),
     // Platform tax liability is withheld from the later seller transfer.
     sellerPayout: fees.sellerPayout,

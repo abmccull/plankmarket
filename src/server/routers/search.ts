@@ -35,31 +35,38 @@ export const searchRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      // Free-tier saved search limit check
-      if (!isPro(ctx.user)) {
-        const [count] = await ctx.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(savedSearches)
-          .where(eq(savedSearches.userId, ctx.user.id));
-        if ((count?.count ?? 0) >= FREE_LIMITS.savedSearches) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Free accounts are limited to ${FREE_LIMITS.savedSearches} saved searches. Upgrade to Pro for unlimited saved searches.`,
-          });
+      return ctx.db.transaction(async (tx) => {
+        // Free-tier saved search limit check under per-user advisory lock
+        if (!isPro(ctx.user)) {
+          if (typeof tx.execute === "function") {
+            await tx.execute(
+              sql`select pg_advisory_xact_lock(hashtext(${`saved-searches:${ctx.user.id}`}))`,
+            );
+          }
+          const [count] = await tx
+            .select({ count: sql<number>`count(*)::int` })
+            .from(savedSearches)
+            .where(eq(savedSearches.userId, ctx.user.id));
+          if ((count?.count ?? 0) >= FREE_LIMITS.savedSearches) {
+            throw new TRPCError({
+              code: "FORBIDDEN",
+              message: `Free accounts are limited to ${FREE_LIMITS.savedSearches} saved searches. Upgrade to Pro for unlimited saved searches.`,
+            });
+          }
         }
-      }
 
-      const [search] = await ctx.db
-        .insert(savedSearches)
-        .values({
-          userId: ctx.user.id,
-          name: input.name,
-          filters: input.filters as SearchFilters,
-          alertEnabled: input.alertEnabled,
-        })
-        .returning();
+        const [search] = await tx
+          .insert(savedSearches)
+          .values({
+            userId: ctx.user.id,
+            name: input.name,
+            filters: input.filters as SearchFilters,
+            alertEnabled: input.alertEnabled,
+          })
+          .returning();
 
-      return search;
+        return search;
+      });
     }),
 
   // Get saved searches

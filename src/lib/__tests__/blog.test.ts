@@ -1,9 +1,9 @@
 import { describe, expect, it } from "vitest";
-import { renderMarkdown, serializeJsonLd } from "@/lib/blog";
+import { extractHeadings, renderMarkdown, serializeJsonLd } from "@/lib/blog";
 
 describe("blog rendering", () => {
-  it("sanitizes raw HTML and unsafe links from markdown content", async () => {
-    const html = await renderMarkdown([
+  it("sanitizes raw HTML and unsafe links while keeping heading and TOC anchors aligned", async () => {
+    const markdown = [
       "# Title",
       "",
       "<script>alert('xss')</script>",
@@ -11,12 +11,17 @@ describe("blog rendering", () => {
       '[bad link](javascript:alert("xss"))',
       "",
       "## Section",
-    ].join("\n"));
+    ].join("\n");
+    const html = await renderMarkdown(markdown);
+    const headings = extractHeadings(markdown);
 
     expect(html).not.toContain("<script");
     expect(html).not.toContain("javascript:alert");
     expect(html).toContain('<h2 id="user-content-section">');
-    expect(html).toContain('<a href="#section">Section</a>');
+    expect(html).toContain('<a href="#user-content-section">Section</a>');
+    expect(headings).toEqual([
+      { id: "user-content-section", text: "Section", level: 2 },
+    ]);
   });
 
   it("escapes less-than characters in JSON-LD payloads", () => {

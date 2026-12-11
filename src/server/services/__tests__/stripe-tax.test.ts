@@ -350,4 +350,46 @@ describe("Stripe Tax checkout foundation", () => {
       code: "TAX_ASSOCIATION_INCOMPLETE",
     });
   });
+
+  it("supports verified B2B buyer tax exemption and buyer tax IDs in calculation request (M-1)", () => {
+    const built = buildStripeTaxCalculationRequest({
+      policy: platformPolicy,
+      input: {
+        ...taxInput,
+        buyerTaxExempt: true,
+        buyerTaxIds: [{ type: "us_ein", value: "12-3456789" }],
+      },
+    });
+
+    expect(built.request.customer_details).toMatchObject({
+      taxability_override: "customer_exempt",
+      tax_ids: [{ type: "us_ein", value: "12-3456789" }],
+    });
+  });
+
+  it("paginates active Stripe Tax registrations via autoPagingToArray when available (M-1)", async () => {
+    const autoPagingToArray = vi.fn().mockResolvedValue([
+      {
+        id: "taxreg_page_2",
+        status: "active",
+        country: "US",
+        country_options: { us: { state: "CO" } },
+      },
+    ]);
+    const mock = stripeClient();
+    mock.registrationsList.mockReturnValue({
+      autoPagingToArray,
+    });
+
+    const result = await calculateOrderTax(taxInput, {
+      policy: platformPolicy,
+      stripeClient: mock.client,
+      nodeEnv: "production",
+    });
+
+    expect(autoPagingToArray).toHaveBeenCalledWith({ limit: 1000 });
+    expect(result.taxCalculationEvidence?.registrationIds).toEqual([
+      "taxreg_page_2",
+    ]);
+  });
 });

@@ -1,5 +1,6 @@
 interface PromotionRefundInput {
   pricePaid: number | string;
+  creditApplied?: number | string;
   startsAt: Date | string;
   promotionExpiresAt: Date | string;
   listingStatus: string;
@@ -9,6 +10,7 @@ interface PromotionRefundInput {
 
 interface PromotionCancellationRefundInput {
   pricePaid: number | string;
+  creditApplied?: number | string;
   startsAt: Date | string;
   promotionExpiresAt: Date | string;
   cancelledAt: Date | string;
@@ -38,6 +40,15 @@ export function getPromotionRefundRetryAt(
 function toDate(value: Date | string | null): Date | null {
   if (!value) return null;
   return value instanceof Date ? value : new Date(value);
+}
+
+function getCashPaidCents(
+  pricePaid: number | string,
+  creditApplied?: number | string,
+): number {
+  const priceCents = Math.max(0, Math.round(Number(pricePaid) * 100));
+  const creditCents = Math.max(0, Math.round(Number(creditApplied ?? 0) * 100));
+  return Math.max(0, priceCents - creditCents);
 }
 
 export function getPromotionEndedAt(params: {
@@ -82,8 +93,9 @@ export function calculateProratedPromotionRefundCents(
 
   const usedMs = Math.max(0, endedAt.getTime() - startsAt.getTime());
   const unusedRatio = Math.max(0, 1 - usedMs / totalMs);
+  const cashPaidCents = getCashPaidCents(input.pricePaid, input.creditApplied);
 
-  return Math.round(Number(input.pricePaid) * unusedRatio * 100);
+  return Math.round(cashPaidCents * unusedRatio);
 }
 
 export function calculatePromotionCancellationRefundCents(
@@ -102,5 +114,6 @@ export function calculatePromotionCancellationRefundCents(
     promotionExpiresAt.getTime() - cancelledAt.getTime(),
   );
   const remainingRatio = Math.min(1, remainingMs / totalMs);
-  return Math.round(Number(input.pricePaid) * remainingRatio * 100);
+  const cashPaidCents = getCashPaidCents(input.pricePaid, input.creditApplied);
+  return Math.round(cashPaidCents * remainingRatio);
 }

@@ -1,9 +1,10 @@
+import { cache } from "react";
 import { Metadata } from "next";
 import { notFound } from "next/navigation";
 import Link from "next/link";
-import Script from "next/script";
 import { createServerCaller } from "@/lib/trpc/server";
 import { ListingCard } from "@/components/search/listing-card";
+import { Breadcrumbs } from "@/components/layout/breadcrumbs";
 import { Button } from "@/components/ui/button";
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import {
@@ -48,6 +49,18 @@ function isValidMaterialType(value: string): value is ValidMaterialType {
   return (validMaterialTypes as readonly string[]).includes(value);
 }
 
+const getMaterialListings = cache(
+  async (materialType: ValidMaterialType, page: number) => {
+    const trpc = await createServerCaller();
+    return trpc.listing.list({
+      materialType: [materialType],
+      page,
+      limit: FLOORING_HUB_PAGE_SIZE,
+      sort: "date_newest",
+    });
+  },
+);
+
 interface MaterialTypePageProps {
   params: Promise<{ materialType: string }>;
   searchParams: Promise<{ page?: string }>;
@@ -63,6 +76,7 @@ export async function generateMetadata(
   if (!isValidMaterialType(materialType)) {
     return {
       title: "Category Not Found",
+      robots: { index: false, follow: true },
     };
   }
 
@@ -72,13 +86,7 @@ export async function generateMetadata(
 
   let hasListingsOnPage = page <= 1;
   if (page >= 2) {
-    const trpc = await createServerCaller();
-    const result = await trpc.listing.list({
-      materialType: [materialType],
-      page,
-      limit: FLOORING_HUB_PAGE_SIZE,
-      sort: "date_newest",
-    });
+    const result = await getMaterialListings(materialType, page);
     hasListingsOnPage = result.items.length > 0;
   }
 
@@ -119,57 +127,61 @@ export default async function MaterialTypePage(props: MaterialTypePageProps) {
   const page = parseFlooringHubPage(searchParams.page);
   const limit = FLOORING_HUB_PAGE_SIZE;
 
-  // Fetch listings server-side
-  const trpc = await createServerCaller();
-  const result = await trpc.listing.list({
-    materialType: [materialType],
-    page,
-    limit,
-    sort: "date_newest",
-  });
+  // Fetch listings server-side (shared with generateMetadata via React.cache)
+  const result = await getMaterialListings(materialType, page);
 
   const label = materialLabels[materialType];
   const description = materialDescriptions[materialType];
-  const BASE_URL = process.env.NEXT_PUBLIC_APP_URL || "https://www.plankmarket.com";
+  const BASE_URL = (
+    process.env.NEXT_PUBLIC_APP_URL || "https://www.plankmarket.com"
+  ).replace(/\/$/, "");
+
+  const breadcrumbJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "BreadcrumbList",
+    itemListElement: [
+      {
+        "@type": "ListItem",
+        position: 1,
+        name: "Home",
+        item: BASE_URL,
+      },
+      {
+        "@type": "ListItem",
+        position: 2,
+        name: "Flooring",
+        item: `${BASE_URL}/listings`,
+      },
+      {
+        "@type": "ListItem",
+        position: 3,
+        name: label,
+        item: `${BASE_URL}/flooring/${materialType}`,
+      },
+    ],
+  };
 
   return (
     <>
-      {/* BreadcrumbList JSON-LD */}
-      <Script
-        id={`material-${materialType}-breadcrumb-json-ld`}
+      <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
-          __html: JSON.stringify({
-            "@context": "https://schema.org",
-            "@type": "BreadcrumbList",
-            itemListElement: [
-              {
-                "@type": "ListItem",
-                position: 1,
-                name: "Home",
-                item: BASE_URL,
-              },
-              {
-                "@type": "ListItem",
-                position: 2,
-                name: "Flooring",
-                item: `${BASE_URL}/listings`,
-              },
-              {
-                "@type": "ListItem",
-                position: 3,
-                name: label,
-                item: `${BASE_URL}/flooring/${materialType}`,
-              },
-            ],
-          }).replace(/</g, "\\u003c"),
+          __html: JSON.stringify(breadcrumbJsonLd).replace(/</g, "\\u003c"),
         }}
       />
 
       <div className="container mx-auto px-4 py-8">
+        <Breadcrumbs
+          items={[
+            { label: "Home", href: "/" },
+            { label: "Flooring", href: "/listings" },
+            { label },
+          ]}
+        />
+
         {/* Header */}
         <div className="mb-8">
-          <h1 className="font-display text-4xl font-bold tracking-tight mb-4">
+          <h1 className="font-display text-4xl tracking-tight mb-4">
             Surplus {label} Flooring
           </h1>
           <p className="text-lg text-muted-foreground max-w-3xl">
@@ -196,22 +208,31 @@ export default async function MaterialTypePage(props: MaterialTypePageProps) {
             <p className="text-xl text-muted-foreground mb-4">
               No {label.toLowerCase()} listings available at the moment.
             </p>
-            <Link href="/listings">
-              <Button variant="outline">Browse All Listings</Button>
-            </Link>
+            <Button asChild variant="outline">
+              <Link href="/listings">Browse All Listings</Link>
+            </Button>
           </div>
         )}
 
         {/* Pagination */}
         {result.totalPages > 1 && (
-          <div className="flex items-center justify-center gap-2">
+          <nav
+            aria-label="Pagination"
+            className="flex items-center justify-center gap-2"
+          >
             {page > 1 && (
-              <Link href={`/flooring/${materialType}?page=${page - 1}`}>
-                <Button variant="outline" size="sm">
-                  <ChevronLeft className="h-4 w-4 mr-1" />
+              <Button asChild variant="outline" size="sm">
+                <Link
+                  href={
+                    page - 1 === 1
+                      ? `/flooring/${materialType}`
+                      : `/flooring/${materialType}?page=${page - 1}`
+                  }
+                >
+                  <ChevronLeft className="h-4 w-4 mr-1" aria-hidden="true" />
                   Previous
-                </Button>
-              </Link>
+                </Link>
+              </Button>
             )}
 
             <div className="flex items-center gap-1">
@@ -228,29 +249,39 @@ export default async function MaterialTypePage(props: MaterialTypePageProps) {
                 }
 
                 return (
-                  <Link key={pageNum} href={`/flooring/${materialType}?page=${pageNum}`}>
-                    <Button
-                      variant={pageNum === page ? "default" : "outline"}
-                      size="sm"
+                  <Button
+                    key={pageNum}
+                    asChild
+                    variant={pageNum === page ? "default" : "outline"}
+                    size="sm"
+                  >
+                    <Link
+                      href={
+                        pageNum === 1
+                          ? `/flooring/${materialType}`
+                          : `/flooring/${materialType}?page=${pageNum}`
+                      }
+                      aria-current={pageNum === page ? "page" : undefined}
                     >
                       {pageNum}
-                    </Button>
-                  </Link>
+                    </Link>
+                  </Button>
                 );
               })}
             </div>
 
             {page < result.totalPages && (
-              <Link href={`/flooring/${materialType}?page=${page + 1}`}>
-                <Button variant="outline" size="sm">
+              <Button asChild variant="outline" size="sm">
+                <Link href={`/flooring/${materialType}?page=${page + 1}`}>
                   Next
-                  <ChevronRight className="h-4 w-4 ml-1" />
-                </Button>
-              </Link>
+                  <ChevronRight className="h-4 w-4 ml-1" aria-hidden="true" />
+                </Link>
+              </Button>
             )}
-          </div>
+          </nav>
         )}
       </div>
     </>
   );
 }
+

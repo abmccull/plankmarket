@@ -24,13 +24,19 @@ import {
 } from "@/components/ui/card";
 import { getErrorMessage } from "@/lib/utils";
 import { toast } from "sonner";
-import { Loader2 } from "lucide-react";
+import { Eye, EyeOff, Loader2 } from "lucide-react";
 
 function LoginForm() {
   const [isLoading, setIsLoading] = useState(false);
+  const [showPassword, setShowPassword] = useState(false);
+  const [formError, setFormError] = useState<string | null>(null);
   const router = useRouter();
   const searchParams = useSearchParams();
   const redirect = sanitizeRedirectPath(searchParams.get("redirect"), null);
+  const callbackError =
+    searchParams.get("error") === "auth_callback_failed"
+      ? "Your verification or reset link expired or is invalid. Please sign in or request a new link."
+      : null;
   const intendedRole = searchParams.get("role") === "seller" ? "seller" : "buyer";
   const registerParams = new URLSearchParams({ role: intendedRole });
   if (redirect) registerParams.set("redirect", redirect);
@@ -47,6 +53,7 @@ function LoginForm() {
 
   const onSubmit = async (data: LoginInput) => {
     setIsLoading(true);
+    setFormError(null);
     try {
       const supabase = createClient();
       const { error } = await supabase.auth.signInWithPassword({
@@ -55,7 +62,9 @@ function LoginForm() {
       });
 
       if (error) {
-        toast.error(getErrorMessage(error));
+        const message = getErrorMessage(error);
+        setFormError(message);
+        toast.error(message);
         return;
       }
 
@@ -75,14 +84,20 @@ function LoginForm() {
         }
         router.refresh();
       } else {
-        toast.error("Account not found. Please register first.");
+        const message = "Account not found. Please register first.";
+        setFormError(message);
+        toast.error(message);
       }
     } catch {
-      toast.error("An unexpected error occurred");
+      const message = "An unexpected error occurred";
+      setFormError(message);
+      toast.error(message);
     } finally {
       setIsLoading(false);
     }
   };
+
+  const activeBannerError = formError ?? callbackError;
 
   return (
     <Card className="w-full max-w-md">
@@ -96,11 +111,20 @@ function LoginForm() {
       </CardHeader>
       <form onSubmit={handleSubmit(onSubmit)}>
         <CardContent className="space-y-4">
+          {activeBannerError && (
+            <div
+              role="alert"
+              className="rounded-md border border-destructive/30 bg-destructive/10 px-3 py-2 text-sm text-destructive"
+            >
+              {activeBannerError}
+            </div>
+          )}
           <div className="space-y-2">
             <Label htmlFor="email">Email</Label>
             <Input
               id="email"
               type="email"
+              autoComplete="email"
               placeholder="you@company.com"
               {...register("email")}
               aria-describedby={errors.email ? "email-error" : undefined}
@@ -126,14 +150,34 @@ function LoginForm() {
                 Forgot password?
               </Link>
             </div>
-            <Input
-              id="password"
-              type="password"
-              placeholder="Enter your password"
-              {...register("password")}
-              aria-describedby={errors.password ? "password-error" : undefined}
-              aria-invalid={!!errors.password}
-            />
+            <div className="relative">
+              <Input
+                id="password"
+                type={showPassword ? "text" : "password"}
+                autoComplete="current-password"
+                placeholder="Enter your password"
+                className="pr-10"
+                {...register("password")}
+                aria-describedby={errors.password ? "password-error" : undefined}
+                aria-invalid={!!errors.password}
+              />
+              <button
+                type="button"
+                aria-pressed={showPassword}
+                aria-controls="password"
+                onClick={() => setShowPassword((prev) => !prev)}
+                className="absolute right-2 top-1/2 -translate-y-1/2 rounded p-1 text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+              >
+                <span className="sr-only">
+                  {showPassword ? "Hide password" : "Show password"}
+                </span>
+                {showPassword ? (
+                  <EyeOff className="h-4 w-4" aria-hidden="true" />
+                ) : (
+                  <Eye className="h-4 w-4" aria-hidden="true" />
+                )}
+              </button>
+            </div>
             {errors.password && (
               <p
                 id="password-error"
@@ -147,7 +191,7 @@ function LoginForm() {
         </CardContent>
         <CardFooter className="flex flex-col gap-4">
           <Button type="submit" className="w-full" disabled={isLoading}>
-            {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}
+            {isLoading && <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />}
             Sign In
           </Button>
           <p className="text-sm text-muted-foreground text-center">

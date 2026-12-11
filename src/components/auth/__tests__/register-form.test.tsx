@@ -293,4 +293,62 @@ describe("RegisterForm", () => {
       "password-hint",
     );
   });
+
+  it("redirects to /verify with email param when requiresVerification is true", async () => {
+    mockMutateAsync.mockResolvedValue({
+      user: {
+        id: "user-1",
+        email: "jane@example.com",
+        name: "Jane Doe",
+        role: "buyer",
+        businessName: "Doe Lumber Co",
+        verificationStatus: "unverified",
+      },
+      requiresVerification: true,
+    });
+
+    const user = userEvent.setup();
+    render(<RegisterPage />);
+    await fillValidForm(user);
+
+    await user.click(
+      screen.getByRole("button", { name: /create buyer account/i }),
+    );
+
+    await waitFor(() => {
+      expect(mockPush).toHaveBeenCalledWith(
+        "/verify?email=jane%40example.com",
+      );
+    });
+  });
+
+  it("hydrates auth store immediately when registration does not require email confirmation", async () => {
+    const { useAuthStore } = await import("@/lib/stores/auth-store");
+    useAuthStore.getState().logout();
+
+    mockMutateAsync.mockResolvedValue({
+      user: {
+        id: "user-2",
+        email: "jane@example.com",
+        name: "Jane Doe",
+        role: "buyer",
+        businessName: "Doe Lumber Co",
+        verificationStatus: "unverified",
+      },
+      requiresVerification: false,
+    });
+
+    const user = userEvent.setup();
+    render(<RegisterPage />);
+    await fillValidForm(user);
+
+    await user.click(
+      screen.getByRole("button", { name: /create buyer account/i }),
+    );
+
+    await waitFor(() => {
+      expect(useAuthStore.getState().user?.id).toBe("user-2");
+      expect(mockPush).toHaveBeenCalledWith("/buyer");
+    });
+  });
 });

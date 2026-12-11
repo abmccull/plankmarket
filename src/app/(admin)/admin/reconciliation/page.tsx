@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import type { ColumnDef } from "@tanstack/react-table";
 import {
@@ -8,6 +9,7 @@ import {
   ClipboardCheck,
   Loader2,
   UserCheck,
+  X,
 } from "lucide-react";
 import { toast } from "sonner";
 import { DataTable, DataTableColumnHeader } from "@/components/admin/data-table";
@@ -37,6 +39,7 @@ import {
 } from "@/components/ui/select";
 import { Separator } from "@/components/ui/separator";
 import { Textarea } from "@/components/ui/textarea";
+import { QueryErrorState, StatePanelLoading } from "@/components/ui/state-panel";
 import { trpc } from "@/lib/trpc/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { formatCurrency, formatDate, getErrorMessage } from "@/lib/utils";
@@ -48,6 +51,19 @@ type CaseStatus =
   | "resolved"
   | "dismissed";
 type CaseSeverity = "low" | "medium" | "high" | "critical";
+type CaseType =
+  | "payment_mismatch"
+  | "payout_failure"
+  | "refund_failure"
+  | "shipment_ambiguity"
+  | "provider_failure"
+  | "webhook_failure"
+  | "email_delivery"
+  | "promotion_refund"
+  | "dispute_resolution"
+  | "data_integrity"
+  | "other";
+type CaseAssignment = "all" | "unassigned" | "mine";
 
 interface CaseRow {
   id: string;
@@ -56,7 +72,7 @@ interface CaseRow {
   summary: string;
   status: CaseStatus;
   severity: CaseSeverity;
-  type: string;
+  type: CaseType;
   source: string;
   amountCents: number | null;
   firstDetectedAt: Date | string;
@@ -80,6 +96,20 @@ const STATUS_LABELS: Record<CaseStatus, string> = {
   dismissed: "Dismissed",
 };
 
+const CASE_TYPES: CaseType[] = [
+  "payment_mismatch",
+  "payout_failure",
+  "refund_failure",
+  "shipment_ambiguity",
+  "provider_failure",
+  "webhook_failure",
+  "email_delivery",
+  "promotion_refund",
+  "dispute_resolution",
+  "data_integrity",
+  "other",
+];
+
 const SEVERITY_VARIANT: Record<
   CaseSeverity,
   "outline" | "secondary" | "warning" | "destructive"
@@ -95,16 +125,23 @@ export default function ReconciliationCasesPage() {
   const { user } = useAuthStore();
   const [status, setStatus] = useState<CaseStatus | "active">("active");
   const [severity, setSeverity] = useState<CaseSeverity | "all">("all");
+  const [caseType, setCaseType] = useState<CaseType | "all">("all");
+  const [assignment, setAssignment] = useState<CaseAssignment>("all");
+  const [page, setPage] = useState(1);
+  const limit = 25;
+
   const [selectedCase, setSelectedCase] = useState<CaseRow | null>(null);
   const [nextStatus, setNextStatus] = useState<CaseStatus | "">("");
   const [resolution, setResolution] = useState("");
   const [note, setNote] = useState("");
 
   const listQuery = trpc.reconciliation.list.useQuery({
-    page: 1,
-    limit: 50,
+    page,
+    limit,
     status,
     severity: severity === "all" ? undefined : severity,
+    type: caseType === "all" ? undefined : caseType,
+    assignment,
   });
   const detailQuery = trpc.reconciliation.getById.useQuery(
     {
@@ -114,9 +151,11 @@ export default function ReconciliationCasesPage() {
     { enabled: Boolean(selectedCase) },
   );
   const updateStatus = trpc.reconciliation.updateStatus.useMutation({
-    onSuccess: async () => {
+    onSuccess: async (updated) => {
       toast.success("Reconciliation case updated.");
-      setNextStatus("");
+      if (updated) {
+        setNextStatus(updated.status as CaseStatus);
+      }
       setResolution("");
       await Promise.all([
         utils.reconciliation.list.invalidate(),
@@ -147,6 +186,34 @@ export default function ReconciliationCasesPage() {
     onError: (error) => toast.error(getErrorMessage(error)),
   });
 
+  function openCase(row: CaseRow) {
+    setSelectedCase(row);
+    setNextStatus(row.status);
+    setResolution("");
+    setNote("");
+  }
+
+  function closeCase() {
+    setSelectedCase(null);
+    setNextStatus("");
+    setResolution("");
+    setNote("");
+  }
+
+  const hasNonDefaultFilters =
+    status !== "active" ||
+    severity !== "all" ||
+    caseType !== "all" ||
+    assignment !== "all";
+
+  const clearFilters = () => {
+    setStatus("active");
+    setSeverity("all");
+    setCaseType("all");
+    setAssignment("all");
+    setPage(1);
+  };
+
   const rows = (listQuery.data?.items ?? []) as CaseRow[];
 
   const columns: ColumnDef<CaseRow>[] = [
@@ -172,13 +239,17 @@ export default function ReconciliationCasesPage() {
       ),
     },
     {
-      accessorKey: "order.orderNumber",
+      id: "orderNumber",
+      accessorFn: (row) => row.order?.orderNumber ?? "",
       header: "Order",
       cell: ({ row }) =>
         row.original.order ? (
-          <span className="font-mono text-sm">
+          <Link
+            href={`/admin/orders?order=${row.original.order.id}`}
+            className="font-mono text-sm text-primary hover:underline"
+          >
             {row.original.order.orderNumber}
-          </span>
+          </Link>
         ) : (
           <span className="text-muted-foreground">—</span>
         ),
@@ -191,7 +262,8 @@ export default function ReconciliationCasesPage() {
       ),
     },
     {
-      accessorKey: "assignee",
+      id: "assignee",
+      accessorFn: (row) => row.assignee?.name ?? "Unassigned",
       header: "Owner",
       cell: ({ row }) =>
         row.original.assignee?.name ?? (
@@ -208,14 +280,7 @@ export default function ReconciliationCasesPage() {
     {
       id: "actions",
       cell: ({ row }) => (
-        <Button
-          variant="outline"
-          size="sm"
-          onClick={() => {
-            setSelectedCase(row.original);
-            setNextStatus(row.original.status);
-          }}
-        >
+        <Button variant="outline" size="sm" onClick={() => openCase(row.original)}>
           Open
         </Button>
       ),
@@ -272,16 +337,17 @@ export default function ReconciliationCasesPage() {
         </Card>
       </div>
 
-      <div className="flex flex-wrap gap-4">
-        <div className="w-52 space-y-1">
-          <Label>Status</Label>
+      <div className="flex flex-wrap items-end gap-4">
+        <div className="w-48 space-y-1">
+          <Label htmlFor="recStatusFilter">Status</Label>
           <Select
             value={status}
-            onValueChange={(value) =>
-              setStatus(value as CaseStatus | "active")
-            }
+            onValueChange={(value) => {
+              setStatus(value as CaseStatus | "active");
+              setPage(1);
+            }}
           >
-            <SelectTrigger>
+            <SelectTrigger id="recStatusFilter">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -294,15 +360,17 @@ export default function ReconciliationCasesPage() {
             </SelectContent>
           </Select>
         </div>
-        <div className="w-52 space-y-1">
-          <Label>Severity</Label>
+
+        <div className="w-44 space-y-1">
+          <Label htmlFor="recSeverityFilter">Severity</Label>
           <Select
             value={severity}
-            onValueChange={(value) =>
-              setSeverity(value as CaseSeverity | "all")
-            }
+            onValueChange={(value) => {
+              setSeverity(value as CaseSeverity | "all");
+              setPage(1);
+            }}
           >
-            <SelectTrigger>
+            <SelectTrigger id="recSeverityFilter">
               <SelectValue />
             </SelectTrigger>
             <SelectContent>
@@ -317,14 +385,80 @@ export default function ReconciliationCasesPage() {
             </SelectContent>
           </Select>
         </div>
+
+        <div className="w-52 space-y-1">
+          <Label htmlFor="recTypeFilter">Exception type</Label>
+          <Select
+            value={caseType}
+            onValueChange={(value) => {
+              setCaseType(value as CaseType | "all");
+              setPage(1);
+            }}
+          >
+            <SelectTrigger id="recTypeFilter">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All types</SelectItem>
+              {CASE_TYPES.map((value) => (
+                <SelectItem key={value} value={value}>
+                  {value.replaceAll("_", " ")}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+        </div>
+
+        <div className="w-44 space-y-1">
+          <Label htmlFor="recAssignmentFilter">Assignment</Label>
+          <Select
+            value={assignment}
+            onValueChange={(value) => {
+              setAssignment(value as CaseAssignment);
+              setPage(1);
+            }}
+          >
+            <SelectTrigger id="recAssignmentFilter">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              <SelectItem value="all">All owners</SelectItem>
+              <SelectItem value="unassigned">Unassigned</SelectItem>
+              <SelectItem value="mine">Assigned to me</SelectItem>
+            </SelectContent>
+          </Select>
+        </div>
+
+        {hasNonDefaultFilters && (
+          <Button variant="ghost" size="sm" onClick={clearFilters}>
+            <X className="mr-1 h-4 w-4" />
+            Reset
+          </Button>
+        )}
       </div>
 
       {listQuery.isLoading ? (
-        <div className="flex justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin" />
-        </div>
-      ) : rows.length > 0 ? (
-        <DataTable columns={columns} data={rows} />
+        <StatePanelLoading label="Loading reconciliation cases" rows={5} />
+      ) : listQuery.isError ? (
+        <QueryErrorState
+          title="Reconciliation queue unavailable"
+          description="We could not load operational exception cases. Try again to reload."
+          onRetry={() => void listQuery.refetch()}
+          isRetrying={listQuery.isFetching}
+        />
+      ) : listQuery.data && rows.length > 0 ? (
+        <DataTable
+          columns={columns}
+          data={rows}
+          serverPagination={{
+            page: listQuery.data.page,
+            totalPages: listQuery.data.totalPages,
+            total: listQuery.data.total,
+            limit: listQuery.data.limit,
+            itemLabel: "cases",
+            onPageChange: setPage,
+          }}
+        />
       ) : (
         <div className="rounded-lg border py-12 text-center text-muted-foreground">
           No reconciliation cases match these filters.
@@ -333,7 +467,7 @@ export default function ReconciliationCasesPage() {
 
       <Dialog
         open={Boolean(selectedCase)}
-        onOpenChange={(open) => !open && setSelectedCase(null)}
+        onOpenChange={(open) => !open && closeCase()}
       >
         <DialogContent className="max-h-[92vh] overflow-y-auto sm:max-w-3xl">
           <DialogHeader>
@@ -347,6 +481,13 @@ export default function ReconciliationCasesPage() {
             <div className="flex justify-center py-10">
               <Loader2 className="h-6 w-6 animate-spin" />
             </div>
+          ) : detailQuery.isError ? (
+            <QueryErrorState
+              title="Case detail unavailable"
+              description="Could not load reconciliation case details."
+              onRetry={() => void detailQuery.refetch()}
+              isRetrying={detailQuery.isFetching}
+            />
           ) : detail ? (
             <div className="space-y-5">
               <div className="flex flex-wrap gap-2">
@@ -367,7 +508,16 @@ export default function ReconciliationCasesPage() {
                   <p className="text-xs uppercase text-muted-foreground">
                     Order
                   </p>
-                  <p>{detail.order?.orderNumber ?? "Not linked"}</p>
+                  {detail.order ? (
+                    <Link
+                      href={`/admin/orders?order=${detail.order.id}`}
+                      className="font-mono text-primary hover:underline"
+                    >
+                      {detail.order.orderNumber}
+                    </Link>
+                  ) : (
+                    <p>Not linked</p>
+                  )}
                 </div>
                 <div>
                   <p className="text-xs uppercase text-muted-foreground">
@@ -392,6 +542,33 @@ export default function ReconciliationCasesPage() {
                   <p>{detail.attemptCount}</p>
                 </div>
               </div>
+
+              {detail.dispute && (
+                <div className="space-y-1.5 rounded-md border p-4 text-sm">
+                  <div className="flex items-center justify-between gap-2">
+                    <p className="text-xs font-semibold uppercase text-muted-foreground">
+                      Linked Dispute
+                    </p>
+                    <Link
+                      href="/admin/disputes"
+                      className="text-xs text-primary hover:underline"
+                    >
+                      Open Claims &amp; Disputes
+                    </Link>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-2">
+                    <Badge variant="outline" className="capitalize">
+                      {detail.dispute.status.replaceAll("_", " ")}
+                    </Badge>
+                    <span className="font-medium">{detail.dispute.reason}</span>
+                  </div>
+                  {detail.dispute.description && (
+                    <p className="text-xs text-muted-foreground whitespace-pre-wrap">
+                      {detail.dispute.description}
+                    </p>
+                  )}
+                </div>
+              )}
 
               {Object.keys(detail.details).length > 0 && (
                 <details className="rounded-md border p-3">
@@ -525,7 +702,7 @@ export default function ReconciliationCasesPage() {
           )}
 
           <DialogFooter>
-            <Button variant="outline" onClick={() => setSelectedCase(null)}>
+            <Button variant="outline" onClick={closeCase}>
               Close
             </Button>
           </DialogFooter>

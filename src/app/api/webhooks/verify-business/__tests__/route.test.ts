@@ -89,14 +89,17 @@ describe("business verification webhook route", () => {
       userId: "11111111-1111-4111-8111-111111111111",
       submissionId: "22222222-2222-4222-8222-222222222222",
     });
-    expect(mocks.set).toHaveBeenNthCalledWith(
-      1,
+    expect(mocks.set).toHaveBeenCalledWith(
       `webhook:verification:${DELIVERY_ID}`,
       "processing",
       expect.objectContaining({ nx: true }),
     );
-    expect(mocks.set).toHaveBeenNthCalledWith(
-      2,
+    expect(mocks.set).toHaveBeenCalledWith(
+      expect.stringMatching(/^webhook:verification:payload:[a-f0-9]{64}$/),
+      "processing",
+      expect.objectContaining({ nx: true }),
+    );
+    expect(mocks.set).toHaveBeenCalledWith(
       `webhook:verification:${DELIVERY_ID}`,
       "completed",
       expect.any(Object),
@@ -107,6 +110,25 @@ describe("business verification webhook route", () => {
     mocks.set.mockResolvedValueOnce(null);
 
     const response = await POST(createSignedRequest());
+
+    expect(response.status).toBe(200);
+    await expect(response.json()).resolves.toMatchObject({
+      success: true,
+      replayed: true,
+    });
+    expect(mocks.processBusinessVerification).not.toHaveBeenCalled();
+  });
+
+  it("blocks replay of the same signed payload even with a fresh delivery ID", async () => {
+    mocks.set
+      .mockResolvedValueOnce("OK") // new deliveryId reserved
+      .mockResolvedValueOnce(null); // signed payload digest already seen
+
+    const response = await POST(
+      createSignedRequest({
+        "x-plankmarket-delivery-id": "44444444-4444-4444-8444-444444444444",
+      }),
+    );
 
     expect(response.status).toBe(200);
     await expect(response.json()).resolves.toMatchObject({

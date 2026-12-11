@@ -44,7 +44,8 @@ let readinessInFlight:
   | null = null;
 
 function isAuthorized(request: Request): boolean {
-  const secret = process.env.CRON_SECRET;
+  const secret =
+    process.env.HEALTH_READY_SECRET?.trim() || process.env.CRON_SECRET?.trim();
   if (!secret) return false;
 
   const authHeader = request.headers.get("authorization");

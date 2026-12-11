@@ -80,62 +80,86 @@ async function submitVerificationForUser(params: {
     });
   }
 
-  await requireOwnedVerificationDocument(input.verificationDocUrl, user.id);
+  const zip5 = input.businessZip.trim().slice(0, 5);
+  const zipInfo = zipcodes.lookup(zip5);
+  if (zipInfo && zipInfo.state.toUpperCase() !== input.businessState.toUpperCase()) {
+    throw new TRPCError({
+      code: "BAD_REQUEST",
+      message: `Business ZIP code ${zip5} does not match state ${input.businessState}.`,
+    });
+  }
 
-  const previous = await db.query.users.findFirst({
-    where: eq(users.id, user.id),
-    columns: {
-      verificationStatus: true,
-      verificationSubmissionId: true,
-      verificationRequestedAt: true,
-    },
-  });
-  const previousStatus =
-    previous && isVerificationStatus(previous.verificationStatus)
-      ? previous.verificationStatus
-      : "unverified";
   const submissionId = crypto.randomUUID();
   const requestedAt = new Date();
 
-  const [updated] = await db
-    .update(users)
-    .set({
-      einTaxId: input.einTaxId,
-      businessWebsite: normalizedWebsite,
-      verificationDocUrl: input.verificationDocUrl,
-      businessAddress: input.businessAddress,
-      businessCity: input.businessCity,
-      businessState: input.businessState,
-      businessZip: input.businessZip,
-      ...verificationStateUpdate("pending"),
-      verificationSubmissionId: submissionId,
-      verificationRequestedAt: requestedAt,
-      verificationNotes: null,
-      aiVerificationScore: null,
-      aiVerificationNotes: null,
-      updatedAt: new Date(),
-    })
-    .where(
-      and(
-        eq(users.id, user.id),
-        eq(users.verificationStatus, previousStatus),
-        previous?.verificationSubmissionId
-          ? eq(
-              users.verificationSubmissionId,
-              previous.verificationSubmissionId,
-            )
-          : isNull(users.verificationSubmissionId),
-      ),
-    )
-    .returning();
+  const { previousStatus, previousSubmissionId, previousRequestedAt } =
+    await db.transaction(async (tx) => {
+      await requireOwnedVerificationDocument(
+        input.verificationDocUrl,
+        user.id,
+        tx,
+        { lockForUpdate: true },
+      );
 
-  if (!updated) {
-    throw new TRPCError({
-      code: "CONFLICT",
-      message:
-        "Your verification state changed. Refresh the page before submitting again.",
+      const previous = await tx.query.users.findFirst({
+        where: eq(users.id, user.id),
+        columns: {
+          verificationStatus: true,
+          verificationSubmissionId: true,
+          verificationRequestedAt: true,
+        },
+      });
+      const resolvedPreviousStatus =
+        previous && isVerificationStatus(previous.verificationStatus)
+          ? previous.verificationStatus
+          : "unverified";
+
+      const [updated] = await tx
+        .update(users)
+        .set({
+          einTaxId: input.einTaxId,
+          businessWebsite: normalizedWebsite,
+          verificationDocUrl: input.verificationDocUrl,
+          businessAddress: input.businessAddress,
+          businessCity: input.businessCity,
+          businessState: input.businessState.toUpperCase(),
+          businessZip: zip5,
+          ...verificationStateUpdate("pending"),
+          verificationSubmissionId: submissionId,
+          verificationRequestedAt: requestedAt,
+          verificationNotes: null,
+          aiVerificationScore: null,
+          aiVerificationNotes: null,
+          updatedAt: new Date(),
+        })
+        .where(
+          and(
+            eq(users.id, user.id),
+            eq(users.verificationStatus, resolvedPreviousStatus),
+            previous?.verificationSubmissionId
+              ? eq(
+                  users.verificationSubmissionId,
+                  previous.verificationSubmissionId,
+                )
+              : isNull(users.verificationSubmissionId),
+          ),
+        )
+        .returning();
+
+      if (!updated) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "Your verification state changed. Refresh the page before submitting again.",
+        });
+      }
+
+      return {
+        previousStatus: resolvedPreviousStatus,
+        previousSubmissionId: previous?.verificationSubmissionId ?? null,
+        previousRequestedAt: previous?.verificationRequestedAt ?? null,
+      };
     });
-  }
 
   try {
     // Await provider acceptance so the serverless request cannot terminate
@@ -152,10 +176,8 @@ async function submitVerificationForUser(params: {
       .update(users)
       .set({
         ...verificationStateUpdate(previousStatus),
-        verificationSubmissionId:
-          previous?.verificationSubmissionId ?? null,
-        verificationRequestedAt:
-          previous?.verificationRequestedAt ?? null,
+        verificationSubmissionId: previousSubmissionId,
+        verificationRequestedAt: previousRequestedAt,
         verificationNotes: "Verification queue unavailable; please retry.",
         updatedAt: new Date(),
       })
@@ -188,10 +210,29 @@ export const authRouter = createTRPCRouter({
   register: rateLimitedPublicProcedure
     .input(registerSchema)
     .mutation(async ({ ctx, input }) => {
+      const normalizedEmail = input.email.trim().toLowerCase();
+
+      // Pre-check existing app profile case-insensitively before invoking GoTrue
+      // so duplicate signups cannot overwrite app_metadata or trigger deleteUser
+      // rollback against an existing unconfirmed account.
+      const existingProfile = ctx.db.query?.users?.findFirst
+        ? await ctx.db.query.users.findFirst({
+            where: sql`lower(${users.email}) = ${normalizedEmail}`,
+            columns: { id: true },
+          })
+        : null;
+      if (existingProfile) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "An account with this email already exists. Please sign in or reset your password.",
+        });
+      }
+
       // Sign up with Supabase Auth
       const { data: authData, error: authError } =
         await ctx.supabase.auth.signUp({
-          email: input.email,
+          email: normalizedEmail,
           password: input.password,
           options: {
             emailRedirectTo: `${env.NEXT_PUBLIC_APP_URL}/auth/callback`,
@@ -216,6 +257,24 @@ export const authRouter = createTRPCRouter({
         });
       }
       const authUser = authData.user;
+
+      // GoTrue returns identities: [] when an email already exists in Auth
+      // (anti-enumeration). Never mutate app_metadata or delete a pre-existing user.
+      const isPreExistingAuthUser =
+        Array.isArray(authUser.identities) && authUser.identities.length === 0;
+      const existingByAuthId = ctx.db.query?.users?.findFirst
+        ? await ctx.db.query.users.findFirst({
+            where: eq(users.authId, authUser.id),
+            columns: { id: true },
+          })
+        : null;
+      if (isPreExistingAuthUser || existingByAuthId) {
+        throw new TRPCError({
+          code: "CONFLICT",
+          message:
+            "An account with this email already exists. Please sign in or verify your email.",
+        });
+      }
 
       // Set app_metadata.role using service role client (server-writable only, not client-mutable)
       const { createServiceClient } = await import("@/lib/supabase/server");
@@ -250,7 +309,7 @@ export const authRouter = createTRPCRouter({
           .insert(users)
           .values({
             authId: authUser.id,
-            email: input.email,
+            email: normalizedEmail,
             name: input.name,
             role: input.role,
             businessName: input.businessName,
@@ -275,20 +334,27 @@ export const authRouter = createTRPCRouter({
           .returning();
 
         newUser = inserted;
-      } catch {
+      } catch (err) {
         console.error("Failed to create app user profile after auth signup", {
           authUserId: authUser.id,
           role: input.role,
+          error: err instanceof Error ? err.name : "UnknownError",
         });
 
-        // Avoid orphaned auth users that appear "logged in" but have no app profile.
-        await serviceClient.auth.admin
-          .deleteUser(authUser.id)
-          .catch(() => {
-            console.error("Failed to rollback orphaned auth user", {
-              authUserId: authUser.id,
+        // Only roll back the freshly created auth user if no other DB row owns it.
+        const conflictingRow = await ctx.db.query.users.findFirst({
+          where: eq(users.authId, authUser.id),
+          columns: { id: true },
+        }).catch(() => null);
+        if (!conflictingRow) {
+          await serviceClient.auth.admin
+            .deleteUser(authUser.id)
+            .catch(() => {
+              console.error("Failed to rollback orphaned auth user", {
+                authUserId: authUser.id,
+              });
             });
-          });
+        }
 
         throw new TRPCError({
           code: "INTERNAL_SERVER_ERROR",
@@ -428,7 +494,7 @@ export const authRouter = createTRPCRouter({
         if (!freshUser || !["unverified","rejected"].includes(freshUser.status)) throw new TRPCError({code:"CONFLICT",message:"Verification is no longer editable. Reload the page."});
         const existing = await tx.query.verificationDrafts.findFirst({where:eq(verificationDrafts.userId,ctx.user.id)});
         if ((existing?.updatedAt?.getTime() ?? null) !== (input.expectedUpdatedAt?.getTime() ?? null)) throw new TRPCError({code:"CONFLICT",message:"A newer draft is saved. Reload it before replacing your details."});
-        if (input.verificationDocUrl?.trim()) await requireOwnedVerificationDocument(input.verificationDocUrl,ctx.user.id);
+        if (input.verificationDocUrl?.trim()) await requireOwnedVerificationDocument(input.verificationDocUrl,ctx.user.id,tx,{lockForUpdate:true});
         const now=new Date();
         const values={userId:ctx.user.id,currentStep:input.currentStep,...mergeVerificationDraftFields(existing,input),updatedAt:now};
         await tx.insert(verificationDrafts).values(values).onConflictDoUpdate({target:verificationDrafts.userId,set:values});
@@ -575,7 +641,7 @@ export const authRouter = createTRPCRouter({
 
   // Get user session state
   getSession: publicProcedure.query(async ({ ctx }) => {
-    if (!ctx.user) {
+    if (!ctx.user || !ctx.user.active) {
       return { user: null, isAuthenticated: false };
     }
 

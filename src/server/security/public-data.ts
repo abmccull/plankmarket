@@ -1,4 +1,4 @@
-import type { Listing, Media, Review, User } from "@/server/db/schema";
+import type { Listing, Media, Review, User, Warehouse } from "@/server/db/schema";
 import { getRoleLabel } from "@/lib/identity/display-name";
 import { getListingFreshnessStatus } from "@/lib/listing-freshness";
 
@@ -9,6 +9,7 @@ import { getListingFreshnessStatus } from "@/lib/listing-freshness";
 export const publicListingColumns = {
   id: true,
   sellerId: true,
+  warehouseId: true,
   title: true,
   slug: true,
   description: true,
@@ -78,6 +79,7 @@ export const publicListingColumns = {
 export const publicListingCardColumns = {
   id: true,
   sellerId: true,
+  warehouseId: true,
   title: true,
   slug: true,
   status: true,
@@ -119,12 +121,25 @@ export const publicMediaColumns = {
 export const publicSellerColumns = {
   id: true,
   role: true,
+  active: true,
   verificationStatus: true,
   createdAt: true,
   stripeOnboardingComplete: true,
   // Selected only to derive freight-quote readiness. These private contact
   // fields are deliberately omitted by toPublicSeller().
   businessAddress: true,
+  phone: true,
+} as const;
+
+export const publicWarehouseColumns = {
+  id: true,
+  sellerId: true,
+  active: true,
+  address: true,
+  city: true,
+  state: true,
+  zip: true,
+  contactName: true,
   phone: true,
 } as const;
 
@@ -142,24 +157,114 @@ export const publicReviewColumns = {
   createdAt: true,
 } as const;
 
-type PublicListingKey = keyof typeof publicListingColumns;
-type PublicListingCardKey = keyof typeof publicListingCardColumns;
+type PublicListingKey = Exclude<keyof typeof publicListingColumns, "warehouseId">;
+type PublicListingCardKey = Exclude<keyof typeof publicListingCardColumns, "warehouseId">;
 type PublicMediaKey = keyof typeof publicMediaColumns;
-type PublicSellerKey = keyof typeof publicSellerColumns;
+type PublicSellerKey = Exclude<keyof typeof publicSellerColumns, "active">;
+type PublicWarehouseKey = keyof typeof publicWarehouseColumns;
 type PublicReviewKey = keyof typeof publicReviewColumns;
 
-export type PublicSellerSource = Pick<User, PublicSellerKey>;
+export type PublicSellerSource = Pick<User, PublicSellerKey> & {
+  active?: boolean | null;
+};
+export type PublicWarehouseSource = Pick<Warehouse, PublicWarehouseKey>;
 export type PublicReviewSource = Pick<Review, PublicReviewKey>;
 
 export type PublicListingSource = Pick<Listing, PublicListingKey> & {
+  warehouseId?: string | null;
+  warehouse?: PublicWarehouseSource | null;
   media?: Array<Pick<Media, PublicMediaKey>>;
   seller?: PublicSellerSource | null;
 };
 
 export type PublicListingCardSource = Pick<Listing, PublicListingCardKey> & {
+  warehouseId?: string | null;
+  warehouse?: PublicWarehouseSource | null;
   media?: Array<Pick<Media, PublicMediaKey>>;
   seller?: PublicSellerSource | null;
 };
+
+const PLACEHOLDER_ADDRESS_VALUES = new Set(["pending verification"]);
+
+export function isValidFreightOriginAddress(
+  value: string | null | undefined,
+): boolean {
+  const normalized = value?.trim();
+  if (!normalized) return false;
+  return !PLACEHOLDER_ADDRESS_VALUES.has(normalized.toLowerCase());
+}
+
+export function isValidFreightOriginPhone(
+  value: string | null | undefined,
+): boolean {
+  return (value?.trim().length ?? 0) >= 7;
+}
+
+export function resolvePublicFreightEstimateStatus(
+  listing: Pick<
+    PublicListingCardSource,
+    | "sellerId"
+    | "warehouseId"
+    | "warehouse"
+    | "palletWeight"
+    | "palletLength"
+    | "palletWidth"
+    | "palletHeight"
+    | "locationZip"
+    | "locationCity"
+    | "locationState"
+    | "freightClass"
+    | "totalPallets"
+    | "sqFtPerBox"
+    | "boxesPerPallet"
+    | "seller"
+  >,
+): "quote_request_ready" | "seller_setup_required" {
+  const hasListingFreightFields = Boolean(
+    listing.palletWeight &&
+      listing.palletLength &&
+      listing.palletWidth &&
+      listing.palletHeight &&
+      listing.locationZip &&
+      listing.locationCity &&
+      listing.locationState &&
+      listing.freightClass &&
+      listing.totalPallets &&
+      listing.sqFtPerBox &&
+      listing.boxesPerPallet,
+  );
+  if (!hasListingFreightFields) {
+    return "seller_setup_required";
+  }
+
+  if (listing.warehouseId || listing.warehouse) {
+    const warehouse = listing.warehouse;
+    if (
+      !warehouse ||
+      !warehouse.active ||
+      (listing.warehouseId && warehouse.id !== listing.warehouseId) ||
+      warehouse.sellerId !== listing.sellerId ||
+      !isValidFreightOriginAddress(warehouse.address) ||
+      !warehouse.city?.trim() ||
+      !warehouse.state?.trim() ||
+      !warehouse.zip?.trim() ||
+      !warehouse.contactName?.trim() ||
+      !isValidFreightOriginPhone(warehouse.phone)
+    ) {
+      return "seller_setup_required";
+    }
+    return "quote_request_ready";
+  }
+
+  if (
+    !isValidFreightOriginAddress(listing.seller?.businessAddress) ||
+    !isValidFreightOriginPhone(listing.seller?.phone)
+  ) {
+    return "seller_setup_required";
+  }
+
+  return "quote_request_ready";
+}
 
 export function getMaskedDisplayName(user: {
   id: string;
@@ -190,22 +295,7 @@ export function toPublicSeller(user: PublicSellerSource) {
  * accidentally widened. Do not replace this with a row spread.
  */
 export function toPublicListing(listing: PublicListingSource) {
-  const freightEstimateStatus =
-    listing.palletWeight &&
-    listing.palletLength &&
-    listing.palletWidth &&
-    listing.palletHeight &&
-    listing.locationZip &&
-    listing.locationCity &&
-    listing.locationState &&
-    listing.freightClass &&
-    listing.totalPallets &&
-    listing.sqFtPerBox &&
-    listing.boxesPerPallet &&
-    listing.seller?.businessAddress &&
-    listing.seller.phone
-      ? ("quote_request_ready" as const)
-      : ("seller_setup_required" as const);
+  const freightEstimateStatus = resolvePublicFreightEstimateStatus(listing);
   const freshnessStatus = getListingFreshnessStatus({
     lastConfirmedAt: listing.lastConfirmedAt,
     confirmationDueAt: listing.confirmationDueAt,
@@ -315,22 +405,7 @@ export function toConversationParty(
 }
 
 export function toPublicListingCard(listing: PublicListingCardSource) {
-  const freightEstimateStatus =
-    listing.palletWeight &&
-    listing.palletLength &&
-    listing.palletWidth &&
-    listing.palletHeight &&
-    listing.locationZip &&
-    listing.locationCity &&
-    listing.locationState &&
-    listing.freightClass &&
-    listing.totalPallets &&
-    listing.sqFtPerBox &&
-    listing.boxesPerPallet &&
-    listing.seller?.businessAddress &&
-    listing.seller.phone
-      ? ("quote_request_ready" as const)
-      : ("seller_setup_required" as const);
+  const freightEstimateStatus = resolvePublicFreightEstimateStatus(listing);
 
   return {
     id: listing.id,

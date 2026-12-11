@@ -248,7 +248,7 @@ describe("ListingsBrowseClient search gap", () => {
     const user = userEvent.setup();
     renderBrowse();
 
-    await user.click(screen.getByRole("button", { name: "Toggle filters" }));
+    // Desktop filters are open by default on lg+
     await user.click(screen.getAllByRole("button", { name: "Apply mock filters" })[0]!);
 
     const pushedPath = mockPush.mock.calls.at(-1)?.[0] as string;
@@ -270,7 +270,6 @@ describe("ListingsBrowseClient search gap", () => {
     const user = userEvent.setup();
     renderBrowse();
 
-    await user.click(screen.getByRole("button", { name: "Toggle filters" }));
     await user.click(screen.getAllByRole("button", { name: "Clear mock filters" })[0]!);
 
     const pushedPath = mockPush.mock.calls.at(-1)?.[0] as string;

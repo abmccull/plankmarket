@@ -7,6 +7,7 @@ import {
   notifications,
   users,
   offerEvents,
+  listings,
 } from "@/server/db/schema";
 import { and, eq, gt, isNull, or } from "drizzle-orm";
 import { isPro } from "@/lib/pro";
@@ -14,6 +15,11 @@ import {
   buildOfferResponseDeadlineEvent,
   OFFER_RESPONSE_WINDOW_MS,
 } from "@/lib/offer-lifecycle";
+import { resolveListingUnitPrice } from "@/lib/listing-pricing";
+
+function roundCurrency(value: number): number {
+  return Math.round((value + Number.EPSILON) * 100) / 100;
+}
 
 export const agentOfferHandler = inngest.createFunction(
   { id: "agent-offer-handler", name: "AI Agent: Auto-Handle Offer" },
@@ -38,14 +44,25 @@ export const agentOfferHandler = inngest.createFunction(
     });
     if (!config?.offerAutoEnabled) return;
 
-    // Step 3: Check seller is Pro
+    // Step 3: Check seller is active, verified, and Pro
     const seller = await step.run("check-pro", async () => {
       return db.query.users.findFirst({
         where: eq(users.id, offer.sellerId),
-        columns: { proStatus: true, proExpiresAt: true },
+        columns: {
+          proStatus: true,
+          proExpiresAt: true,
+          active: true,
+          verificationStatus: true,
+        },
       });
     });
-    if (!seller) return;
+    if (
+      !seller ||
+      seller.active !== true ||
+      seller.verificationStatus !== "verified"
+    ) {
+      return;
+    }
     // Inngest serializes dates to strings; reconstruct for isPro check
     const proCheckable = {
       proStatus: seller.proStatus ?? "free",
@@ -55,17 +72,18 @@ export const agentOfferHandler = inngest.createFunction(
     };
     if (!isPro(proCheckable)) return;
 
-    // Step 4: Evaluate offer against rules and take action
-    const askPrice = Number(offer.listing.askPricePerSqFt);
     const offerPrice = Number(offer.offerPricePerSqFt);
-
-    if (!askPrice || askPrice <= 0) {
-      // Can't evaluate offer against zero/missing ask price
+    const requestedQuantity = Number(offer.quantitySqFt);
+    if (
+      !Number.isFinite(offerPrice) ||
+      offerPrice <= 0 ||
+      !Number.isFinite(requestedQuantity) ||
+      requestedQuantity <= 0
+    ) {
       return;
     }
 
-    const offerPercent = (offerPrice / askPrice) * 100;
-
+    // Step 4: Lock listing, validate eligibility & pricing rules, and apply atomically
     const actionResult = await step.run("apply-rules", async () => {
       const transitionAt = new Date();
       const offerIsStillActionable = and(
@@ -76,15 +94,65 @@ export const agentOfferHandler = inngest.createFunction(
         or(isNull(offers.expiresAt), gt(offers.expiresAt, transitionAt)),
       );
 
-      if (
-        config.offerAcceptAbove !== null &&
-        offerPercent >= config.offerAcceptAbove
-      ) {
-        // AUTO-ACCEPT
-        const expiresAt = new Date(
-          transitionAt.getTime() + OFFER_RESPONSE_WINDOW_MS,
-        );
-        return db.transaction(async (tx) => {
+      return db.transaction(async (tx) => {
+        const [lockedListing] = await tx
+          .select()
+          .from(listings)
+          .where(eq(listings.id, offer.listingId))
+          .for("update");
+
+        if (!lockedListing) return null;
+
+        const listingExpiresAt = lockedListing.expiresAt
+          ? new Date(lockedListing.expiresAt as unknown as string)
+          : null;
+        const availableSqFt = Number(lockedListing.totalSqFt);
+        const baseAskPrice = Number(lockedListing.askPricePerSqFt);
+
+        if (
+          lockedListing.status !== "active" ||
+          (listingExpiresAt && listingExpiresAt <= transitionAt) ||
+          !Number.isFinite(availableSqFt) ||
+          availableSqFt < requestedQuantity ||
+          !Number.isFinite(baseAskPrice) ||
+          baseAskPrice <= 0
+        ) {
+          return null;
+        }
+
+        const pricing = resolveListingUnitPrice({
+          baseUnitPrice: baseAskPrice,
+          availableQuantity: availableSqFt,
+          requestedQuantity,
+          fullLotOnly: Boolean(lockedListing.fullLotOnly),
+          partialQuantityMarkupPercent:
+            lockedListing.partialQuantityMarkupPercent,
+        });
+
+        if (!pricing.purchaseAllowed || !pricing.finalUnitPrice) {
+          return null;
+        }
+
+        const effectiveAskPrice = pricing.finalUnitPrice;
+        const rawFloorPrice =
+          lockedListing.floorPrice == null
+            ? 0
+            : Number(lockedListing.floorPrice);
+        const listingFloorPrice =
+          Number.isFinite(rawFloorPrice) && rawFloorPrice > 0
+            ? roundCurrency(rawFloorPrice)
+            : 0;
+        const offerPercent = (offerPrice / effectiveAskPrice) * 100;
+
+        if (
+          config.offerAcceptAbove !== null &&
+          offerPercent >= config.offerAcceptAbove &&
+          offerPrice >= listingFloorPrice
+        ) {
+          // AUTO-ACCEPT
+          const expiresAt = new Date(
+            transitionAt.getTime() + OFFER_RESPONSE_WINDOW_MS,
+          );
           const [accepted] = await tx
             .update(offers)
             .set({
@@ -125,7 +193,9 @@ export const agentOfferHandler = inngest.createFunction(
             relatedId: offerId,
             details: {
               offerPercent,
-              askPrice,
+              askPrice: effectiveAskPrice,
+              baseAskPrice,
+              floorPrice: listingFloorPrice || null,
               offerPrice,
               rule: "accept_above",
             },
@@ -165,21 +235,30 @@ export const agentOfferHandler = inngest.createFunction(
             action: "accepted" as const,
             expiresAt: expiresAt.toISOString(),
           };
-        });
-      }
+        }
 
-      if (
-        config.offerCounterAt !== null &&
-        config.offerAcceptAbove !== null && // Must have explicit accept threshold to calculate counter price
-        offerPercent >= config.offerCounterAt
-      ) {
-        // AUTO-COUNTER at the accept threshold price
-        const counterPrice = (askPrice * config.offerAcceptAbove) / 100;
-        const expiresAt = new Date(
-          transitionAt.getTime() + OFFER_RESPONSE_WINDOW_MS,
-        );
+        if (
+          config.offerCounterAt !== null &&
+          config.offerAcceptAbove !== null && // Must have explicit accept threshold to calculate counter price
+          offerPercent >= config.offerCounterAt
+        ) {
+          // AUTO-COUNTER at max(accept threshold price, listing floor price), rounded to cents
+          const counterPrice = roundCurrency(
+            Math.max(
+              (effectiveAskPrice * config.offerAcceptAbove) / 100,
+              listingFloorPrice,
+            ),
+          );
 
-        return db.transaction(async (tx) => {
+          // Never counter at or below the buyer's offer
+          if (counterPrice <= offerPrice) {
+            return null;
+          }
+
+          const expiresAt = new Date(
+            transitionAt.getTime() + OFFER_RESPONSE_WINDOW_MS,
+          );
+
           const [countered] = await tx
             .update(offers)
             .set({
@@ -224,7 +303,13 @@ export const agentOfferHandler = inngest.createFunction(
             userId: offer.sellerId,
             actionType: "offer_countered",
             relatedId: offerId,
-            details: { offerPercent, counterPrice, rule: "counter_at" },
+            details: {
+              offerPercent,
+              effectiveAskPrice,
+              floorPrice: listingFloorPrice || null,
+              counterPrice,
+              rule: "counter_at",
+            },
           });
 
           await tx.insert(offerEvents).values({
@@ -263,15 +348,13 @@ export const agentOfferHandler = inngest.createFunction(
             action: "countered" as const,
             expiresAt: expiresAt.toISOString(),
           };
-        });
-      }
+        }
 
-      if (
-        config.offerRejectBelow !== null &&
-        offerPercent < config.offerRejectBelow
-      ) {
-        // AUTO-REJECT
-        return db.transaction(async (tx) => {
+        if (
+          config.offerRejectBelow !== null &&
+          offerPercent < config.offerRejectBelow
+        ) {
+          // AUTO-REJECT
           const [rejected] = await tx
             .update(offers)
             .set({
@@ -291,7 +374,11 @@ export const agentOfferHandler = inngest.createFunction(
             userId: offer.sellerId,
             actionType: "offer_rejected",
             relatedId: offerId,
-            details: { offerPercent, rule: "reject_below" },
+            details: {
+              offerPercent,
+              effectiveAskPrice,
+              rule: "reject_below",
+            },
           });
 
           await tx.insert(offerEvents).values({
@@ -327,11 +414,11 @@ export const agentOfferHandler = inngest.createFunction(
           });
 
           return { action: "rejected" as const };
-        });
-      }
+        }
 
-      // If between reject and counter thresholds (or thresholds not set), do nothing -- let seller handle manually
-      return null;
+        // If between reject and counter thresholds (or thresholds not set), do nothing -- let seller handle manually
+        return null;
+      });
     });
 
     if (actionResult?.action === "accepted") {
@@ -361,5 +448,6 @@ export const agentOfferHandler = inngest.createFunction(
         ),
       );
     }
-  }
+  },
 );
+

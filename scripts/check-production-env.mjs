@@ -99,15 +99,15 @@ const productionRequired = (schema) =>
 
 /**
  * Pre-launch relaxes only RESEND_API_KEY + disabled STRIPE_TAX_MODE to warnings.
- * Default is relaxed (unset/true). Set PLANKMARKET_PRELAUNCH=false before launch
- * (repo variable and/or Vercel env) so those checks fail closed again.
+ * Default is fail-closed (false) when unset or empty. Opt in explicitly with
+ * PLANKMARKET_PRELAUNCH=true only before launch, then remove it or set false.
  */
 function isPrelaunchMode(env) {
   const raw = process.env.PLANKMARKET_PRELAUNCH ?? env.PLANKMARKET_PRELAUNCH;
-  if (raw === undefined || raw === "") {
-    return true;
+  if (raw === undefined || String(raw).trim() === "") {
+    return false;
   }
-  return !["false", "0", "no", "off"].includes(String(raw).trim().toLowerCase());
+  return ["true", "1", "yes", "on"].includes(String(raw).trim().toLowerCase());
 }
 
 const schema = z.object({
@@ -238,18 +238,24 @@ try {
       "STRIPE_TAX_MODE: production checkout requires an approved, supported tax policy; disabled tax blocks checkout";
     if (prelaunch) {
       warnings.push(
-        `${taxDisabledMessage} (PLANKMARKET_PRELAUNCH warn-only; set false before launch)`,
+        `${taxDisabledMessage} (PLANKMARKET_PRELAUNCH=true warn-only; remove or set false before launch)`,
       );
     } else {
       conditionalIssues.push(taxDisabledMessage);
     }
   }
-  if (env.STRIPE_TAX_BUYER_FEE_TREATMENT === "taxable" && !env.STRIPE_TAX_BUYER_FEE_TAX_CODE) {
-    conditionalIssues.push("STRIPE_TAX_BUYER_FEE_TAX_CODE: required when the buyer fee is taxable");
-  }
 
   // Use parsed data with defaults applied for conditional checks
   const validatedEnv = parsed.success ? parsed.data : env;
+
+  if (
+    requestedMode === "production" &&
+    validatedEnv.PRIORITY1_DRY_RUN === "true"
+  ) {
+    conditionalIssues.push(
+      "PRIORITY1_DRY_RUN: must be false in production (dry run disables real freight booking and blocks seller payouts)",
+    );
+  }
 
   // Pre-launch: missing Resend is a warning so deploys can proceed; email no-ops at runtime.
   if (prelaunch && requestedMode === "production") {
@@ -259,7 +265,7 @@ try {
     if (resendMissingIndex >= 0) {
       const [resendIssue] = missingKeys.splice(resendMissingIndex, 1);
       warnings.push(
-        `${resendIssue} (PLANKMARKET_PRELAUNCH warn-only; set false before launch)`,
+        `${resendIssue} (PLANKMARKET_PRELAUNCH=true warn-only; remove or set false before launch)`,
       );
     }
   }

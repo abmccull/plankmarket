@@ -18,10 +18,16 @@ interface DateRangeSelectorProps {
 
 export function DateRangeSelector({ value, onChange }: DateRangeSelectorProps) {
   return (
-    <div className="inline-flex items-center rounded-lg bg-muted p-1 gap-0.5">
+    <div
+      role="group"
+      aria-label="Date range"
+      className="inline-flex items-center rounded-lg bg-muted p-1 gap-0.5"
+    >
       {periods.map((p) => (
         <button
           key={p}
+          type="button"
+          aria-pressed={value === p}
           onClick={() => onChange(p)}
           className={cn(
             "px-3 py-1.5 text-sm font-medium rounded-md transition-colors",

@@ -8,6 +8,7 @@ import { eq, and, gt, desc, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { isPro } from "@/lib/pro";
+import { noContactInfo } from "@/lib/content-filter/zod";
 
 export const agentRouter = createTRPCRouter({
   /**
@@ -37,8 +38,16 @@ export const agentRouter = createTRPCRouter({
           offerAcceptAbove: z.number().min(50).max(100).optional(),
           offerCounterAt: z.number().min(30).max(100).optional(),
           offerRejectBelow: z.number().min(0).max(100).optional(),
-          offerCounterMessage: z.string().max(500).optional(),
-          offerRejectMessage: z.string().max(500).optional(),
+          offerCounterMessage: z
+            .string()
+            .max(500)
+            .superRefine(noContactInfo("counter offer message"))
+            .optional(),
+          offerRejectMessage: z
+            .string()
+            .max(500)
+            .superRefine(noContactInfo("rejection message"))
+            .optional(),
         })
         .refine(
           (data) => {

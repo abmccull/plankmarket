@@ -3,11 +3,15 @@ import { db } from "@/server/db";
 import { orders } from "@/server/db/schema/orders";
 import { listings } from "@/server/db/schema/listings";
 import { users } from "@/server/db/schema/users";
-import { eq } from "drizzle-orm";
+import { and, eq } from "drizzle-orm";
 import { sendEmailOrThrow } from "@/lib/email/delivery";
 import { buildEmailIdempotencyKey } from "@/lib/email/delivery-policy";
 import { env } from "@/env";
 import { escapeHtml } from "@/lib/utils";
+
+function sanitizeSubjectText(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
 
 export const abandonedCheckout = inngest.createFunction(
   { id: "abandoned-checkout", name: "Send Abandoned Checkout Reminder" },
@@ -15,8 +19,8 @@ export const abandonedCheckout = inngest.createFunction(
   async ({ event, step }) => {
     const checkoutData = event.data;
 
-    // Wait 2 hours
-    await step.sleep("wait-2-hours", "2h");
+    // Wait 20 minutes (well inside the 45-minute inventory reservation window)
+    await step.sleep("wait-20-minutes", "20m");
 
     const checkoutStatus = await step.run("check-order-status", async () => {
       // Check this exact reserved order. Looking up by listing alone can match
@@ -48,14 +52,19 @@ export const abandonedCheckout = inngest.createFunction(
 
     if (checkoutStatus.shouldRemind) {
       await step.run("send-reminder-email", async () => {
-        // Fetch buyer and listing details
+        // Fetch active buyer and listing details
         const buyer = await db
           .select({
             email: users.email,
             name: users.name,
           })
           .from(users)
-          .where(eq(users.id, checkoutData.buyerId))
+          .where(
+            and(
+              eq(users.id, checkoutData.buyerId),
+              eq(users.active, true),
+            ),
+          )
           .limit(1);
 
         const listing = await db
@@ -69,6 +78,7 @@ export const abandonedCheckout = inngest.createFunction(
           .limit(1);
 
         if (buyer.length > 0 && listing.length > 0) {
+          const orderUrl = `${env.NEXT_PUBLIC_APP_URL}/buyer/orders/${checkoutData.checkoutId}`;
           await sendEmailOrThrow({
             category: "abandoned_checkout",
             idempotencyKey: buildEmailIdempotencyKey(
@@ -79,7 +89,7 @@ export const abandonedCheckout = inngest.createFunction(
             message: {
               from: env.EMAIL_FROM,
               to: buyer[0].email,
-              subject: `Complete your purchase of ${escapeHtml(listing[0].title)}`,
+              subject: `Complete your purchase of ${sanitizeSubjectText(listing[0].title)}`,
               html: `
               <p>Hi ${escapeHtml(buyer[0].name ?? "")},</p>
               <p>You started checkout for <strong>${escapeHtml(listing[0].title)}</strong> but didn't complete your purchase.</p>
@@ -91,7 +101,7 @@ export const abandonedCheckout = inngest.createFunction(
                 <li>Total charged at checkout: $${checkoutStatus.totalPrice.toFixed(2)}</li>
               </ul>
               <p>Your reserved order is still waiting. Complete payment before the reservation expires.</p>
-              <p><a href="${env.NEXT_PUBLIC_APP_URL}/listings/${listing[0].id}">Complete Purchase</a></p>
+              <p><a href="${orderUrl}">Complete Purchase</a></p>
               <p>Have questions? Reply to this email and we'll help.</p>
             `,
             },
@@ -106,5 +116,6 @@ export const abandonedCheckout = inngest.createFunction(
       reminderSent: false,
       reason: "Checkout completed, cancelled, or no longer available",
     };
-  }
+  },
 );
+

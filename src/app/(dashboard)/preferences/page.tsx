@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import {
@@ -32,6 +32,7 @@ import {
   Save,
 } from "lucide-react";
 import { Skeleton } from "@/components/ui/skeleton";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { celebrateMilestone } from "@/lib/utils/celebrate";
 import { OnboardingTip } from "@/components/ui/onboarding-tip";
 import { US_STATE_CODES } from "@/lib/selling-territory";
@@ -763,18 +764,6 @@ function SellerStep2({
             placeholder="e.g. 2000"
           />
         </FormField>
-        <div className="flex items-center gap-3">
-          <input
-            id="seller-split"
-            type="checkbox"
-            checked={prefs.canSplitLots}
-            onChange={(e) =>
-              setPrefs((p) => ({ ...p, canSplitLots: e.target.checked }))
-            }
-            className="h-4 w-4 accent-primary"
-          />
-          <Label htmlFor="seller-split">I can split lots</Label>
-        </div>
         <div className="space-y-1.5">
           <Label>Inventory Sources</Label>
           <MultiSelectBadges
@@ -1435,96 +1424,106 @@ export default function PreferencesPage() {
     useState<ActiveListingApplySummary | null>(null);
 
   // Load existing prefs and hydrate form state
-  const { data: existingPrefs, isLoading } = trpc.preferences.get.useQuery();
+  const {
+    data: existingPrefs,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = trpc.preferences.get.useQuery();
 
-  // Switch to dashboard mode when existing preferences are loaded
-  useEffect(() => {
+  // Switch to dashboard mode and hydrate form state when existing preferences load
+  const [prevHydratedPrefs, setPrevHydratedPrefs] = useState<
+    { prefs: typeof existingPrefs; role: typeof role } | null
+  >(null);
+
+  if (
+    existingPrefs !== prevHydratedPrefs?.prefs ||
+    role !== prevHydratedPrefs?.role
+  ) {
+    setPrevHydratedPrefs({ prefs: existingPrefs, role });
+    setAnalyticsTrackingEnabled(existingPrefs?.analyticsTrackingEnabled ?? null);
     if (existingPrefs) {
       setMode("dashboard");
-    }
-    setAnalyticsTrackingEnabled(existingPrefs?.analyticsTrackingEnabled ?? null);
-  }, [existingPrefs]);
-
-  useEffect(() => {
-    if (!existingPrefs) return;
-    if (role === "buyer") {
-      setBuyerPrefs((p) => ({
-        ...p,
-        preferredZip: existingPrefs.preferredZip ?? "",
-        preferredRadiusMiles: existingPrefs.preferredRadiusMiles ?? 100,
-        preferredShippingMode:
-          (existingPrefs.preferredShippingMode as BuyerPrefs["preferredShippingMode"]) ??
-          "both",
-        preferredMaterialTypes:
-          (existingPrefs.preferredMaterialTypes as MaterialType[]) ?? [],
-        preferredInstallTypes:
-          (existingPrefs.preferredInstallTypes as InstallType[]) ?? [],
-        minThicknessMm: existingPrefs.minThicknessMm?.toString() ?? "",
-        minWearLayerMil: existingPrefs.minWearLayerMil?.toString() ?? "",
-        waterproofRequired: existingPrefs.waterproofRequired ?? false,
-        preferredSpecies: existingPrefs.preferredSpecies?.join(", ") ?? "",
-        preferredCertifications:
-          (existingPrefs.preferredCertifications as Certification[]) ?? [],
-        priceMinPerSqFt: existingPrefs.priceMinPerSqFt?.toString() ?? "",
-        priceMaxPerSqFt: existingPrefs.priceMaxPerSqFt?.toString() ?? "",
-        minLotSizeSqFt: existingPrefs.minLotSizeSqFt?.toString() ?? "",
-        maxLotSizeSqFt: existingPrefs.maxLotSizeSqFt?.toString() ?? "",
-        urgency:
-          (existingPrefs.urgency as BuyerPrefs["urgency"]) ?? "flexible",
-      }));
-    } else {
-      setSellerPrefs((p) => ({
-        ...p,
-        originZip: existingPrefs.originZip ?? "",
-        shipCapable: existingPrefs.shipCapable ?? false,
-        leadTimeDaysMin: existingPrefs.leadTimeDaysMin?.toString() ?? "",
-        leadTimeDaysMax: existingPrefs.leadTimeDaysMax?.toString() ?? "",
-        palletizationCapable: existingPrefs.palletizationCapable ?? false,
-        typicalMaterialTypes:
-          (existingPrefs.typicalMaterialTypes as MaterialType[]) ?? [],
-        avgLotSqFt: existingPrefs.avgLotSqFt?.toString() ?? "",
-        canSplitLots: existingPrefs.canSplitLots ?? false,
-        inventorySource:
-          (existingPrefs.inventorySource as InventorySource[]) ?? [],
-        pricingStyle:
-          (existingPrefs.pricingStyle as SellerPrefs["pricingStyle"]) ??
-          "fixed",
-        preferredBuyerRadiusMiles:
-          existingPrefs.preferredBuyerRadiusMiles ?? 250,
-        partialQuantityMarkupPercent:
-          existingPrefs.partialQuantityMarkupPercent?.toString() ?? "",
-        automaticMarkdownEnabled:
-          existingPrefs.automaticMarkdownEnabled ?? false,
-        automaticMarkdownFloorPercent:
-          existingPrefs.automaticMarkdownFloorPercent?.toString() ?? "",
-        automaticMarkdownIntervalDays:
-          existingPrefs.automaticMarkdownIntervalDays?.toString() ?? "",
-        defaultAllowOffers: existingPrefs.defaultAllowOffers ?? true,
-        allowSampleRequests: existingPrefs.allowSampleRequests ?? false,
-        sellingTerritoryMode:
-          (existingPrefs.sellingTerritoryMode as
-            SellerPrefs["sellingTerritoryMode"]) ?? "unrestricted",
-        allowedDestinationStates:
-          (existingPrefs.allowedDestinationStates as SellerPrefs["allowedDestinationStates"]) ??
-          [],
-        freightMode: getFreightUiMode({
-          freightPaymentMode:
-            (existingPrefs.freightPaymentMode as "buyer_pays" | "seller_pays" | null) ??
-            null,
+      if (role === "buyer") {
+        setBuyerPrefs((p) => ({
+          ...p,
+          preferredZip: existingPrefs.preferredZip ?? "",
+          preferredRadiusMiles: existingPrefs.preferredRadiusMiles ?? 100,
+          preferredShippingMode:
+            (existingPrefs.preferredShippingMode as BuyerPrefs["preferredShippingMode"]) ??
+            "both",
+          preferredMaterialTypes:
+            (existingPrefs.preferredMaterialTypes as MaterialType[]) ?? [],
+          preferredInstallTypes:
+            (existingPrefs.preferredInstallTypes as InstallType[]) ?? [],
+          minThicknessMm: existingPrefs.minThicknessMm?.toString() ?? "",
+          minWearLayerMil: existingPrefs.minWearLayerMil?.toString() ?? "",
+          waterproofRequired: existingPrefs.waterproofRequired ?? false,
+          preferredSpecies: existingPrefs.preferredSpecies?.join(", ") ?? "",
+          preferredCertifications:
+            (existingPrefs.preferredCertifications as Certification[]) ?? [],
+          priceMinPerSqFt: existingPrefs.priceMinPerSqFt?.toString() ?? "",
+          priceMaxPerSqFt: existingPrefs.priceMaxPerSqFt?.toString() ?? "",
+          minLotSizeSqFt: existingPrefs.minLotSizeSqFt?.toString() ?? "",
+          maxLotSizeSqFt: existingPrefs.maxLotSizeSqFt?.toString() ?? "",
+          urgency:
+            (existingPrefs.urgency as BuyerPrefs["urgency"]) ?? "flexible",
+        }));
+      } else {
+        setSellerPrefs((p) => ({
+          ...p,
+          originZip: existingPrefs.originZip ?? "",
+          shipCapable: existingPrefs.shipCapable ?? false,
+          leadTimeDaysMin: existingPrefs.leadTimeDaysMin?.toString() ?? "",
+          leadTimeDaysMax: existingPrefs.leadTimeDaysMax?.toString() ?? "",
+          palletizationCapable: existingPrefs.palletizationCapable ?? false,
+          typicalMaterialTypes:
+            (existingPrefs.typicalMaterialTypes as MaterialType[]) ?? [],
+          avgLotSqFt: existingPrefs.avgLotSqFt?.toString() ?? "",
+          canSplitLots: existingPrefs.canSplitLots ?? false,
+          inventorySource:
+            (existingPrefs.inventorySource as InventorySource[]) ?? [],
+          pricingStyle:
+            (existingPrefs.pricingStyle as SellerPrefs["pricingStyle"]) ??
+            "fixed",
+          preferredBuyerRadiusMiles:
+            existingPrefs.preferredBuyerRadiusMiles ?? 250,
+          partialQuantityMarkupPercent:
+            existingPrefs.partialQuantityMarkupPercent?.toString() ?? "",
+          automaticMarkdownEnabled:
+            existingPrefs.automaticMarkdownEnabled ?? false,
+          automaticMarkdownFloorPercent:
+            existingPrefs.automaticMarkdownFloorPercent?.toString() ?? "",
+          automaticMarkdownIntervalDays:
+            existingPrefs.automaticMarkdownIntervalDays?.toString() ?? "",
+          defaultAllowOffers: existingPrefs.defaultAllowOffers ?? true,
+          allowSampleRequests: existingPrefs.allowSampleRequests ?? false,
+          sellingTerritoryMode:
+            (existingPrefs.sellingTerritoryMode as
+              SellerPrefs["sellingTerritoryMode"]) ?? "unrestricted",
+          allowedDestinationStates:
+            (existingPrefs.allowedDestinationStates as SellerPrefs["allowedDestinationStates"]) ??
+            [],
+          freightMode: getFreightUiMode({
+            freightPaymentMode:
+              (existingPrefs.freightPaymentMode as "buyer_pays" | "seller_pays" | null) ??
+              null,
+            sellerFreightStates:
+              (existingPrefs.sellerFreightStates as SellerPrefs["sellerFreightStates"]) ??
+              [],
+          }),
           sellerFreightStates:
             (existingPrefs.sellerFreightStates as SellerPrefs["sellerFreightStates"]) ??
             [],
-        }),
-        sellerFreightStates:
-          (existingPrefs.sellerFreightStates as SellerPrefs["sellerFreightStates"]) ??
-          [],
-        freightDropCharge: existingPrefs.freightDropCharge?.toString() ?? "",
-        taxRegisteredStates:
-          (existingPrefs.taxRegisteredStates as SellerPrefs["taxRegisteredStates"]) ??
-          [],
-      }));
+          freightDropCharge: existingPrefs.freightDropCharge?.toString() ?? "",
+          taxRegisteredStates:
+            (existingPrefs.taxRegisteredStates as SellerPrefs["taxRegisteredStates"]) ??
+            [],
+        }));
+      }
     }
-  }, [existingPrefs, role]);
+  }
 
   const utils = trpc.useUtils();
   const upsertMutation = trpc.preferences.upsert.useMutation();
@@ -1547,10 +1546,14 @@ export default function PreferencesPage() {
   const applyActiveListingDefaultsMutation =
     trpc.preferences.applySellerDefaultsToActiveListings.useMutation();
 
-  useEffect(() => {
+  const [prevCommercialDefaultsKey, setPrevCommercialDefaultsKey] = useState(
+    sellerCommercialDefaultsKey,
+  );
+  if (sellerCommercialDefaultsKey !== prevCommercialDefaultsKey) {
+    setPrevCommercialDefaultsKey(sellerCommercialDefaultsKey);
     setApplyToActiveListingsConfirmed(false);
     setLastApplySummary(null);
-  }, [sellerCommercialDefaultsKey]);
+  }
 
   const buyerStepLabels = [
     "Location & Shipping",
@@ -1604,32 +1607,23 @@ export default function PreferencesPage() {
         await upsertMutation.mutateAsync({
           role: "buyer",
           analyticsTrackingEnabled,
-          preferredZip: buyerPrefs.preferredZip || undefined,
+          preferredZip: buyerPrefs.preferredZip.trim() || undefined,
           preferredRadiusMiles: buyerPrefs.preferredRadiusMiles,
           preferredShippingMode: buyerPrefs.preferredShippingMode,
-          preferredMaterialTypes: buyerPrefs.preferredMaterialTypes.length
-            ? buyerPrefs.preferredMaterialTypes
-            : undefined,
-          preferredInstallTypes: buyerPrefs.preferredInstallTypes.length
-            ? buyerPrefs.preferredInstallTypes
-            : undefined,
+          preferredMaterialTypes: buyerPrefs.preferredMaterialTypes,
+          preferredInstallTypes: buyerPrefs.preferredInstallTypes,
           minThicknessMm: buyerPrefs.minThicknessMm
             ? Number(buyerPrefs.minThicknessMm)
             : undefined,
           minWearLayerMil: buyerPrefs.minWearLayerMil
             ? Number(buyerPrefs.minWearLayerMil)
             : undefined,
-          waterproofRequired: buyerPrefs.waterproofRequired || undefined,
+          waterproofRequired: buyerPrefs.waterproofRequired,
           preferredSpecies: buyerPrefs.preferredSpecies
-            ? buyerPrefs.preferredSpecies
-                .split(",")
-                .map((s) => s.trim())
-                .filter(Boolean)
-            : undefined,
-          preferredCertifications:
-            buyerPrefs.preferredCertifications.length
-              ? buyerPrefs.preferredCertifications
-              : undefined,
+            .split(",")
+            .map((s) => s.trim())
+            .filter(Boolean),
+          preferredCertifications: buyerPrefs.preferredCertifications,
           priceMinPerSqFt: buyerPrefs.priceMinPerSqFt
             ? Number(buyerPrefs.priceMinPerSqFt)
             : undefined,
@@ -1652,7 +1646,7 @@ export default function PreferencesPage() {
         await upsertMutation.mutateAsync({
           role: "seller",
           analyticsTrackingEnabled,
-          originZip: sellerPrefs.originZip || undefined,
+          originZip: sellerPrefs.originZip.trim() || undefined,
           shipCapable: sellerPrefs.shipCapable,
           leadTimeDaysMin: sellerPrefs.leadTimeDaysMin
             ? Number(sellerPrefs.leadTimeDaysMin)
@@ -1661,16 +1655,12 @@ export default function PreferencesPage() {
             ? Number(sellerPrefs.leadTimeDaysMax)
             : undefined,
           palletizationCapable: sellerPrefs.palletizationCapable,
-          typicalMaterialTypes: sellerPrefs.typicalMaterialTypes.length
-            ? sellerPrefs.typicalMaterialTypes
-            : undefined,
+          typicalMaterialTypes: sellerPrefs.typicalMaterialTypes,
           avgLotSqFt: sellerPrefs.avgLotSqFt
             ? Number(sellerPrefs.avgLotSqFt)
             : undefined,
           canSplitLots: sellerPrefs.canSplitLots,
-          inventorySource: sellerPrefs.inventorySource.length
-            ? sellerPrefs.inventorySource
-            : undefined,
+          inventorySource: sellerPrefs.inventorySource,
           pricingStyle: sellerPrefs.pricingStyle,
           preferredBuyerRadiusMiles: sellerPrefs.preferredBuyerRadiusMiles,
           partialQuantityMarkupPercent:
@@ -1684,16 +1674,13 @@ export default function PreferencesPage() {
           allowSampleRequests: sellerPrefs.allowSampleRequests,
           sellingTerritoryMode: sellerPrefs.sellingTerritoryMode,
           allowedDestinationStates:
-            sellerPrefs.allowedDestinationStates.length > 0
+            sellerPrefs.sellingTerritoryMode === "allowed_states"
               ? sellerPrefs.allowedDestinationStates
               : [],
           freightPaymentMode: freightDefaults.freightPaymentMode,
           sellerFreightStates: freightDefaults.sellerFreightStates,
           freightDropCharge: sellerCommercialDefaults.freightDropCharge,
-          taxRegisteredStates:
-            sellerPrefs.taxRegisteredStates.length > 0
-              ? sellerPrefs.taxRegisteredStates
-              : [],
+          taxRegisteredStates: sellerPrefs.taxRegisteredStates,
         });
       }
       preferencesSaved = true;
@@ -1790,6 +1777,25 @@ export default function PreferencesPage() {
             </div>
           </div>
         ))}
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-6">
+        <div>
+          <h1 className="text-3xl font-bold">Preferences</h1>
+          <p className="mt-1 text-muted-foreground">
+            Manage your marketplace matching and operating preferences.
+          </p>
+        </div>
+        <QueryErrorState
+          title="We couldn't load your saved preferences"
+          description="Your preferences couldn't be retrieved right now. Retry before making changes so your existing settings stay safe."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+        />
       </div>
     );
   }
@@ -1925,10 +1931,6 @@ export default function PreferencesPage() {
       )}
 
       {role === "buyer" ? renderBuyerStep() : renderSellerStep()}
-      <PrivacyCard
-        analyticsTrackingEnabled={analyticsTrackingEnabled}
-        setAnalyticsTrackingEnabled={setAnalyticsTrackingEnabled}
-      />
 
       <div className="flex items-center justify-between pt-2">
         <Button

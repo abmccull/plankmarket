@@ -32,6 +32,7 @@ export async function processBusinessVerification(params: {
   const user = await db.query.users.findFirst({
     where: and(
       eq(users.id, userId),
+      eq(users.active, true),
       eq(users.verificationStatus, "pending"),
       eq(users.verificationSubmissionId, submissionId),
       isNull(users.aiVerificationNotes),

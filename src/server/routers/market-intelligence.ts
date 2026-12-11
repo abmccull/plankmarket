@@ -6,10 +6,11 @@ import {
   savedSearches,
   users,
 } from "../db/schema";
-import { eq, and, sql, gte, inArray } from "drizzle-orm";
+import { eq, and, gt, gte, inArray, isNull, or, sql } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { isPro } from "@/lib/pro";
 import { savedSearchMaterialOverlapWhere } from "@/server/market-intelligence/saved-search-demand";
+import { publicActiveListingWhere } from "@/server/security/listing-visibility";
 
 const PRO_GATE_MESSAGE =
   "Market Intelligence is a Pro feature. Upgrade to Pro for pricing benchmarks, demand signals, and trending categories.";
@@ -24,6 +25,7 @@ export const marketIntelligenceRouter = createTRPCRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
     }
 
+    const now = new Date();
     // Get seller's distinct active material types
     const sellerMaterials = await ctx.db
       .selectDistinct({ materialType: listings.materialType })
@@ -40,10 +42,10 @@ export const marketIntelligenceRouter = createTRPCRouter({
       return { materials: [] };
     }
 
-    const thirtyDaysAgo = new Date();
+    const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    // For each material type: market avg, seller avg, active count, new in 30d
+    // For each material type: market avg, seller avg, active public count, new in 30d
     const marketStats = await ctx.db
       .select({
         materialType: listings.materialType,
@@ -54,7 +56,7 @@ export const marketIntelligenceRouter = createTRPCRouter({
       .from(listings)
       .where(
         and(
-          eq(listings.status, "active"),
+          publicActiveListingWhere(now),
           inArray(listings.materialType, materialTypes)
         )
       )
@@ -111,6 +113,7 @@ export const marketIntelligenceRouter = createTRPCRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
     }
 
+    const now = new Date();
     // Get seller's distinct active material types
     const sellerMaterials = await ctx.db
       .selectDistinct({ materialType: listings.materialType })
@@ -127,95 +130,143 @@ export const marketIntelligenceRouter = createTRPCRouter({
       return { signals: [] };
     }
 
-    const thirtyDaysAgo = new Date();
+    const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
+    const materialSqlList = sql.join(
+      materialTypes.map((mt) => sql`${mt}`),
+      sql`, `,
+    );
 
-    // 1. Count only saved searches that can match at least one material in the
-    // seller's current active inventory. A search without a material filter is
-    // intentionally broad and therefore overlaps every active category.
-    const savedSearchCounts = await ctx.db
-      .select({
-        count: sql<number>`count(*)::int`,
-      })
-      .from(savedSearches)
-      .innerJoin(users, eq(savedSearches.userId, users.id))
-      .where(
-        and(
-          eq(savedSearches.alertEnabled, true),
-          eq(users.role, "buyer"),
-          savedSearchMaterialOverlapWhere(materialTypes),
+    // 1. Saved search demand (overall + per-material via single GROUP BY + broad count),
+    // 2. Non-expired open buyer requests per material via single GROUP BY,
+    // 3. Offers in last 30 days per material via GROUP BY.
+    const [
+      savedSearchCounts,
+      broadSavedSearchRows,
+      specificSavedSearchRows,
+      requestCountsByType,
+      offerStats,
+    ] = await Promise.all([
+      ctx.db
+        .select({
+          count: sql<number>`count(*)::int`,
+        })
+        .from(savedSearches)
+        .innerJoin(users, eq(savedSearches.userId, users.id))
+        .where(
+          and(
+            eq(savedSearches.alertEnabled, true),
+            eq(users.role, "buyer"),
+            eq(users.active, true),
+            savedSearchMaterialOverlapWhere(materialTypes),
+          ),
         ),
-      );
+      ctx.db
+        .select({
+          count: sql<number>`count(*)::int`,
+        })
+        .from(savedSearches)
+        .innerJoin(users, eq(savedSearches.userId, users.id))
+        .where(
+          and(
+            eq(savedSearches.alertEnabled, true),
+            eq(users.role, "buyer"),
+            eq(users.active, true),
+            sql`(
+              ${savedSearches.filters}->'materialType' is null
+              or (
+                jsonb_typeof(${savedSearches.filters}->'materialType') = 'array'
+                and jsonb_array_length(${savedSearches.filters}->'materialType') = 0
+              )
+            )`,
+          ),
+        ),
+      ctx.db
+        .select({
+          materialType: sql<string>`selected_material.value`,
+          count: sql<number>`count(distinct ${savedSearches.id})::int`,
+        })
+        .from(savedSearches)
+        .innerJoin(users, eq(savedSearches.userId, users.id))
+        .innerJoin(
+          sql`lateral jsonb_array_elements_text(
+            case
+              when jsonb_typeof(${savedSearches.filters}->'materialType') = 'array'
+                then ${savedSearches.filters}->'materialType'
+              else '[]'::jsonb
+            end
+          ) as selected_material(value)`,
+          sql`true`,
+        )
+        .where(
+          and(
+            eq(savedSearches.alertEnabled, true),
+            eq(users.role, "buyer"),
+            eq(users.active, true),
+            sql`selected_material.value in (${materialSqlList})`,
+          ),
+        )
+        .groupBy(sql`selected_material.value`),
+      ctx.db
+        .select({
+          materialType: sql<string>`req_material.value`,
+          requestCount: sql<number>`count(distinct ${buyerRequests.id})::int`,
+        })
+        .from(buyerRequests)
+        .innerJoin(users, eq(buyerRequests.buyerId, users.id))
+        .innerJoin(
+          sql`lateral jsonb_array_elements_text(
+            case
+              when jsonb_typeof(${buyerRequests.materialTypes}) = 'array'
+                then ${buyerRequests.materialTypes}
+              else '[]'::jsonb
+            end
+          ) as req_material(value)`,
+          sql`true`,
+        )
+        .where(
+          and(
+            eq(buyerRequests.status, "open"),
+            eq(users.active, true),
+            or(
+              isNull(buyerRequests.expiresAt),
+              gt(buyerRequests.expiresAt, now),
+            ),
+            sql`req_material.value in (${materialSqlList})`,
+          ),
+        )
+        .groupBy(sql`req_material.value`),
+      ctx.db
+        .select({
+          materialType: listings.materialType,
+          offerCount: sql<number>`count(*)::int`,
+          avgOfferToAsk: sql<number>`coalesce(
+            avg(
+              CASE WHEN ${listings.askPricePerSqFt} > 0
+              THEN (${offers.offerPricePerSqFt})::float / (${listings.askPricePerSqFt})::float * 100.0
+              ELSE NULL END
+            ), 0)::float`,
+        })
+        .from(offers)
+        .innerJoin(listings, eq(offers.listingId, listings.id))
+        .where(
+          and(
+            gte(offers.createdAt, thirtyDaysAgo),
+            inArray(listings.materialType, materialTypes)
+          )
+        )
+        .groupBy(listings.materialType),
+    ]);
 
     const matchingAlertedSearches = savedSearchCounts[0]?.count ?? 0;
-
-    const savedSearchCountsByType = await Promise.all(
-      materialTypes.map(async (materialType) => {
-        const [result] = await ctx.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(savedSearches)
-          .innerJoin(users, eq(savedSearches.userId, users.id))
-          .where(
-            and(
-              eq(savedSearches.alertEnabled, true),
-              eq(users.role, "buyer"),
-              savedSearchMaterialOverlapWhere([materialType]),
-            ),
-          );
-        return {
-          materialType,
-          count: result?.count ?? 0,
-        };
-      }),
-    );
-
-    // 2. Count active buyer requests per material type
-    // buyerRequests.materialTypes is a jsonb array, so use jsonb containment
-    const requestCountsByType = await Promise.all(
-      materialTypes.map(async (mt) => {
-        const [result] = await ctx.db
-          .select({
-            count: sql<number>`count(*)::int`,
-          })
-          .from(buyerRequests)
-          .where(
-            and(
-              eq(buyerRequests.status, "open"),
-              sql`${buyerRequests.materialTypes} @> ${JSON.stringify([mt])}::jsonb`
-            )
-          );
-        return { materialType: mt, requestCount: result?.count ?? 0 };
-      })
-    );
-
-    // 3. Offers in last 30 days per material type + avg offer-to-ask ratio
-    const offerStats = await ctx.db
-      .select({
-        materialType: listings.materialType,
-        offerCount: sql<number>`count(*)::int`,
-        avgOfferToAsk: sql<number>`coalesce(
-          avg(
-            CASE WHEN ${listings.askPricePerSqFt} > 0
-            THEN (${offers.offerPricePerSqFt})::float / (${listings.askPricePerSqFt})::float * 100.0
-            ELSE NULL END
-          ), 0)::float`,
-      })
-      .from(offers)
-      .innerJoin(listings, eq(offers.listingId, listings.id))
-      .where(
-        and(
-          gte(offers.createdAt, thirtyDaysAgo),
-          inArray(listings.materialType, materialTypes)
-        )
-      )
-      .groupBy(listings.materialType);
+    const broadSavedSearchCount = broadSavedSearchRows[0]?.count ?? 0;
 
     const offerMap = new Map(offerStats.map((o) => [o.materialType, o]));
     const requestMap = new Map(
       requestCountsByType.map((r) => [r.materialType, r.requestCount])
     );
-    const savedSearchMap = new Map(
-      savedSearchCountsByType.map((result) => [
+    const specificSavedSearchMap = new Map(
+      specificSavedSearchRows.map((result) => [
         result.materialType,
         result.count,
       ]),
@@ -237,7 +288,8 @@ export const marketIntelligenceRouter = createTRPCRouter({
       return {
         materialType: mt,
         buyerRequests: requestCount,
-        matchingSavedSearches: savedSearchMap.get(mt) ?? 0,
+        matchingSavedSearches:
+          broadSavedSearchCount + (specificSavedSearchMap.get(mt) ?? 0),
         recentOffers: offerCount,
         avgOfferToAskPercent: avgOfferToAsk,
         demandLevel,
@@ -259,10 +311,11 @@ export const marketIntelligenceRouter = createTRPCRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
     }
 
-    const thirtyDaysAgo = new Date();
+    const now = new Date();
+    const thirtyDaysAgo = new Date(now);
     thirtyDaysAgo.setDate(thirtyDaysAgo.getDate() - 30);
 
-    // New listings in last 30 days by material type
+    // New public active listings in last 30 days by material type
     const newListings = await ctx.db
       .select({
         materialType: listings.materialType,
@@ -272,7 +325,7 @@ export const marketIntelligenceRouter = createTRPCRouter({
       .from(listings)
       .where(
         and(
-          eq(listings.status, "active"),
+          publicActiveListingWhere(now),
           gte(listings.createdAt, thirtyDaysAgo)
         )
       )

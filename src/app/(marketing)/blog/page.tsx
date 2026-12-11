@@ -95,12 +95,12 @@ export default function BlogPage() {
         <p className="text-muted-foreground max-w-lg mx-auto mb-6">
           Join the B2B marketplace built for flooring professionals.
         </p>
-        <Link href="/register">
-          <Button size="lg" className="gap-2">
+        <Button asChild size="lg" className="gap-2">
+          <Link href="/register">
             Get Started Free
-            <ArrowRight className="h-4 w-4" />
-          </Button>
-        </Link>
+            <ArrowRight className="h-4 w-4" aria-hidden="true" />
+          </Link>
+        </Button>
       </section>
     </div>
   );

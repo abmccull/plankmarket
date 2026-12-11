@@ -111,7 +111,7 @@ export function ListingTableView({ items }: ListingTableViewProps) {
                   {listing.title}
                 </Link>
               </TableCell>
-              <TableCell className="hidden xl:table-cell py-3">
+              <TableCell className="hidden lg:table-cell py-3">
                 {materialLabels[listing.materialType] || listing.materialType}
               </TableCell>
               <TableCell className="hidden lg:table-cell text-sm text-muted-foreground">
@@ -126,7 +126,7 @@ export function ListingTableView({ items }: ListingTableViewProps) {
               <TableCell className="hidden lg:table-cell text-right text-sm text-muted-foreground tabular-nums">
                 {formatCurrency(lotValue)}
               </TableCell>
-              <TableCell className="hidden lg:table-cell text-sm text-muted-foreground">
+              <TableCell className="hidden xl:table-cell text-sm text-muted-foreground">
                 <ListingEvidence
                   variant="compact"
                   listing={{

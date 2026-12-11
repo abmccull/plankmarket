@@ -2,9 +2,38 @@ import { z } from "zod";
 import { verificationDocumentId } from "@/lib/verification-documents";
 import { isValidPhoneNumber } from "libphonenumber-js";
 
+const US_STATE_CODES = new Set([
+  "AL","AK","AZ","AR","CA","CO","CT","DE","DC","FL","GA","HI","ID","IL","IN",
+  "IA","KS","KY","LA","ME","MD","MA","MI","MN","MS","MO","MT","NE","NV","NH",
+  "NJ","NM","NY","NC","ND","OH","OK","OR","PA","RI","SC","SD","TN","TX","UT",
+  "VT","VA","WA","WV","WI","WY",
+]);
+
+function isSafeHttpUrl(value: string): boolean {
+  try {
+    const parsed = new URL(value);
+    return parsed.protocol === "https:" || parsed.protocol === "http:";
+  } catch {
+    return false;
+  }
+}
+
+const httpUrlSchema = z
+  .string()
+  .trim()
+  .url("Please enter a valid URL")
+  .refine(isSafeHttpUrl, "URL must start with http:// or https://");
+
+const usStateSchema = z
+  .string()
+  .trim()
+  .toUpperCase()
+  .length(2, "State must be 2-letter abbreviation")
+  .refine((value) => US_STATE_CODES.has(value), "Please enter a valid US state code");
+
 export const registerSchema = z.object({
   // Account info
-  email: z.string().email("Please enter a valid email address"),
+  email: z.string().trim().toLowerCase().email("Please enter a valid email address"),
   password: z
     .string()
     .min(8, "Password must be at least 8 characters")
@@ -28,16 +57,17 @@ export const submitVerificationSchema = z.object({
   einTaxId: z
     .string()
     .regex(/^\d{2}-\d{7}$/, "EIN must be in XX-XXXXXXX format"),
-  businessWebsite: z
-    .string()
-    .url("Please enter a valid URL")
+  businessWebsite: httpUrlSchema
     .optional()
     .or(z.literal("")),
-  verificationDocUrl: z.string().refine(value => Boolean(verificationDocumentId(value)) || z.url().safeParse(value).success, "Upload a supporting document"),
+  verificationDocUrl: z.string().refine(
+    (value) => Boolean(verificationDocumentId(value)) || isSafeHttpUrl(value),
+    "Upload a supporting document",
+  ),
   businessAddress: z.string().min(1, "Business address is required").max(500),
   businessCity: z.string().min(1, "City is required").max(100),
-  businessState: z.string().length(2, "State must be 2-letter abbreviation"),
-  businessZip: z.string().min(5, "ZIP code is required").max(10),
+  businessState: usStateSchema,
+  businessZip: z.string().trim().regex(/^\d{5}(-\d{4})?$/, "Enter a valid 5-digit ZIP code"),
 });
 
 /**
@@ -57,7 +87,7 @@ export const saveVerificationDraftSchema = z.object({
 });
 
 export const loginSchema = z.object({
-  email: z.string().email("Please enter a valid email address"),
+  email: z.string().trim().toLowerCase().email("Please enter a valid email address"),
   password: z.string().min(1, "Password is required"),
 });
 
@@ -73,9 +103,9 @@ export const updateProfileSchema = z.object({
   businessName: z.string().min(2).max(255).optional().nullable(),
   businessAddress: z.string().max(500).optional().nullable(),
   businessCity: z.string().max(100).optional().nullable(),
-  businessState: z.string().length(2).optional().nullable(),
+  businessState: usStateSchema.optional().nullable(),
   businessZip: z.string().max(10).optional().nullable(),
-  avatarUrl: z.string().url().optional().nullable(),
+  avatarUrl: httpUrlSchema.optional().nullable(),
 });
 
 export type RegisterInput = z.infer<typeof registerSchema>;

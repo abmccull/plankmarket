@@ -59,6 +59,7 @@ function createCallerContext(overrides: Record<string, unknown> = {}) {
       role: "buyer" as const,
       active: true,
       verificationStatus: "verified",
+      businessState: "CO",
       businessName: null,
       name: "Buyer User",
     },
@@ -169,7 +170,7 @@ describe("sampleRequestRouter", () => {
     expect(db.transaction).toHaveBeenCalled();
   });
 
-  it("rejects sample requests outside the seller territory", async () => {
+  it("hides restricted-territory listings with NOT_FOUND when buyer businessState is outside territory", async () => {
     const db = {
       query: {
         listings: {
@@ -203,11 +204,126 @@ describe("sampleRequestRouter", () => {
         consentToShareAddress: true,
       }),
     ).rejects.toMatchObject({
+      code: "NOT_FOUND",
+      message: "Listing not found",
+    });
+
+    expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects sample requests outside the seller territory for a visible buyer shipping elsewhere", async () => {
+    const db = {
+      query: {
+        listings: {
+          findFirst: vi.fn().mockResolvedValue({
+            id: LISTING_ID,
+            title: "Engineered White Oak",
+            sellerId: SELLER_ID,
+            status: "active",
+            allowSampleRequests: true,
+            confirmationDueAt: new Date("2099-08-26T12:00:00.000Z"),
+            lastConfirmedAt: new Date("2026-07-29T12:00:00.000Z"),
+            territoryMode: "allowed_states",
+            allowedDestinationStates: ["AZ", "UT"],
+          }),
+        },
+      },
+      transaction: vi.fn(),
+    };
+
+    const caller = createCaller(
+      createCallerContext({
+        db,
+        user: {
+          id: "buyer-1",
+          role: "buyer",
+          active: true,
+          verificationStatus: "verified",
+          businessState: "AZ",
+          businessName: null,
+          name: "Buyer User",
+        },
+      }),
+    );
+
+    await expect(
+      caller.sampleRequest.create({
+        listingId: LISTING_ID,
+        buyerMessage: "Please send a sample.",
+        shippingName: "Buyer Name",
+        shippingAddress1: "123 Main St",
+        shippingCity: "Denver",
+        shippingState: "CO",
+        shippingZip: "80202",
+        consentToShareAddress: true,
+      }),
+    ).rejects.toMatchObject({
       code: "FORBIDDEN",
       message: "This seller is not currently sending samples to CO.",
     });
 
     expect(db.transaction).not.toHaveBeenCalled();
+  });
+
+  it("rejects unverified buyers and mismatched ZIP/state inputs", async () => {
+    const db = {
+      query: {
+        listings: {
+          findFirst: vi.fn().mockResolvedValue({
+            id: LISTING_ID,
+            title: "Engineered White Oak",
+            sellerId: SELLER_ID,
+            status: "active",
+            allowSampleRequests: true,
+            confirmationDueAt: new Date("2099-08-26T12:00:00.000Z"),
+            lastConfirmedAt: new Date("2026-07-29T12:00:00.000Z"),
+            territoryMode: "unrestricted",
+            allowedDestinationStates: null,
+          }),
+        },
+      },
+      transaction: vi.fn(),
+    };
+
+    const unverifiedCaller = createCaller(
+      createCallerContext({
+        db,
+        user: {
+          id: "buyer-unverified",
+          role: "buyer",
+          active: true,
+          verificationStatus: "pending",
+          businessState: "CO",
+          businessName: null,
+          name: "Pending Buyer",
+        },
+      }),
+    );
+
+    await expect(
+      unverifiedCaller.sampleRequest.create({
+        listingId: LISTING_ID,
+        shippingName: "Buyer Name",
+        shippingAddress1: "123 Main St",
+        shippingCity: "Denver",
+        shippingState: "CO",
+        shippingZip: "80202",
+        consentToShareAddress: true,
+      }),
+    ).rejects.toMatchObject({ code: "FORBIDDEN" });
+
+    const verifiedCaller = createCaller(createCallerContext({ db }));
+    await expect(
+      verifiedCaller.sampleRequest.create({
+        listingId: LISTING_ID,
+        shippingName: "Buyer Name",
+        shippingAddress1: "123 Main St",
+        shippingCity: "Denver",
+        shippingState: "TX",
+        shippingZip: "80202",
+        consentToShareAddress: true,
+      }),
+    ).rejects.toMatchObject({ code: "BAD_REQUEST" });
   });
 
   it("creates a sample request when the destination is inside the seller territory", async () => {
@@ -480,5 +596,188 @@ describe("sampleRequestRouter", () => {
     expect(result.request.status).toBe("delivered");
     expect(db.transaction).toHaveBeenCalled();
     expect(result.request.auditLog).toEqual([{ idempotent: true }]);
+  });
+
+  it("maps SampleRequestTransitionError to TRPCError instead of an unhandled 500", async () => {
+    const requestedSample = {
+      id: SAMPLE_ID,
+      listingId: LISTING_ID,
+      buyerId: BUYER_ID,
+      sellerId: SELLER_ID,
+      status: "requested" as const,
+      buyerMessage: null,
+      shippingName: "Buyer Name",
+      shippingAddress1: "123 Main St",
+      shippingAddress2: null,
+      shippingCity: "Denver",
+      shippingState: "CO",
+      shippingZip: "80202",
+      shippingPhone: null,
+      buyerConsentedToShareAddressAt: new Date("2026-07-30T12:00:00.000Z"),
+      carrier: null,
+      trackingNumber: null,
+      approvedAt: null,
+      declinedAt: null,
+      cancelledAt: null,
+      shippedAt: null,
+      deliveredAt: null,
+      lastActionReason: null,
+      auditLog: [],
+      piiPurgedAt: null,
+      createdAt: new Date("2026-07-30T12:00:00.000Z"),
+      updatedAt: new Date("2026-07-30T12:00:00.000Z"),
+      listing: {
+        id: LISTING_ID,
+        title: "Engineered White Oak",
+        sellerId: SELLER_ID,
+      },
+    };
+
+    const db = {
+      transaction: vi.fn(async (callback) =>
+        callback({
+          select: vi
+            .fn()
+            .mockReturnValueOnce({
+              from: () => ({
+                where: () => ({
+                  for: vi.fn().mockResolvedValue([requestedSample]),
+                }),
+              }),
+            })
+            .mockReturnValueOnce({
+              from: () => ({
+                where: vi.fn().mockResolvedValue([requestedSample.listing]),
+              }),
+            }),
+          update: vi.fn(),
+          insert: vi.fn(),
+        }),
+      ),
+    };
+
+    const caller = createCaller(
+      createCallerContext({
+        db,
+        user: {
+          id: BUYER_ID,
+          role: "buyer",
+          active: true,
+          verificationStatus: "verified",
+          businessState: "CO",
+          businessName: null,
+          name: "Buyer User",
+        },
+      }),
+    );
+
+    await expect(
+      caller.sampleRequest.act({
+        requestId: SAMPLE_ID,
+        action: "approve",
+        reason: "Buyer cannot approve own request",
+      }),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+  });
+
+  it("notifies both buyer and seller when an admin acts on a sample request", async () => {
+    const requestedSample = {
+      id: SAMPLE_ID,
+      listingId: LISTING_ID,
+      buyerId: BUYER_ID,
+      sellerId: SELLER_ID,
+      status: "requested" as const,
+      buyerMessage: null,
+      shippingName: "Buyer Name",
+      shippingAddress1: "123 Main St",
+      shippingAddress2: null,
+      shippingCity: "Denver",
+      shippingState: "CO",
+      shippingZip: "80202",
+      shippingPhone: null,
+      buyerConsentedToShareAddressAt: new Date("2026-07-30T12:00:00.000Z"),
+      carrier: null,
+      trackingNumber: null,
+      approvedAt: null,
+      declinedAt: null,
+      cancelledAt: null,
+      shippedAt: null,
+      deliveredAt: null,
+      lastActionReason: null,
+      auditLog: [],
+      piiPurgedAt: null,
+      createdAt: new Date("2026-07-30T12:00:00.000Z"),
+      updatedAt: new Date("2026-07-30T12:00:00.000Z"),
+      listing: {
+        id: LISTING_ID,
+        title: "Engineered White Oak",
+        sellerId: SELLER_ID,
+      },
+    };
+
+    const insertValues = vi.fn().mockResolvedValue(undefined);
+    const db = {
+      transaction: vi.fn(async (callback) =>
+        callback({
+          select: vi
+            .fn()
+            .mockReturnValueOnce({
+              from: () => ({
+                where: () => ({
+                  for: vi.fn().mockResolvedValue([requestedSample]),
+                }),
+              }),
+            })
+            .mockReturnValueOnce({
+              from: () => ({
+                where: vi.fn().mockResolvedValue([requestedSample.listing]),
+              }),
+            }),
+          update: vi.fn().mockReturnValue(
+            createUpdateChain([{ ...requestedSample, status: "cancelled" }]),
+          ),
+          insert: vi.fn().mockReturnValue({ values: insertValues }),
+        }),
+      ),
+    };
+
+    const caller = createCaller(
+      createCallerContext({
+        db,
+        getAuthAssurance: vi.fn().mockResolvedValue({
+          currentLevel: "aal2",
+          nextLevel: "aal2",
+          currentAuthenticationMethods: [],
+          hasVerifiedTotpFactor: true,
+          requiresMfaVerification: false,
+          needsEnrollment: false,
+          recentAal2AuthAt: new Date(),
+          recentAuthSatisfied: true,
+        }),
+        user: {
+          id: "admin-1",
+          role: "admin",
+          active: true,
+          verificationStatus: "verified",
+          businessState: null,
+          businessName: null,
+          name: "Admin User",
+        },
+      }),
+    );
+
+    await caller.sampleRequest.act({
+      requestId: SAMPLE_ID,
+      action: "cancel",
+      reason: "Admin cancelled per support ticket",
+    });
+
+    expect(insertValues).toHaveBeenCalledTimes(1);
+    const notifiedRows = insertValues.mock.calls[0][0] as Array<{ userId: string }>;
+    expect(notifiedRows.map((row) => row.userId).sort()).toEqual(
+      [BUYER_ID, SELLER_ID].sort(),
+    );
   });
 });

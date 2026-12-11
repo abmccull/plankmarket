@@ -23,7 +23,10 @@ export function ProSubscriptionAction({
     onSuccess: (data) => {
       if (data.url) {
         window.location.href = data.url;
+        return;
       }
+      setIsRedirecting(false);
+      toast.error("Unable to start checkout session. Please try again.");
     },
     onError: (error) => {
       setIsRedirecting(false);
@@ -35,7 +38,10 @@ export function ProSubscriptionAction({
     onSuccess: (data) => {
       if (data.url) {
         window.location.href = data.url;
+        return;
       }
+      setIsRedirecting(false);
+      toast.error("Unable to open billing portal. Please try again.");
     },
     onError: (error) => {
       setIsRedirecting(false);

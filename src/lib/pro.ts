@@ -11,17 +11,31 @@ export interface ProCheckable {
   proExpiresAt: Date | null;
 }
 
+export const PRO_PAST_DUE_GRACE_DAYS = 7;
+export const PRO_PAST_DUE_GRACE_MS =
+  PRO_PAST_DUE_GRACE_DAYS * 24 * 60 * 60 * 1000;
+
 /**
  * Returns true if the user currently has Pro access.
- * Includes grace period: cancelled users retain access until proExpiresAt.
+ * Includes grace periods:
+ * - cancelled users retain access until proExpiresAt;
+ * - past_due users retain access only while within their 7-day grace window
+ *   (or while proExpiresAt is unset for backward compatibility).
  */
-export function isPro(user: ProCheckable): boolean {
-  if (user.proStatus === "active" || user.proStatus === "trialing" || user.proStatus === "past_due") return true;
+export function isPro(user: ProCheckable, now = new Date()): boolean {
+  if (user.proStatus === "active" || user.proStatus === "trialing") {
+    return true;
+  }
+  if (user.proStatus === "past_due") {
+    if (!user.proExpiresAt) return true;
+    const maxGraceEnd = new Date(now.getTime() + PRO_PAST_DUE_GRACE_MS);
+    return user.proExpiresAt > now && user.proExpiresAt <= maxGraceEnd;
+  }
   // Grace period: cancelled but paid period hasn't ended yet
   if (
     user.proStatus === "cancelled" &&
     user.proExpiresAt &&
-    user.proExpiresAt > new Date()
+    user.proExpiresAt > now
   ) {
     return true;
   }

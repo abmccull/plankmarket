@@ -4,6 +4,7 @@ import { savedSearches } from "@/server/db/schema/saved-searches";
 import { listings } from "@/server/db/schema/listings";
 import { notifications } from "@/server/db/schema/notifications";
 import { users } from "@/server/db/schema/users";
+import { warehouses } from "@/server/db/schema/warehouses";
 import {
   and,
   asc,
@@ -342,11 +343,16 @@ export function buildDigestListingConditions(
     // of turning an unindexed short query into a broad digest scan.
     conditions.push(sql<boolean>`false`);
   } else if (normalizedQuery) {
-    const escapedQuery = normalizedQuery
-      .replace(/\\/g, "\\\\")
-      .replace(/%/g, "\\%")
-      .replace(/_/g, "\\_");
-    conditions.push(ilike(listings.searchDocument, `%${escapedQuery}%`));
+    const tokens = [...new Set(normalizedQuery.toLowerCase().split(/\s+/))];
+    for (const token of tokens) {
+      const escapedToken = token.replace(/[\\%_]/g, "\\$&");
+      conditions.push(
+        or(
+          ilike(listings.searchDocument, `%${escapedToken}%`),
+          ilike(listings.modelNumber, `%${escapedToken}%`),
+        )!,
+      );
+    }
   }
   if (filters.materialType?.length) {
     conditions.push(inArray(listings.materialType, filters.materialType));
@@ -364,10 +370,12 @@ export function buildDigestListingConditions(
     conditions.push(
       or(
         ...filters.width.map((width) =>
-          and(
-            gte(listings.width, width - 0.1),
-            lte(listings.width, width + 0.1),
-          ),
+          width === 9
+            ? gte(listings.width, 9)
+            : and(
+                gte(listings.width, width - 0.1),
+                lte(listings.width, width + 0.1),
+              ),
         ),
       )!,
     );
@@ -377,8 +385,8 @@ export function buildDigestListingConditions(
       or(
         ...filters.thickness.map((thickness) =>
           and(
-            gte(listings.thickness, thickness - 0.1),
-            lte(listings.thickness, thickness + 0.1),
+            gte(listings.thickness, thickness - 0.005),
+            lte(listings.thickness, thickness + 0.005),
           ),
         ),
       )!,
@@ -410,7 +418,10 @@ export function buildDigestListingConditions(
   }
   if (filters.certifications?.length) {
     conditions.push(
-      sql`coalesce(${listings.certifications}, '[]'::jsonb) ?| ${filters.certifications}`,
+      sql`coalesce(${listings.certifications}, '[]'::jsonb) ?| array[${sql.join(
+        filters.certifications.map((c) => sql`${c}`),
+        sql`, `,
+      )}]::text[]`,
     );
   }
   if (filters.minLotSize !== undefined) {
@@ -445,12 +456,35 @@ export function buildDigestListingConditions(
       and ${listings.totalPallets} is not null
       and ${listings.sqFtPerBox} is not null
       and ${listings.boxesPerPallet} is not null
-      and exists (
-        select 1
-        from ${users}
-        where ${users.id} = ${listings.sellerId}
-          and nullif(btrim(${users.businessAddress}), '') is not null
-          and nullif(btrim(${users.phone}), '') is not null
+      and (
+        (
+          ${listings.warehouseId} is not null
+          and exists (
+            select 1
+            from ${warehouses}
+            where ${warehouses.id} = ${listings.warehouseId}
+              and ${warehouses.sellerId} = ${listings.sellerId}
+              and ${warehouses.active} = true
+              and nullif(btrim(${warehouses.address}), '') is not null
+              and lower(btrim(${warehouses.address})) <> 'pending verification'
+              and nullif(btrim(${warehouses.city}), '') is not null
+              and nullif(btrim(${warehouses.state}), '') is not null
+              and nullif(btrim(${warehouses.zip}), '') is not null
+              and nullif(btrim(${warehouses.contactName}), '') is not null
+              and length(btrim(coalesce(${warehouses.phone}, ''))) >= 7
+          )
+        )
+        or (
+          ${listings.warehouseId} is null
+          and exists (
+            select 1
+            from ${users}
+            where ${users.id} = ${listings.sellerId}
+              and nullif(btrim(${users.businessAddress}), '') is not null
+              and lower(btrim(${users.businessAddress})) <> 'pending verification'
+              and length(btrim(coalesce(${users.phone}, ''))) >= 7
+          )
+        )
       )
     `);
   }
@@ -478,10 +512,12 @@ export function buildDigestListingConditions(
 const alertListingSelection = {
   id: listings.id,
   sellerId: listings.sellerId,
+  warehouseId: listings.warehouseId,
   slug: listings.slug,
   title: listings.title,
   description: listings.description,
   status: listings.status,
+  expiresAt: listings.expiresAt,
   askPricePerSqFt: listings.askPricePerSqFt,
   buyNowPrice: listings.buyNowPrice,
   totalSqFt: listings.totalSqFt,
@@ -495,6 +531,7 @@ const alertListingSelection = {
   condition: listings.condition,
   certifications: listings.certifications,
   brand: listings.brand,
+  modelNumber: listings.modelNumber,
   locationState: listings.locationState,
   locationLat: listings.locationLat,
   locationLng: listings.locationLng,
@@ -502,6 +539,7 @@ const alertListingSelection = {
   allowedDestinationStates: listings.allowedDestinationStates,
   lastConfirmedAt: listings.lastConfirmedAt,
   confirmationDueAt: listings.confirmationDueAt,
+  sellerActive: users.active,
   sellerVerificationStatus: users.verificationStatus,
   businessAddress: users.businessAddress,
   phone: users.phone,
@@ -579,10 +617,41 @@ export const instantSavedSearchAlertPage = inngest.createFunction(
         .innerJoin(users, eq(users.id, listings.sellerId))
         .where(eq(listings.id, event.data.listingId))
         .limit(1);
-      return match;
+      if (!match) return undefined;
+
+      if (!match.warehouseId) {
+        return { ...match, warehouse: null };
+      }
+
+      const [warehouse] = await db
+        .select({
+          id: warehouses.id,
+          sellerId: warehouses.sellerId,
+          active: warehouses.active,
+          address: warehouses.address,
+          city: warehouses.city,
+          state: warehouses.state,
+          zip: warehouses.zip,
+          contactName: warehouses.contactName,
+          phone: warehouses.phone,
+        })
+        .from(warehouses)
+        .where(eq(warehouses.id, match.warehouseId))
+        .limit(1);
+
+      return { ...match, warehouse: warehouse ?? null };
     });
 
-    if (!listing || !isListingVisibleToBuyers(listing)) {
+    if (
+      !listing ||
+      !isListingVisibleToBuyers({
+        ...listing,
+        seller: {
+          active: listing.sellerActive,
+          verificationStatus: listing.sellerVerificationStatus,
+        },
+      })
+    ) {
       return {
         listingId: event.data.listingId,
         searchesMatched: 0,
@@ -602,6 +671,7 @@ export const instantSavedSearchAlertPage = inngest.createFunction(
         .innerJoin(users, eq(savedSearches.userId, users.id))
         .where(
           and(
+            eq(users.active, true),
             eq(savedSearches.alertEnabled, true),
             eq(savedSearches.alertFrequency, "instant"),
             lte(savedSearches.createdAt, scanStartedAt),
@@ -740,6 +810,7 @@ export const savedSearchAlerts = inngest.createFunction(
           .innerJoin(users, eq(savedSearches.userId, users.id))
           .where(
             and(
+              eq(users.active, true),
               eq(savedSearches.alertEnabled, true),
               eq(savedSearches.alertFrequency, "daily"),
               lte(lastEvaluatedAt, dailyDueCutoff),
@@ -753,6 +824,7 @@ export const savedSearchAlerts = inngest.createFunction(
           .innerJoin(users, eq(savedSearches.userId, users.id))
           .where(
             and(
+              eq(users.active, true),
               eq(savedSearches.alertEnabled, true),
               eq(savedSearches.alertFrequency, "weekly"),
               lte(lastEvaluatedAt, weeklyDueCutoff),

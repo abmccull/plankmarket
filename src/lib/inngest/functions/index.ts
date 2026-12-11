@@ -4,7 +4,10 @@ import {
   savedSearchDigestScheduler,
   savedSearchAlerts,
 } from "./saved-search-alerts";
-import { listingExpiryWarning } from "./listing-expiry-warning";
+import {
+  expireStaleEntities,
+  listingExpiryWarning,
+} from "./listing-expiry-warning";
 import { abandonedCheckout } from "./abandoned-checkout";
 import { escrowAutoRelease } from "./escrow-auto-release";
 import { shipmentDispatch } from "./shipment-dispatch";
@@ -35,6 +38,7 @@ import {
   proPaymentFailed,
   proExpired,
 } from "./subscription-lifecycle";
+import { agentMonitor } from "./agent-monitor";
 import { agentOfferHandler } from "./agent-offer-handler";
 import { agentRepricer } from "./agent-repricer";
 import { businessVerification } from "./business-verification";
@@ -49,6 +53,7 @@ export const functions = [
   savedSearchDigestScheduler,
   savedSearchAlerts,
   listingExpiryWarning,
+  expireStaleEntities,
   abandonedCheckout,
   escrowAutoRelease,
   shipmentDispatch,
@@ -70,6 +75,7 @@ export const functions = [
   proWelcome,
   proPaymentFailed,
   proExpired,
+  agentMonitor,
   agentOfferHandler,
   agentRepricer,
   businessVerification,

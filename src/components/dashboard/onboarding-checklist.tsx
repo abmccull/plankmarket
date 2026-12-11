@@ -18,7 +18,7 @@ import { Progress } from "@/components/ui/progress";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { trpc } from "@/lib/trpc/client";
 import { cn } from "@/lib/utils";
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 
 interface ChecklistItem {
   key: string;
@@ -67,7 +67,7 @@ const SELLER_ITEMS: ChecklistItem[] = [
     title: "Connect Stripe",
     description: "Set up payments to receive funds from sales",
     icon: CreditCard,
-    href: "/seller/stripe-onboarding",
+    href: "/seller/payments",
   },
   {
     key: "first_listing",
@@ -91,7 +91,7 @@ const BUYER_ITEMS: ChecklistItem[] = [
     title: "Business verification",
     description: "Get verified to make purchases",
     icon: ShieldCheck,
-    href: "/buyer/settings",
+    href: "/buyer/verification",
   },
   {
     key: "profile_complete",
@@ -123,12 +123,27 @@ const BUYER_ITEMS: ChecklistItem[] = [
   },
 ];
 
+const emptySubscribe = () => () => {};
+
+function getStoredCollapsed() {
+  try {
+    return window.localStorage.getItem("onboarding-checklist-collapsed") === "true";
+  } catch {
+    return false;
+  }
+}
+
 export function OnboardingChecklist({ variant }: OnboardingChecklistProps = {}) {
   const user = useAuthStore((state) => state.user);
-  const [isCollapsed, setIsCollapsed] = useState(() => {
-    if (typeof window === "undefined") return false;
-    return localStorage.getItem("onboarding-checklist-collapsed") === "true";
-  });
+  const storedCollapsed = useSyncExternalStore(
+    emptySubscribe,
+    getStoredCollapsed,
+    () => false,
+  );
+  const [collapsedOverride, setCollapsedOverride] = useState<boolean | null>(
+    null,
+  );
+  const isCollapsed = collapsedOverride ?? storedCollapsed;
 
   // Determine effective role: explicit variant prop > user role
   const effectiveRole = variant ?? (user?.role === "seller" ? "seller" : user?.role === "admin" ? "seller" : "buyer");
@@ -147,16 +162,27 @@ export function OnboardingChecklist({ variant }: OnboardingChecklistProps = {}) 
 
   const toggleCollapsed = () => {
     const next = !isCollapsed;
-    localStorage.setItem("onboarding-checklist-collapsed", String(next));
-    setIsCollapsed(next);
+    try {
+      window.localStorage.setItem("onboarding-checklist-collapsed", String(next));
+    } catch {
+      // Ignore storage access errors
+    }
+    setCollapsedOverride(next);
   };
 
   return (
     <Card>
       <CardHeader
-        className="cursor-pointer select-none"
+        className="cursor-pointer select-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 rounded-t-xl"
         onClick={toggleCollapsed}
+        onKeyDown={(e) => {
+          if (e.key === "Enter" || e.key === " ") {
+            e.preventDefault();
+            toggleCollapsed();
+          }
+        }}
         role="button"
+        tabIndex={0}
         aria-expanded={!isCollapsed}
         aria-controls="onboarding-steps"
       >

@@ -7,6 +7,7 @@ type ListingInventoryStatus = "active" | "sold";
 
 const INVENTORY_QUANTITY_SCALE = 10_000;
 const INVENTORY_QUANTITY_TOLERANCE = 1 / INVENTORY_QUANTITY_SCALE;
+export const QUANTITY_TOLERANCE_SQFT = INVENTORY_QUANTITY_TOLERANCE;
 
 interface ReleaseReservedInventoryInput {
   db: DbExecutor;
@@ -24,11 +25,13 @@ interface ReserveListingInventoryInput {
   listingId: string;
   availableQuantity: number;
   reservedQuantity: number;
+  currentPallets?: number | null;
   reservedAt?: Date;
 }
 
 export interface ListingInventoryReservation {
   remainingQuantity: number;
+  remainingPallets?: number | null;
   status: ListingInventoryStatus;
 }
 
@@ -40,6 +43,123 @@ function assertValidQuantity(value: number, label: string): void {
   if (!Number.isFinite(value) || value < 0) {
     throw new Error(`${label} must be a finite, non-negative number`);
   }
+}
+
+/**
+ * Returns the effective minimum order quantity in sq ft.
+ * When remaining inventory is positive but already smaller than the listing's
+ * configured MOQ, buyers are allowed to purchase the entire remaining lot so
+ * residual inventory does not deadlock.
+ */
+export function getEffectiveMinimumOrderQuantitySqFt(params: {
+  moqSqFt: number;
+  availableTotalSqFt: number;
+}): number {
+  if (!Number.isFinite(params.moqSqFt) || params.moqSqFt <= 0) {
+    return 0;
+  }
+  if (
+    Number.isFinite(params.availableTotalSqFt) &&
+    params.availableTotalSqFt > INVENTORY_QUANTITY_TOLERANCE &&
+    params.availableTotalSqFt < params.moqSqFt - INVENTORY_QUANTITY_TOLERANCE
+  ) {
+    return params.availableTotalSqFt;
+  }
+  return params.moqSqFt;
+}
+
+export function resolveListingMinimumOrderQuantitySqFt(listing: {
+  moq: number | null;
+  moqUnit: "pallets" | "sqft" | null;
+  sqFtPerBox: number | null;
+  boxesPerPallet: number | null;
+  totalSqFt: number;
+}): number {
+  const configuredMoqSqFt =
+    !listing.moq || listing.moq <= 0
+      ? 0
+      : listing.moqUnit === "pallets"
+        ? listing.moq *
+          (listing.sqFtPerBox ?? 20) *
+          (listing.boxesPerPallet ?? 30)
+        : listing.moq;
+
+  return getEffectiveMinimumOrderQuantitySqFt({
+    moqSqFt: configuredMoqSqFt,
+    availableTotalSqFt: Number(listing.totalSqFt),
+  });
+}
+
+export function calculatePalletsAfterReservation(params: {
+  currentPallets: number | null | undefined;
+  availableQuantity: number;
+  remainingQuantity: number;
+}): number | null | undefined {
+  if (params.currentPallets == null) {
+    return params.currentPallets;
+  }
+  if (params.remainingQuantity <= INVENTORY_QUANTITY_TOLERANCE) {
+    return 0;
+  }
+  if (params.currentPallets <= 0 || params.availableQuantity <= 0) {
+    return Math.max(1, params.currentPallets);
+  }
+  const scaled = Math.round(
+    (params.currentPallets * params.remainingQuantity) /
+      params.availableQuantity,
+  );
+  return Math.max(1, scaled);
+}
+
+export function calculatePalletsAfterRelease(params: {
+  currentPallets: number | null | undefined;
+  availableQuantity: number;
+  restoredQuantity: number;
+  listingStatus: string;
+  sqFtPerBox?: number | null;
+  boxesPerPallet?: number | null;
+  reservedPallets?: number | null;
+}): number | null | undefined {
+  if (params.currentPallets == null) {
+    return params.currentPallets;
+  }
+  if (params.restoredQuantity <= INVENTORY_QUANTITY_TOLERANCE) {
+    return 0;
+  }
+  // Legacy sold listing that never zeroed out availableQuantity — do not double pallets.
+  if (
+    params.listingStatus === "sold" &&
+    params.availableQuantity > INVENTORY_QUANTITY_TOLERANCE
+  ) {
+    return Math.max(1, params.currentPallets);
+  }
+  if (params.reservedPallets && params.reservedPallets > 0) {
+    return Math.max(1, params.currentPallets + params.reservedPallets);
+  }
+  if (
+    params.currentPallets > 0 &&
+    params.availableQuantity > INVENTORY_QUANTITY_TOLERANCE
+  ) {
+    const scaled = Math.round(
+      (params.currentPallets * params.restoredQuantity) /
+        params.availableQuantity,
+    );
+    return Math.max(1, scaled);
+  }
+  if (
+    params.sqFtPerBox &&
+    params.sqFtPerBox > 0 &&
+    params.boxesPerPallet &&
+    params.boxesPerPallet > 0
+  ) {
+    return Math.max(
+      1,
+      Math.ceil(
+        params.restoredQuantity / (params.sqFtPerBox * params.boxesPerPallet),
+      ),
+    );
+  }
+  return Math.max(1, params.currentPallets);
 }
 
 /**
@@ -106,17 +226,24 @@ export async function reserveListingInventory({
   listingId,
   availableQuantity,
   reservedQuantity,
+  currentPallets,
   reservedAt = new Date(),
 }: ReserveListingInventoryInput): Promise<ListingInventoryReservation> {
   const nextInventory = calculateInventoryAfterReservation({
     availableQuantity,
     reservedQuantity,
   });
+  const nextPallets = calculatePalletsAfterReservation({
+    currentPallets,
+    availableQuantity,
+    remainingQuantity: nextInventory.remainingQuantity,
+  });
 
   const [updated] = await db
     .update(listings)
     .set({
       totalSqFt: nextInventory.remainingQuantity,
+      ...(nextPallets !== undefined ? { totalPallets: nextPallets } : {}),
       status: nextInventory.status,
       soldAt: nextInventory.status === "sold" ? reservedAt : null,
       updatedAt: reservedAt,
@@ -136,7 +263,10 @@ export async function reserveListingInventory({
     );
   }
 
-  return nextInventory;
+  return {
+    ...nextInventory,
+    ...(nextPallets !== undefined ? { remainingPallets: nextPallets } : {}),
+  };
 }
 
 export async function releaseReservedInventory({
@@ -153,7 +283,12 @@ export async function releaseReservedInventory({
         orderStatus: orders.status,
         orderNotes: orders.notes,
         inventoryReleasedAt: orders.inventoryReleasedAt,
+        shippingBookingSnapshot: orders.shippingBookingSnapshot,
         listingTotalSqFt: listings.totalSqFt,
+        listingTotalPallets: listings.totalPallets,
+        listingSqFtPerBox: listings.sqFtPerBox,
+        listingBoxesPerPallet: listings.boxesPerPallet,
+        listingExpiresAt: listings.expiresAt,
         listingStatus: listings.status,
       })
       .from(orders)
@@ -179,21 +314,50 @@ export async function releaseReservedInventory({
       return { released: false, reason: "order_not_releasable" };
     }
 
+    const now = new Date();
+    const availableQuantity = Number(row.listingTotalSqFt);
     const restoredTotalSqFt = calculateInventoryAfterRelease({
-      availableQuantity: Number(row.listingTotalSqFt),
+      availableQuantity,
       reservedQuantity: Number(row.quantitySqFt),
       listingStatus: row.listingStatus,
     });
+    const reservedPallets =
+      row.shippingBookingSnapshot?.lineItems?.reduce(
+        (sum, item) => sum + (Number.isFinite(item.units) ? item.units : 0),
+        0,
+      ) ?? null;
+    const restoredTotalPallets = calculatePalletsAfterRelease({
+      currentPallets: row.listingTotalPallets,
+      availableQuantity,
+      restoredQuantity: restoredTotalSqFt,
+      listingStatus: row.listingStatus,
+      sqFtPerBox: row.listingSqFtPerBox,
+      boxesPerPallet: row.listingBoxesPerPallet,
+      reservedPallets,
+    });
+    const isListingExpired =
+      row.listingExpiresAt != null &&
+      new Date(row.listingExpiresAt).getTime() <= now.getTime();
     const shouldReopenListing =
-      row.listingStatus === "sold" && restoredTotalSqFt > 0;
+      row.listingStatus === "sold" &&
+      restoredTotalSqFt > 0 &&
+      !isListingExpired;
+    const nextListingStatus = shouldReopenListing
+      ? "active"
+      : row.listingStatus === "sold" && isListingExpired
+        ? "expired"
+        : row.listingStatus;
 
     await tx
       .update(listings)
       .set({
         totalSqFt: restoredTotalSqFt,
-        status: shouldReopenListing ? "active" : row.listingStatus,
+        ...(restoredTotalPallets !== undefined
+          ? { totalPallets: restoredTotalPallets }
+          : {}),
+        status: nextListingStatus,
         soldAt: shouldReopenListing ? null : undefined,
-        updatedAt: new Date(),
+        updatedAt: now,
       })
       .where(eq(listings.id, row.listingId));
 
@@ -201,8 +365,8 @@ export async function releaseReservedInventory({
     await tx
       .update(orders)
       .set({
-        inventoryReleasedAt: new Date(),
-        updatedAt: new Date(),
+        inventoryReleasedAt: now,
+        updatedAt: now,
         notes: row.orderNotes
           ? `${row.orderNotes}\n${releaseNote}`
           : releaseNote,

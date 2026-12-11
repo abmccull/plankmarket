@@ -11,6 +11,11 @@ import {
   publicSellerColumns,
   toPublicListing,
 } from "@/server/security/public-data";
+import {
+  assertListingVisibleToViewer,
+  isListingTerritoryVisibleToViewer,
+  isListingVisibleToBuyers,
+} from "@/server/security/listing-visibility";
 
 type BuyerStatus =
   | "delivered"
@@ -26,6 +31,30 @@ export const watchlistRouter = createTRPCRouter({
   add: buyerProcedure
     .input(z.object({ listingId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
+      const listing = await ctx.db.query.listings.findFirst({
+        where: eq(listings.id, input.listingId),
+        columns: {
+          id: true,
+          sellerId: true,
+          status: true,
+          expiresAt: true,
+          totalSqFt: true,
+          lastConfirmedAt: true,
+          confirmationDueAt: true,
+          territoryMode: true,
+          allowedDestinationStates: true,
+        },
+        with: {
+          seller: {
+            columns: {
+              active: true,
+              verificationStatus: true,
+            },
+          },
+        },
+      });
+      assertListingVisibleToViewer(listing, ctx.user);
+
       return await ctx.db.transaction(async (tx) => {
         const [item] = await tx
           .insert(watchlist)
@@ -107,35 +136,50 @@ export const watchlistRouter = createTRPCRouter({
     .query(async ({ ctx, input }) => {
       const offset = (input.page - 1) * input.limit;
 
-      const [items, countResult] = await Promise.all([
-        ctx.db.query.watchlist.findMany({
-          where: eq(watchlist.userId, ctx.user.id),
-          with: {
-            listing: {
-              columns: publicListingColumns,
-              with: {
-                media: {
-                  columns: publicMediaColumns,
-                  orderBy: (media, { asc }) => [asc(media.sortOrder)],
-                  limit: 1,
-                },
-                seller: {
-                  columns: publicSellerColumns,
+      const allItems = await ctx.db.query.watchlist.findMany({
+        where: eq(watchlist.userId, ctx.user.id),
+        with: {
+          listing: {
+            columns: {
+              ...publicListingColumns,
+              territoryMode: true,
+              allowedDestinationStates: true,
+            },
+            with: {
+              media: {
+                columns: publicMediaColumns,
+                orderBy: (media, { asc }) => [asc(media.sortOrder)],
+                limit: 1,
+              },
+              seller: {
+                columns: {
+                  ...publicSellerColumns,
+                  active: true,
+                  verificationStatus: true,
                 },
               },
             },
           },
-          orderBy: desc(watchlist.createdAt),
-          limit: input.limit,
-          offset,
-        }),
-        ctx.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(watchlist)
-          .where(eq(watchlist.userId, ctx.user.id)),
-      ]);
+        },
+        orderBy: desc(watchlist.createdAt),
+      });
 
-      const total = countResult[0]?.count ?? 0;
+      const visibleItems = allItems.filter((item) => {
+        const l = item.listing;
+        if (!l) return false;
+        if (ctx.user.role === "admin" || l.sellerId === ctx.user.id) return true;
+        if (l.seller && (!l.seller.active || l.seller.verificationStatus !== "verified")) {
+          return false;
+        }
+        // Previously watchlisted sold lots remain visible only if territory allows;
+        // draft/archived/expired/stale/out-of-territory listings are hidden.
+        const territoryAllowed = isListingTerritoryVisibleToViewer(l, ctx.user);
+        if (!territoryAllowed) return false;
+        return l.status === "sold" || isListingVisibleToBuyers(l);
+      });
+
+      const total = visibleItems.length;
+      const items = visibleItems.slice(offset, offset + input.limit);
 
       const listingIds = items.map((i) => i.listingId);
 

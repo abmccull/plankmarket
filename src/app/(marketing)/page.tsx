@@ -20,6 +20,7 @@ import {
   DollarSign,
   Users,
   Calculator,
+  Search,
 } from "lucide-react";
 import { CarryingCostCalculatorCompact } from "@/components/marketing/carrying-cost-calculator-compact";
 import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
@@ -35,6 +36,15 @@ export const metadata: Metadata = {
 
 export const revalidate = 3600;
 
+const FLOORING_QUICK_LINKS = [
+  { label: "Hardwood", href: "/flooring/hardwood" },
+  { label: "Engineered Wood", href: "/flooring/engineered" },
+  { label: "Vinyl & LVP", href: "/flooring/vinyl_lvp" },
+  { label: "Laminate", href: "/flooring/laminate" },
+  { label: "Bamboo", href: "/flooring/bamboo" },
+  { label: "Tile", href: "/flooring/tile" },
+] as const;
+
 export default function HomePage() {
   return (
     <>
@@ -46,7 +56,7 @@ export default function HomePage() {
           alt=""
           fill
           className="object-cover opacity-[0.07]"
-          priority
+          loading="lazy"
           aria-hidden="true"
         />
         {/* Wood grain texture overlay */}
@@ -100,18 +110,59 @@ export default function HomePage() {
               PlankMarket gives sellers and buyers a purpose-built workflow for
               listing, evaluating, negotiating, and shipping closeout flooring.
             </p>
+
+            {/* Quick marketplace search */}
+            <form
+              action="/listings"
+              method="get"
+              role="search"
+              aria-label="Search surplus flooring listings"
+              className="mt-8 mx-auto flex max-w-xl flex-col gap-2 sm:flex-row"
+            >
+              <div className="relative flex-1">
+                <Search
+                  className="pointer-events-none absolute left-3.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground"
+                  aria-hidden="true"
+                />
+                <input
+                  type="search"
+                  name="query"
+                  placeholder="Search white oak, waterproof LVP, 12mm laminate..."
+                  aria-label="Search surplus flooring listings"
+                  className="h-12 w-full rounded-lg border border-input bg-background/95 pl-10 pr-4 text-sm shadow-elevation-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                />
+              </div>
+              <Button type="submit" size="lg" className="h-12 shrink-0 px-6">
+                Search Lots
+              </Button>
+            </form>
+
+            {/* Category quick-links */}
+            <nav
+              aria-label="Browse by flooring category"
+              className="mt-4 flex flex-wrap items-center justify-center gap-2"
+            >
+              {FLOORING_QUICK_LINKS.map((cat) => (
+                <Link
+                  key={cat.href}
+                  href={cat.href}
+                  className="rounded-full border border-border/80 bg-background/80 px-3.5 py-1.5 text-xs font-medium text-foreground/85 transition-colors hover:border-primary hover:bg-primary/5 hover:text-primary"
+                >
+                  {cat.label}
+                </Link>
+              ))}
+            </nav>
+
             <div className="mt-8 flex flex-col sm:flex-row items-center justify-center gap-4">
-              <Link href="/register?role=seller">
-                <Button size="xl" variant="gold">
+              <Button asChild size="xl" variant="gold">
+                <Link href="/register?role=seller">
                   List Your Surplus Inventory
-                  <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
-              <Link href="/listings">
-                <Button size="xl" variant="outline">
-                  Browse Closeout Lots
-                </Button>
-              </Link>
+                  <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
+              <Button asChild size="xl" variant="outline">
+                <Link href="/listings">Browse Closeout Lots</Link>
+              </Button>
             </div>
 
             {/* Trust signals */}
@@ -169,7 +220,7 @@ export default function HomePage() {
                     "A 5,000 sq ft lot of discontinued engineered oak sitting on pallets for six months is active overhead. That rack space has a price tag, and it compounds every week.",
                 },
                 {
-                  title: "Capital tied up in surplus is capital you can not use.",
+                  title: "Capital tied up in surplus is capital you cannot use.",
                   description:
                     "$200,000 in overstock looks like an asset on paper. But every month it does not move, depreciation and storage costs eat into your recovery.",
                 },
@@ -337,12 +388,12 @@ export default function HomePage() {
           </div>
 
           <div className="text-center mt-12">
-            <Link href="/how-it-works">
-              <Button variant="outline" size="lg">
+            <Button asChild variant="outline" size="lg">
+              <Link href="/how-it-works">
                 See How It Works
-                <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
+                <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+              </Link>
+            </Button>
           </div>
         </div>
       </section>
@@ -380,12 +431,12 @@ export default function HomePage() {
             ))}
           </div>
           <div className="text-center mt-8">
-            <Link href="/how-it-works">
-              <Button variant="outline" size="sm">
+            <Button asChild variant="outline" size="sm">
+              <Link href="/how-it-works">
                 See the full process
-                <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
+                <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+              </Link>
+            </Button>
           </div>
         </div>
       </section>
@@ -447,7 +498,7 @@ export default function HomePage() {
                 icon: Users,
                 title: "Distributors",
                 description:
-                  "Liquidate surplus inventory and recover capital tied up in slow-moving SKUs. List unlimited lots with no insertion fees.",
+                  "Liquidate surplus inventory and recover capital tied up in slow-moving SKUs. List up to 10 active lots free — upgrade to Pro for unlimited listings with no insertion fees.",
               },
               {
                 icon: ShoppingCart,
@@ -558,7 +609,7 @@ export default function HomePage() {
               </p>
               <span className="inline-flex items-center text-sm font-semibold text-primary group-hover:gap-2 transition-all">
                 See buyer benefits
-                <ArrowRight className="ml-1 h-4 w-4 transition-transform group-hover:translate-x-1" />
+                <ArrowRight className="ml-1 h-4 w-4 transition-transform group-hover:translate-x-1" aria-hidden="true" />
               </span>
             </Link>
 
@@ -585,7 +636,7 @@ export default function HomePage() {
               </p>
               <span className="inline-flex items-center text-sm font-semibold text-secondary group-hover:gap-2 transition-all">
                 See seller benefits
-                <ArrowRight className="ml-1 h-4 w-4 transition-transform group-hover:translate-x-1" />
+                <ArrowRight className="ml-1 h-4 w-4 transition-transform group-hover:translate-x-1" aria-hidden="true" />
               </span>
             </Link>
           </div>
@@ -620,31 +671,32 @@ export default function HomePage() {
               <h2 className="font-display text-3xl sm:text-4xl mb-4">
                 Every day surplus sits, the margin shrinks.
               </h2>
-              <p className="text-white/80 mb-8 max-w-xl mx-auto text-lg leading-relaxed">
+              <p className="text-white/85 mb-8 max-w-xl mx-auto text-lg leading-relaxed">
                 Sellers: list your surplus and get it in front of verified
                 buyers in supported markets. Buyers: stop missing deals.
                 Set alerts for the products you need and source at
                 closeout prices.
               </p>
               <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-                <Link href="/register?role=seller">
-                  <Button size="xl" variant="gold">
+                <Button asChild size="xl" variant="gold">
+                  <Link href="/register?role=seller">
                     List Your Inventory
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/register?role=buyer">
-                  <Button
-                    size="xl"
-                    variant="outline"
-                    className="border-2 border-white/70 text-white bg-white/10 hover:bg-white/20"
-                  >
+                    <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="xl"
+                  variant="outline"
+                  className="border-2 border-white/70 text-white bg-white/10 hover:bg-white/20"
+                >
+                  <Link href="/register?role=buyer">
                     Sign Up as Buyer
-                    <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
+                    <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
               </div>
-              <p className="mt-6 text-sm text-white/60">
+              <p className="mt-6 text-sm text-white/85">
                 Free to join. No listing fees. No required subscription.
                 Upgrade to Pro only if you need advanced tools.
               </p>

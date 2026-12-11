@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { DataTable, DataTableColumnHeader } from "@/components/admin/data-table";
@@ -12,37 +13,67 @@ import {
   CardTitle,
 } from "@/components/ui/card";
 import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import {
   Select,
   SelectContent,
   SelectItem,
   SelectTrigger,
   SelectValue,
 } from "@/components/ui/select";
+import { QueryErrorState, StatePanelLoading } from "@/components/ui/state-panel";
 import { toast } from "sonner";
 import {
-  Loader2,
   Package,
   TrendingUp,
   DollarSign,
   PiggyBank,
   ExternalLink,
   RefreshCw,
+  Eye,
 } from "lucide-react";
-import { formatCurrency, getErrorMessage } from "@/lib/utils";
+import { formatCurrency, formatDate, getErrorMessage } from "@/lib/utils";
 import type { ColumnDef } from "@tanstack/react-table";
 
-type ShipmentStatus = "pending" | "dispatched" | "in_transit" | "out_for_delivery" | "delivered" | "exception" | "cancelled";
+type ShipmentStatus =
+  | "pending"
+  | "dispatched"
+  | "in_transit"
+  | "out_for_delivery"
+  | "delivered"
+  | "exception"
+  | "cancelled";
 
-interface Shipment {
+interface TrackingEventItem {
+  timestamp?: string;
+  status?: string;
+  location?: string;
+  city?: string;
+  state?: string;
+  description?: string;
+  message?: string;
+}
+
+interface ShipmentRow {
   recovery: import("@/lib/order-recovery").OrderRecovery;
   id: string;
   orderId: string;
+  priority1ShipmentId: string | null;
   carrierName: string | null;
+  carrierScac: string | null;
   status: ShipmentStatus;
   isDryRun: boolean;
   proNumber: string | null;
+  bolNumber: string | null;
   bolUrl: string | null;
   lastError: string | null;
+  trackingEvents: TrackingEventItem[] | null;
   createdAt: Date | string;
   order: {
     id: string;
@@ -59,7 +90,19 @@ interface Shipment {
   };
 }
 
-const STATUS_CONFIG: Record<string, { label: string; variant: "default" | "secondary" | "destructive" | "success" | "warning" | "outline" }> = {
+const STATUS_CONFIG: Record<
+  string,
+  {
+    label: string;
+    variant:
+      | "default"
+      | "secondary"
+      | "destructive"
+      | "success"
+      | "warning"
+      | "outline";
+  }
+> = {
   pending: {
     label: "Pending Pickup",
     variant: "warning",
@@ -93,36 +136,49 @@ const STATUS_CONFIG: Record<string, { label: string; variant: "default" | "secon
 export default function AdminShipmentsPage() {
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [page, setPage] = useState(1);
-  const limit = 50;
+  const [repollingId, setRepollingId] = useState<string | null>(null);
+  const [selectedShipment, setSelectedShipment] = useState<ShipmentRow | null>(
+    null,
+  );
+  const limit = 25;
 
-  const { data, isLoading } = trpc.admin.getShipments.useQuery({
-    status: statusFilter !== "all" ? (statusFilter as ShipmentStatus) : undefined,
+  const shipmentsQuery = trpc.admin.getShipments.useQuery({
+    status:
+      statusFilter !== "all" ? (statusFilter as ShipmentStatus) : undefined,
     page,
     limit,
   });
 
-  const { data: stats } = trpc.admin.getShippingStats.useQuery();
+  const statsQuery = trpc.admin.getShippingStats.useQuery();
 
   const utils = trpc.useUtils();
 
   const repollMutation = trpc.admin.repollShipment.useMutation({
     onSuccess: () => {
       toast.success("Shipment tracking data refreshed");
-      utils.admin.getShipments.invalidate();
+      void utils.admin.getShipments.invalidate();
+      setRepollingId(null);
     },
     onError: (err) => {
       toast.error(getErrorMessage(err));
+      setRepollingId(null);
     },
   });
 
-  const columns: ColumnDef<Shipment>[] = [
+  const columns: ColumnDef<ShipmentRow>[] = [
     {
-      accessorKey: "order",
+      id: "orderNumber",
+      accessorFn: (row) => row.order.orderNumber,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Order #" />
       ),
       cell: ({ row }) => (
-        <span className="font-medium">{row.original.order.orderNumber}</span>
+        <Link
+          href={`/admin/orders?order=${row.original.order.id}`}
+          className="font-mono text-sm font-medium text-primary hover:underline"
+        >
+          {row.original.order.orderNumber}
+        </Link>
       ),
     },
     {
@@ -134,11 +190,10 @@ export default function AdminShipmentsPage() {
       accessorKey: "status",
       header: "Status",
       cell: ({ row }) => {
-        const statusConfig = STATUS_CONFIG[row.original.status] ?? STATUS_CONFIG.pending;
+        const statusConfig =
+          STATUS_CONFIG[row.original.status] ?? STATUS_CONFIG.pending;
         return (
-          <Badge variant={statusConfig.variant}>
-            {statusConfig.label}
-          </Badge>
+          <Badge variant={statusConfig.variant}>{statusConfig.label}</Badge>
         );
       },
     },
@@ -154,14 +209,26 @@ export default function AdminShipmentsPage() {
     {
       accessorKey: "lastError",
       header: "Attention",
-      cell: ({ row }) => <div className="max-w-72 space-y-1 text-sm">
-        <p className="font-medium">{row.original.recovery.title}</p>
-        <p className="text-muted-foreground">{row.original.recovery.description}</p>
-        {row.original.recovery.action && <a className="underline" href={row.original.recovery.action.href}>{row.original.recovery.action.label}</a>}
-      </div>,
+      cell: ({ row }) => (
+        <div className="max-w-72 space-y-1 text-sm">
+          <p className="font-medium">{row.original.recovery.title}</p>
+          <p className="text-muted-foreground">
+            {row.original.recovery.description}
+          </p>
+          {row.original.recovery.action && (
+            <Link
+              className="underline text-primary"
+              href={row.original.recovery.action.href}
+            >
+              {row.original.recovery.action.label}
+            </Link>
+          )}
+        </div>
+      ),
     },
     {
       id: "carrierRate",
+      accessorFn: (row) => row.order.carrierRate ?? -1,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Carrier Rate" />
       ),
@@ -175,6 +242,7 @@ export default function AdminShipmentsPage() {
     },
     {
       id: "shippingPrice",
+      accessorFn: (row) => row.order.shippingPrice ?? -1,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Full Freight" />
       ),
@@ -188,6 +256,7 @@ export default function AdminShipmentsPage() {
     },
     {
       id: "buyerFreightCharge",
+      accessorFn: (row) => row.order.buyerFreightCharge,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Buyer Shipping" />
       ),
@@ -210,6 +279,7 @@ export default function AdminShipmentsPage() {
     },
     {
       id: "sellerFreightContribution",
+      accessorFn: (row) => row.order.sellerFreightContribution,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Seller Contribution" />
       ),
@@ -227,14 +297,23 @@ export default function AdminShipmentsPage() {
     },
     {
       id: "margin",
+      accessorFn: (row) =>
+        row.order.shippingMargin ?? Number.NEGATIVE_INFINITY,
       header: ({ column }) => (
         <DataTableColumnHeader column={column} title="Margin" />
       ),
       cell: ({ row }) => {
         const margin = row.original.order.shippingMargin;
-        if (margin === null) return <span className="text-muted-foreground">—</span>;
+        if (margin === null)
+          return <span className="text-muted-foreground">—</span>;
         return (
-          <span className={margin >= 0 ? "text-green-600 font-medium" : "text-red-600 font-medium"}>
+          <span
+            className={
+              margin >= 0
+                ? "text-green-600 font-medium"
+                : "text-red-600 font-medium"
+            }
+          >
             {formatCurrency(margin)}
           </span>
         );
@@ -243,25 +322,19 @@ export default function AdminShipmentsPage() {
     {
       accessorKey: "proNumber",
       header: "PRO #",
-      cell: ({ row }) => (
+      cell: ({ row }) =>
         row.original.proNumber ? (
           <span className="font-mono text-sm">{row.original.proNumber}</span>
         ) : (
           <span className="text-muted-foreground">N/A</span>
-        )
-      ),
+        ),
     },
     {
       accessorKey: "bolUrl",
       header: "BOL",
-      cell: ({ row }) => (
+      cell: ({ row }) =>
         row.original.bolUrl ? (
-          <Button
-            variant="ghost"
-            size="sm"
-            asChild
-            className="h-8 px-2"
-          >
+          <Button variant="ghost" size="sm" asChild className="h-8 px-2">
             <a
               href={row.original.bolUrl}
               target="_blank"
@@ -273,40 +346,69 @@ export default function AdminShipmentsPage() {
           </Button>
         ) : (
           <span className="text-muted-foreground">N/A</span>
-        )
-      ),
+        ),
     },
     {
       id: "actions",
       header: "Actions",
-      cell: ({ row }) => (
-        <Button
-          variant="ghost"
-          size="sm"
-          onClick={() => repollMutation.mutate({ shipmentId: row.original.id })}
-          disabled={repollMutation.isPending}
-          aria-label="Re-poll shipment tracking data"
-        >
-          <RefreshCw
-            className={`h-4 w-4 ${repollMutation.isPending ? "animate-spin" : ""}`}
-            aria-hidden="true"
-          />
-        </Button>
-      ),
+      cell: ({ row }) => {
+        const isRepolling = repollingId === row.original.id;
+        return (
+          <div className="flex items-center gap-1">
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => setSelectedShipment(row.original)}
+              aria-label={`Inspect shipment details for order ${row.original.order.orderNumber}`}
+            >
+              <Eye className="h-4 w-4" aria-hidden="true" />
+            </Button>
+            <Button
+              variant="ghost"
+              size="sm"
+              onClick={() => {
+                setRepollingId(row.original.id);
+                repollMutation.mutate({ shipmentId: row.original.id });
+              }}
+              disabled={repollingId !== null}
+              aria-label={`Re-poll shipment tracking for order ${row.original.order.orderNumber}`}
+            >
+              <RefreshCw
+                className={`h-4 w-4 ${isRepolling ? "animate-spin" : ""}`}
+                aria-hidden="true"
+              />
+            </Button>
+          </div>
+        );
+      },
     },
   ];
+
+  const stats = statsQuery.data;
+  const data = shipmentsQuery.data;
+  const selectedTrackingEvents = Array.isArray(selectedShipment?.trackingEvents)
+    ? selectedShipment.trackingEvents
+    : [];
 
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold">Shipment Management</h1>
         <p className="text-muted-foreground mt-1">
-          Monitor all shipments, carrier rates, and shipping margins
+          Monitor realized shipments, carrier rates, tracking events, and
+          shipping margins
         </p>
       </div>
 
       {/* Stats Cards */}
-      {stats && (
+      {statsQuery.isError ? (
+        <QueryErrorState
+          title="Shipping KPIs unavailable"
+          description="Shipment table remains available. Retry to load freight totals."
+          onRetry={() => void statsQuery.refetch()}
+          isRetrying={statsQuery.isFetching}
+        />
+      ) : stats ? (
         <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-4">
           <Card>
             <CardHeader className="pb-2">
@@ -383,13 +485,19 @@ export default function AdminShipmentsPage() {
             </CardContent>
           </Card>
         </div>
-      )}
+      ) : null}
 
       {/* Filters */}
       <div className="flex items-center gap-4">
         <div className="flex items-center gap-2">
           <span className="text-sm font-medium">Status:</span>
-          <Select value={statusFilter} onValueChange={setStatusFilter}>
+          <Select
+            value={statusFilter}
+            onValueChange={(value) => {
+              setStatusFilter(value);
+              setPage(1);
+            }}
+          >
             <SelectTrigger className="w-44">
               <SelectValue />
             </SelectTrigger>
@@ -408,50 +516,150 @@ export default function AdminShipmentsPage() {
       </div>
 
       {/* Table */}
-      {isLoading ? (
-        <div className="flex items-center justify-center py-12">
-          <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
-        </div>
+      {shipmentsQuery.isLoading ? (
+        <StatePanelLoading label="Loading shipments" rows={5} />
+      ) : shipmentsQuery.isError ? (
+        <QueryErrorState
+          title="Shipments unavailable"
+          description="We could not load shipments. Try again to reload."
+          onRetry={() => void shipmentsQuery.refetch()}
+          isRetrying={shipmentsQuery.isFetching}
+        />
       ) : data && data.items.length > 0 ? (
-        <>
-          <DataTable columns={columns} data={data.items} />
-
-          {/* Pagination */}
-          {data.totalPages > 1 && (
-            <div className="flex items-center justify-between">
-              <p className="text-sm text-muted-foreground">
-                Showing {(page - 1) * limit + 1} to{" "}
-                {Math.min(page * limit, data.total)} of {data.total} shipments
-              </p>
-              <div className="flex items-center gap-2">
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage((p) => Math.max(1, p - 1))}
-                  disabled={page === 1}
-                >
-                  Previous
-                </Button>
-                <span className="text-sm">
-                  Page {page} of {data.totalPages}
-                </span>
-                <Button
-                  variant="outline"
-                  size="sm"
-                  onClick={() => setPage((p) => Math.min(data.totalPages, p + 1))}
-                  disabled={page === data.totalPages}
-                >
-                  Next
-                </Button>
-              </div>
-            </div>
-          )}
-        </>
+        <DataTable
+          columns={columns}
+          data={data.items as ShipmentRow[]}
+          serverPagination={{
+            page: data.page,
+            totalPages: data.totalPages,
+            total: data.total,
+            limit: data.limit,
+            itemLabel: "shipments",
+            onPageChange: setPage,
+          }}
+        />
       ) : (
         <div className="text-center py-12">
           <p className="text-muted-foreground">No shipments found</p>
         </div>
       )}
+
+      {/* Shipment Detail Modal */}
+      <Dialog
+        open={Boolean(selectedShipment)}
+        onOpenChange={(open) => !open && setSelectedShipment(null)}
+      >
+        <DialogContent className="max-h-[88vh] overflow-y-auto sm:max-w-2xl">
+          <DialogHeader>
+            <DialogTitle className="font-mono">
+              Shipment for {selectedShipment?.order.orderNumber}
+            </DialogTitle>
+            <DialogDescription>
+              Priority1 diagnostics, errors, and full carrier tracking timeline.
+            </DialogDescription>
+          </DialogHeader>
+
+          {selectedShipment && (
+            <div className="space-y-4 text-sm">
+              <div className="grid gap-3 rounded-md border p-4 sm:grid-cols-2">
+                <div>
+                  <p className="text-xs uppercase text-muted-foreground">
+                    Priority1 Shipment ID
+                  </p>
+                  <p className="font-mono text-xs">
+                    {selectedShipment.priority1ShipmentId ?? "Not assigned"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase text-muted-foreground">
+                    Carrier / SCAC
+                  </p>
+                  <p>
+                    {selectedShipment.carrierName ?? "—"}
+                    {selectedShipment.carrierScac
+                      ? ` (${selectedShipment.carrierScac})`
+                      : ""}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase text-muted-foreground">PRO #</p>
+                  <p className="font-mono">
+                    {selectedShipment.proNumber ?? "N/A"}
+                  </p>
+                </div>
+                <div>
+                  <p className="text-xs uppercase text-muted-foreground">BOL #</p>
+                  <p className="font-mono">
+                    {selectedShipment.bolNumber ?? "N/A"}
+                  </p>
+                </div>
+              </div>
+
+              {selectedShipment.lastError && (
+                <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-destructive">
+                  <p className="text-xs font-semibold uppercase">Last Error</p>
+                  <p className="mt-1 whitespace-pre-wrap break-words text-sm">
+                    {selectedShipment.lastError}
+                  </p>
+                </div>
+              )}
+
+              <div className="space-y-2">
+                <h3 className="font-semibold">
+                  Tracking Events ({selectedTrackingEvents.length})
+                </h3>
+                {selectedTrackingEvents.length > 0 ? (
+                  <div className="space-y-2 rounded-md border p-3">
+                    {selectedTrackingEvents.map((ev, index) => (
+                      <div
+                        key={`${ev.timestamp ?? "ev"}-${index}`}
+                        className="border-l-2 pl-3 text-sm"
+                      >
+                        <p className="font-medium">
+                          {ev.status || ev.description || ev.message || "Update"}
+                        </p>
+                        {(ev.description || ev.message) && ev.status && (
+                          <p className="text-xs text-muted-foreground">
+                            {ev.description || ev.message}
+                          </p>
+                        )}
+                        <p className="text-xs text-muted-foreground">
+                          {ev.timestamp ? formatDate(ev.timestamp) : "No timestamp"}
+                          {ev.location
+                            ? ` · ${ev.location}`
+                            : ev.city || ev.state
+                              ? ` · ${[ev.city, ev.state].filter(Boolean).join(", ")}`
+                              : ""}
+                        </p>
+                      </div>
+                    ))}
+                  </div>
+                ) : (
+                  <p className="text-xs text-muted-foreground">
+                    No tracking events recorded yet.
+                  </p>
+                )}
+              </div>
+            </div>
+          )}
+
+          <DialogFooter>
+            {selectedShipment && (
+              <Button variant="outline" asChild>
+                <Link href={`/admin/orders?order=${selectedShipment.order.id}`}>
+                  Open Order
+                </Link>
+              </Button>
+            )}
+            <Button
+              variant="outline"
+              onClick={() => setSelectedShipment(null)}
+            >
+              Close
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }

@@ -217,7 +217,7 @@ export function ListingsBrowseClient({
   const { user, isAuthenticated, isLoading: isAuthLoading } = useAuthStore();
   const { isPro } = useProStatus();
   const track = useTrack();
-  const [isFilterPanelOpen, setIsFilterPanelOpen] = useState(false);
+  const [isFilterPanelOpen, setIsFilterPanelOpen] = useState(true);
   const [isMobileFilterOpen, setIsMobileFilterOpen] = useState(false);
   const [isSaveDialogOpen, setIsSaveDialogOpen] = useState(false);
   const timeoutRef = useRef<ReturnType<typeof setTimeout>>(undefined);
@@ -242,6 +242,14 @@ export function ListingsBrowseClient({
     () => searchParamsToFilters(currentSearchParams),
     [currentSearchParams],
   );
+  const externalQuery = currentFilters.query ?? "";
+  const [searchInput, setSearchInput] = useState(externalQuery);
+  const [prevExternalQuery, setPrevExternalQuery] = useState(externalQuery);
+
+  if (externalQuery !== prevExternalQuery) {
+    setPrevExternalQuery(externalQuery);
+    setSearchInput(externalQuery);
+  }
   const requestedSort = currentSearchParams.get("sort") ?? initialParams.sort;
   const currentSort = requestedSort === "proximity" && initialData.locationLabel === null
     ? "date_newest"
@@ -315,6 +323,9 @@ export function ListingsBrowseClient({
   );
 
   const clearFilters = useCallback(() => {
+    clearTimeout(timeoutRef.current);
+    setSearchInput("");
+    setPrevExternalQuery("");
     navigateWithParams((params) => {
       for (const key of FILTER_PARAM_KEYS) {
         params.delete(String(key));
@@ -340,11 +351,14 @@ export function ListingsBrowseClient({
 
   const handleSearchChange = useCallback(
     (value: string) => {
+      setSearchInput(value);
       clearTimeout(timeoutRef.current);
       timeoutRef.current = setTimeout(() => {
         const normalized = value.trim();
+        const nextQuery = normalized.length >= 3 ? normalized : undefined;
+        setPrevExternalQuery(nextQuery ?? "");
         updateParams({
-          query: normalized.length >= 3 ? normalized : undefined,
+          query: nextQuery,
         });
       }, 300);
     },
@@ -380,7 +394,7 @@ export function ListingsBrowseClient({
   const actorRole = user?.role ?? "anonymous";
   const sharePath = `/listings${shareableSearchParams.size > 0 ? `?${shareableSearchParams.toString()}` : ""}`;
   const appUrl = (
-    process.env.NEXT_PUBLIC_APP_URL ?? "https://plankmarket.com"
+    process.env.NEXT_PUBLIC_APP_URL ?? "https://www.plankmarket.com"
   ).replace(/\/$/, "");
   const referralHref = `mailto:?subject=${encodeURIComponent(
     "Flooring inventory opportunity on PlankMarket",
@@ -573,10 +587,9 @@ export function ListingsBrowseClient({
         <div className="relative flex-1">
           <Search className="absolute left-3 top-1/2 -translate-y-1/2 h-4 w-4 text-muted-foreground" />
           <Input
-            key={currentFilters.query ?? ""}
             placeholder="Search flooring by material, species, brand (3+ characters)..."
             className="pl-10"
-            defaultValue={currentFilters.query ?? ""}
+            value={searchInput}
             onChange={(e) => handleSearchChange(e.target.value)}
             minLength={3}
             aria-label="Search flooring"
@@ -589,7 +602,7 @@ export function ListingsBrowseClient({
             setIsMobileFilterOpen(false);
             setIsFilterPanelOpen((open) => !open);
           }}
-          className={cn("hidden md:flex", isFilterPanelOpen && "bg-accent")}
+          className={cn("hidden lg:flex", isFilterPanelOpen && "bg-accent")}
           aria-label="Toggle filters"
           aria-expanded={isFilterPanelOpen}
         >
@@ -608,7 +621,7 @@ export function ListingsBrowseClient({
             <Button
               variant="outline"
               size="icon"
-              className="md:hidden"
+              className="lg:hidden"
               aria-label="Open filters"
             >
               <SlidersHorizontal className="h-4 w-4" />
@@ -685,7 +698,7 @@ export function ListingsBrowseClient({
           {currentFilters.buyerZip && initialData.locationLabel === null
             ? "ZIP not recognized. Distance sorting is unavailable; try another ZIP."
             : initialData.locationLabel
-              ? `${initialData.locationLabel}${currentFilters.maxDistance ? ` Â· within ${currentFilters.maxDistance} miles` : " Â· nationwide"}`
+              ? `${initialData.locationLabel}${currentFilters.maxDistance ? ` · within ${currentFilters.maxDistance} miles` : " · nationwide"}`
               : "Enter a ZIP to put nearby inventory first."}
         </p>
       </form>
@@ -811,7 +824,7 @@ export function ListingsBrowseClient({
       {/* Content */}
       <div className="flex gap-8">
         {isFilterPanelOpen && (
-          <aside className="w-64 shrink-0 hidden md:block">
+          <aside className="w-64 shrink-0 hidden lg:block">
             <FacetedFilters
               key={`desktop-${filterStateKey}`}
               filters={currentFilters}
@@ -821,7 +834,7 @@ export function ListingsBrowseClient({
           </aside>
         )}
 
-        <div className="flex-1">
+        <div className="flex-1 min-w-0">
           {FEATURES.PROMOTIONS_ENABLED && sponsoredListings && sponsoredListings.length > 0 && (
             <SponsoredCarousel listings={sponsoredListings} />
           )}
@@ -839,7 +852,7 @@ export function ListingsBrowseClient({
               </div>
               <h2
                 id="search-gap-title"
-                className="font-display text-2xl font-semibold"
+                className="font-display text-2xl"
               >
                 {hasFilters
                   ? "No listings match your filters"
@@ -892,15 +905,15 @@ export function ListingsBrowseClient({
                   className="flex items-center justify-center gap-2 mt-8"
                 >
                   {currentPage > 1 ? (
-                    <Link href={buildPageUrl(currentPage - 1)}>
-                      <Button variant="outline" size="sm">
-                        <ChevronLeft className="h-4 w-4" />
+                    <Button asChild variant="outline" size="sm">
+                      <Link href={buildPageUrl(currentPage - 1)}>
+                        <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                         Previous
-                      </Button>
-                    </Link>
+                      </Link>
+                    </Button>
                   ) : (
                     <Button variant="outline" size="sm" disabled>
-                      <ChevronLeft className="h-4 w-4" />
+                      <ChevronLeft className="h-4 w-4" aria-hidden="true" />
                       Previous
                     </Button>
                   )}
@@ -908,16 +921,16 @@ export function ListingsBrowseClient({
                     Page {currentPage} of {initialData.totalPages}{initialData.totalIsExact ? "" : "+"}
                   </span>
                   {currentPage < initialData.totalPages ? (
-                    <Link href={buildPageUrl(currentPage + 1)}>
-                      <Button variant="outline" size="sm">
+                    <Button asChild variant="outline" size="sm">
+                      <Link href={buildPageUrl(currentPage + 1)}>
                         Next
-                        <ChevronRight className="h-4 w-4" />
-                      </Button>
-                    </Link>
+                        <ChevronRight className="h-4 w-4" aria-hidden="true" />
+                      </Link>
+                    </Button>
                   ) : (
                     <Button variant="outline" size="sm" disabled>
                       Next
-                      <ChevronRight className="h-4 w-4" />
+                      <ChevronRight className="h-4 w-4" aria-hidden="true" />
                     </Button>
                   )}
                 </nav>

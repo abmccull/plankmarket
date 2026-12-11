@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import Link from "next/link";
 import { StatsCard } from "@/components/dashboard/stats-card";
 import { StripeOnboardingBanner } from "@/components/dashboard/stripe-onboarding-banner";
@@ -12,7 +12,13 @@ import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ProBadge } from "@/components/pro-badge";
 import { AreaChart } from "@/components/analytics/area-chart";
-import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
+import {
+  Card,
+  CardContent,
+  CardDescription,
+  CardHeader,
+  CardTitle,
+} from "@/components/ui/card";
 import {
   QueryErrorState,
   StatePanel,
@@ -32,6 +38,17 @@ import {
   Sparkles,
 } from "lucide-react";
 
+const PRO_BANNER_STORAGE_KEY = "plankmarket_pro_banner_dismissed";
+const emptySubscribe = () => () => {};
+
+function getStoredProBannerDismissed() {
+  try {
+    return window.localStorage.getItem(PRO_BANNER_STORAGE_KEY) === "true";
+  } catch {
+    return false;
+  }
+}
+
 export default function SellerDashboardPage() {
   const listingStatsQuery = trpc.listing.getSellerStats.useQuery();
   const orderStatsQuery = trpc.order.getSellerOrderStats.useQuery();
@@ -40,17 +57,21 @@ export default function SellerDashboardPage() {
     trpc.matching.recommendedRequests.useQuery();
 
   const { isPro } = useProStatus();
-  const [proBannerDismissed, setProBannerDismissed] = useState(() => {
-    if (typeof window === "undefined") {
-      return true;
-    }
-
-    return localStorage.getItem("plankmarket_pro_banner_dismissed") === "true";
-  });
+  const storedDismissed = useSyncExternalStore(
+    emptySubscribe,
+    getStoredProBannerDismissed,
+    () => true,
+  );
+  const [dismissedOverride, setDismissedOverride] = useState(false);
+  const proBannerDismissed = storedDismissed || dismissedOverride;
 
   const handleDismissProBanner = () => {
-    localStorage.setItem("plankmarket_pro_banner_dismissed", "true");
-    setProBannerDismissed(true);
+    try {
+      window.localStorage.setItem(PRO_BANNER_STORAGE_KEY, "true");
+    } catch {
+      // Ignore storage errors
+    }
+    setDismissedOverride(true);
   };
 
   const isPrimaryLoading =
@@ -79,17 +100,20 @@ export default function SellerDashboardPage() {
   const pendingOrders =
     orderStats.find((s) => s.status === "pending")?.count ?? 0;
 
-  const moneySummary = orderStats.reduce((sum, row) => ({
-    refunds: sum.refunds + (row.buyerRefunds ?? 0),
-    transfers: sum.transfers + (row.netTransfers ?? 0),
-    awaitingTransfer: sum.awaitingTransfer + (row.awaitingTransfer ?? 0),
-    awaitingPayment: sum.awaitingPayment + (row.awaitingPayment ?? 0),
-  }), { refunds: 0, transfers: 0, awaitingTransfer: 0, awaitingPayment: 0 });
+  const moneySummary = orderStats.reduce(
+    (sum, row) => ({
+      refunds: sum.refunds + (row.buyerRefunds ?? 0),
+      transfers: sum.transfers + (row.netTransfers ?? 0),
+      awaitingTransfer: sum.awaitingTransfer + (row.awaitingTransfer ?? 0),
+      awaitingPayment: sum.awaitingPayment + (row.awaitingPayment ?? 0),
+    }),
+    { refunds: 0, transfers: 0, awaitingTransfer: 0, awaitingPayment: 0 },
+  );
 
   return (
     <div className="space-y-8">
       <div>
-        <h1 className="text-3xl font-display">Seller Dashboard</h1>
+        <h1 className="font-display text-3xl">Seller Dashboard</h1>
         <p className="mt-1 text-muted-foreground">
           Overview of your listings, orders, and performance
         </p>
@@ -143,18 +167,67 @@ export default function SellerDashboardPage() {
             />
           </div>
 
-          <section aria-label="All-time seller financial totals" className="space-y-2">
-            <p className="text-sm text-muted-foreground">All-time local order records. Proceeds exclude unpaid and cancelled orders and reflect recorded refunds. Transfers are to your seller account, not confirmation of bank settlement.</p>
-            <dl className="grid gap-3 sm:grid-cols-2 lg:grid-cols-4 text-sm">
-              <div><dt>Buyer refunds</dt><dd>{formatCurrency(moneySummary.refunds)}</dd></div>
-              <div><dt>Recorded net seller transfers</dt><dd>{formatCurrency(moneySummary.transfers)}</dd></div>
-              <div><dt>Paid, awaiting seller transfer</dt><dd>{formatCurrency(moneySummary.awaitingTransfer)}</dd></div>
-              <div><dt>Awaiting buyer payment</dt><dd>{formatCurrency(moneySummary.awaitingPayment)}</dd></div>
-            </dl>
-          </section>
+          <Card aria-label="All-time seller financial totals">
+            <CardHeader className="pb-3">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <div>
+                  <CardTitle className="text-base font-semibold">
+                    All-Time Financial Breakdown
+                  </CardTitle>
+                  <CardDescription className="mt-1">
+                    All-time local order records. Proceeds exclude unpaid and
+                    cancelled orders and reflect recorded refunds. Transfers are
+                    to your seller account, not confirmation of bank settlement.
+                  </CardDescription>
+                </div>
+                <Button asChild variant="ghost" size="sm">
+                  <Link href="/seller/payments">
+                    Payments &amp; payouts
+                    <ArrowRight className="ml-1 h-3 w-3" aria-hidden="true" />
+                  </Link>
+                </Button>
+              </div>
+            </CardHeader>
+            <CardContent>
+              <dl className="grid gap-3 text-sm sm:grid-cols-2 lg:grid-cols-4">
+                <div className="rounded-lg border bg-muted/20 p-3">
+                  <dt className="text-xs text-muted-foreground">
+                    Buyer refunds
+                  </dt>
+                  <dd className="mt-1 text-base font-semibold tabular-nums">
+                    {formatCurrency(moneySummary.refunds)}
+                  </dd>
+                </div>
+                <div className="rounded-lg border bg-muted/20 p-3">
+                  <dt className="text-xs text-muted-foreground">
+                    Recorded net seller transfers
+                  </dt>
+                  <dd className="mt-1 text-base font-semibold tabular-nums">
+                    {formatCurrency(moneySummary.transfers)}
+                  </dd>
+                </div>
+                <div className="rounded-lg border bg-muted/20 p-3">
+                  <dt className="text-xs text-muted-foreground">
+                    Paid, awaiting seller transfer
+                  </dt>
+                  <dd className="mt-1 text-base font-semibold tabular-nums">
+                    {formatCurrency(moneySummary.awaitingTransfer)}
+                  </dd>
+                </div>
+                <div className="rounded-lg border bg-muted/20 p-3">
+                  <dt className="text-xs text-muted-foreground">
+                    Awaiting buyer payment
+                  </dt>
+                  <dd className="mt-1 text-base font-semibold tabular-nums">
+                    {formatCurrency(moneySummary.awaitingPayment)}
+                  </dd>
+                </div>
+              </dl>
+            </CardContent>
+          </Card>
 
           {!isPro && !proBannerDismissed ? (
-            <div className="relative flex items-center justify-between gap-4 rounded-lg border border-amber-200 bg-gradient-to-r from-amber-50 to-amber-100/30 px-5 py-4">
+            <div className="relative flex flex-wrap items-center justify-between gap-4 rounded-lg border border-amber-200 bg-gradient-to-r from-amber-50 to-amber-100/30 px-5 py-4">
               <div className="flex min-w-0 items-center gap-3">
                 <Sparkles
                   className="h-5 w-5 shrink-0 text-amber-600"
@@ -167,17 +240,16 @@ export default function SellerDashboardPage() {
                 </p>
               </div>
               <div className="flex shrink-0 items-center gap-2">
-                <Link href="/pro">
-                  <Button size="sm" variant="gold">
-                    Learn More
-                  </Button>
-                </Link>
+                <Button asChild size="sm" variant="gold">
+                  <Link href="/pro">Learn More</Link>
+                </Button>
                 <button
+                  type="button"
                   onClick={handleDismissProBanner}
                   className="rounded-md p-1 text-amber-700 transition-colors hover:bg-amber-200/60"
                   aria-label="Dismiss Pro upgrade banner"
                 >
-                  <X className="h-4 w-4" />
+                  <X className="h-4 w-4" aria-hidden="true" />
                 </button>
               </div>
             </div>
@@ -185,17 +257,17 @@ export default function SellerDashboardPage() {
 
           <Card>
             <CardHeader className="pb-2">
-              <div className="flex items-center justify-between">
+              <div className="flex flex-wrap items-center justify-between gap-2">
                 <CardTitle className="flex items-center gap-2 text-base font-semibold">
-                  <BarChart3 className="h-4 w-4" />
+                  <BarChart3 className="h-4 w-4" aria-hidden="true" />
                   30-Day Revenue
                 </CardTitle>
-                <Link href="/seller/analytics">
-                  <Button variant="ghost" size="sm">
+                <Button asChild variant="ghost" size="sm">
+                  <Link href="/seller/analytics">
                     View detailed analytics{" "}
-                    <ArrowRight className="ml-1 h-3 w-3" />
-                  </Button>
-                </Link>
+                    <ArrowRight className="ml-1 h-3 w-3" aria-hidden="true" />
+                  </Link>
+                </Button>
               </div>
             </CardHeader>
             <CardContent>
@@ -237,7 +309,16 @@ export default function SellerDashboardPage() {
 
           <div className="grid gap-6 md:grid-cols-2">
             <div className="rounded-xl border bg-card p-6">
-              <h3 className="mb-4 font-semibold">Listing Summary</h3>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <h2 className="font-semibold">Listing Summary</h2>
+                <Link
+                  href="/seller/listings"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                >
+                  View listings
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Link>
+              </div>
               {listingStats.length === 0 ? (
                 <StatePanel
                   icon={Package}
@@ -263,7 +344,9 @@ export default function SellerDashboardPage() {
                       <span className="text-sm capitalize text-muted-foreground">
                         {stat.status}
                       </span>
-                      <span className="font-medium">{stat.count}</span>
+                      <span className="font-medium tabular-nums">
+                        {stat.count}
+                      </span>
                     </div>
                   ))}
                 </div>
@@ -271,7 +354,16 @@ export default function SellerDashboardPage() {
             </div>
 
             <div className="rounded-xl border bg-card p-6">
-              <h3 className="mb-4 font-semibold">Order Summary</h3>
+              <div className="mb-4 flex items-center justify-between gap-2">
+                <h2 className="font-semibold">Order Summary</h2>
+                <Link
+                  href="/seller/orders"
+                  className="inline-flex items-center gap-1 text-xs font-medium text-primary hover:underline"
+                >
+                  View orders
+                  <ArrowRight className="h-3 w-3" aria-hidden="true" />
+                </Link>
+              </div>
               {orderStats.length === 0 ? (
                 <StatePanel
                   icon={ShoppingCart}
@@ -293,7 +385,7 @@ export default function SellerDashboardPage() {
                       <span className="text-sm capitalize text-muted-foreground">
                         {stat.status}
                       </span>
-                      <div className="text-right">
+                      <div className="text-right tabular-nums">
                         <span className="font-medium">{stat.count}</span>
                         <span className="ml-2 text-xs text-muted-foreground">
                           ({formatCurrency(stat.totalRevenue)})
@@ -313,14 +405,14 @@ export default function SellerDashboardPage() {
                   className="h-5 w-5 text-muted-foreground"
                   aria-hidden="true"
                 />
-                <h3 className="font-semibold">Matching Buyer Requests</h3>
+                <h2 className="font-semibold">Matching Buyer Requests</h2>
               </div>
-              <Link href="/seller/request-board">
-                <Button variant="ghost" size="sm">
+              <Button asChild variant="ghost" size="sm">
+                <Link href="/seller/request-board">
                   View all{" "}
                   <ArrowRight className="ml-1 h-3 w-3" aria-hidden="true" />
-                </Button>
-              </Link>
+                </Link>
+              </Button>
             </div>
 
             {recommendedRequestsQuery.isLoading ? (
@@ -351,11 +443,9 @@ export default function SellerDashboardPage() {
                     Complete your seller preferences to see buyer requests that
                     match your inventory.
                   </p>
-                  <Link href="/preferences" className="mt-2 inline-block">
-                    <Button size="sm" variant="outline">
-                      Complete Preferences
-                    </Button>
-                  </Link>
+                  <Button asChild size="sm" variant="outline" className="mt-2">
+                    <Link href="/preferences">Complete Preferences</Link>
+                  </Button>
                 </div>
               </div>
             ) : recommendedRequests.length === 0 ? (
@@ -378,7 +468,7 @@ export default function SellerDashboardPage() {
                 {recommendedRequests.slice(0, 5).map((req) => (
                   <Link
                     key={req.id}
-                    href="/seller/request-board"
+                    href={`/seller/request-board?request=${req.id}`}
                     className="flex items-center justify-between rounded px-2 py-2 transition-colors hover:bg-muted/30"
                   >
                     <div className="min-w-0 flex-1 space-y-1">
@@ -400,8 +490,8 @@ export default function SellerDashboardPage() {
                       </div>
                     </div>
                     {req.priceMaxPerSqFt ? (
-                      <span className="ml-2 shrink-0 text-sm font-medium text-primary">
-                        Up to ${req.priceMaxPerSqFt}/sqft
+                      <span className="ml-2 shrink-0 text-sm font-medium text-primary tabular-nums">
+                        Up to {formatCurrency(req.priceMaxPerSqFt)}/sq ft
                       </span>
                     ) : null}
                   </Link>

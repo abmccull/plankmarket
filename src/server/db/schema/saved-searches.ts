@@ -30,6 +30,9 @@ export const savedSearches = pgTable(
       .default(["email"])
       .notNull(),
     lastAlertAt: timestamp("last_alert_at", { withTimezone: true }),
+    lastAgentMonitorAt: timestamp("last_agent_monitor_at", {
+      withTimezone: true,
+    }),
     createdAt: timestamp("created_at", { withTimezone: true })
       .defaultNow()
       .notNull(),

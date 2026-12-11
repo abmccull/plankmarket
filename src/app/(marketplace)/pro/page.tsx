@@ -38,15 +38,21 @@ const FREE_FEATURES = [
   "Unlimited transactions",
 ] as const;
 
-const PRO_FEATURES = [
-  "Unlimited active listings",
-  "Unlimited saved searches",
-  "Saved-search monitoring and seller repricing tools",
-  "Market intelligence (pricing data, demand signals, competitive position)",
-  "Seller CRM (tags, notes, followups)",
-  "Bulk CSV import",
+const PRO_BUYER_FEATURES = [
+  "Unlimited saved searches with instant alerts",
+  "Automated saved-search monitoring",
+  "Market intelligence (pricing benchmarks and lot demand signals)",
+  "Pro badge on your buyer profile",
+] as const;
+
+const PRO_SELLER_FEATURES = [
+  "Unlimited active listings (vs. 10 on Free)",
+  "Bulk CSV listing upload & inventory sync tools",
+  "Automated offer rules and smart repricing tools",
+  "Seller CRM (buyer tags, notes, and follow-up reminders)",
+  "Market intelligence (competitive pricing and buyer demand)",
   ...(FEATURES.PROMOTIONS_ENABLED ? ["$15/month promotion credit"] : []),
-  "Pro badge on profile",
+  "Pro badge on your seller profile",
 ] as const;
 
 type ProPageProps = {
@@ -150,13 +156,16 @@ export default async function ProPricingPage({ searchParams }: ProPageProps) {
     );
   }
 
+  const proReturnPath = `/pro?interval=${interval}`;
+  const encodedRedirect = encodeURIComponent(proReturnPath);
+
   return (
     <div className="container mx-auto max-w-5xl px-4 py-12">
       <div className="text-center">
         <h1 className="text-display-md">PlankMarket Pro</h1>
         <p className="mt-3 text-base text-muted-foreground">
-          Unlock advanced tools to buy and sell smarter on PlankMarket.
-          Marketplace transaction fees remain separate from Pro.
+          Unlock advanced tools tailored for high-volume buyers and sellers on
+          PlankMarket. Marketplace transaction fees remain separate from Pro.
         </p>
       </div>
 
@@ -200,24 +209,37 @@ export default async function ProPricingPage({ searchParams }: ProPageProps) {
               </p>
             ) : (
               <p className="mt-1 text-sm text-muted-foreground">
-                Everything in Free, plus:
+                Everything in Free, plus role-specific Pro workflows:
               </p>
             )}
           </CardHeader>
-          <CardContent className="space-y-4">
-            <FeatureList features={PRO_FEATURES} />
+          <CardContent className="space-y-5">
+            <div className="space-y-4">
+              <div>
+                <p className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                  For Sellers
+                </p>
+                <FeatureList features={PRO_SELLER_FEATURES} />
+              </div>
+              <div>
+                <p className="mb-2 text-xs font-semibold uppercase tracking-[0.14em] text-muted-foreground">
+                  For Buyers
+                </p>
+                <FeatureList features={PRO_BUYER_FEATURES} />
+              </div>
+            </div>
             {isAuthenticated ? (
               <ProSubscriptionAction interval={interval} mode="subscribe" />
             ) : (
               <div className="mt-4 space-y-3">
                 <Button asChild className="w-full" variant="gold" size="lg">
-                  <Link href="/register">
+                  <Link href={`/register?redirect=${encodedRedirect}`}>
                     <UserPlus className="mr-2 h-4 w-4" aria-hidden="true" />
                     Create Account to Upgrade
                   </Link>
                 </Button>
                 <Button asChild className="w-full" variant="outline">
-                  <Link href="/login">
+                  <Link href={`/login?redirect=${encodedRedirect}`}>
                     <LogIn className="mr-2 h-4 w-4" aria-hidden="true" />
                     Sign In to Subscribe
                   </Link>
@@ -234,3 +256,4 @@ export default async function ProPricingPage({ searchParams }: ProPageProps) {
     </div>
   );
 }
+

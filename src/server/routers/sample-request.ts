@@ -1,6 +1,7 @@
 import {
   createTRPCRouter,
   buyerProcedure,
+  verifiedBuyerProcedure,
   protectedProcedure,
   sellerProcedure,
 } from "../trpc";
@@ -22,6 +23,7 @@ import {
   applySampleRequestAction,
   canActorAccessSampleAddress,
   getAllowedSampleRequestActions,
+  SampleRequestTransitionError,
   type SampleRequestAction,
   type SampleRequestRole,
 } from "@/lib/sample-requests";
@@ -29,12 +31,13 @@ import {
   createSampleRequestSchema,
   sampleRequestActionSchema,
 } from "@/lib/validators/sample-request";
-import { isListingVisibleToBuyers } from "@/lib/listing-freshness";
 import {
   addRetentionDays,
   SAMPLE_REQUEST_PII_RETENTION_DAYS,
 } from "@/lib/privacy-retention";
 import { resolveSellingTerritoryEligibility } from "@/lib/selling-territory";
+import { assertListingVisibleToViewer } from "@/server/security/listing-visibility";
+import { requireShippingStateMatchesZip } from "@/server/services/shipping-workflow";
 
 const OPEN_SAMPLE_REQUEST_STATUSES = [
   "requested",
@@ -191,12 +194,27 @@ function isUniqueViolation(error: unknown): boolean {
   );
 }
 
-async function listBuyerRequests(ctx: {
-  db: typeof import("../db").db;
-}, buyerId: string) {
+const sampleRequestPaginationSchema = z
+  .object({
+    page: z.number().int().positive().default(1),
+    limit: z.number().int().positive().max(100).default(50),
+  })
+  .optional();
+
+async function listBuyerRequests(
+  ctx: { db: typeof import("../db").db },
+  buyerId: string,
+  pagination?: { page: number; limit: number },
+) {
+  const page = pagination?.page ?? 1;
+  const limit = pagination?.limit ?? 50;
+  const offset = (page - 1) * limit;
+
   return ctx.db.query.sampleRequests.findMany({
     where: eq(sampleRequests.buyerId, buyerId),
     orderBy: [desc(sampleRequests.createdAt)],
+    limit,
+    offset,
     with: {
       listing: {
         columns: {
@@ -209,12 +227,20 @@ async function listBuyerRequests(ctx: {
   });
 }
 
-async function listSellerRequests(ctx: {
-  db: typeof import("../db").db;
-}, sellerId: string) {
+async function listSellerRequests(
+  ctx: { db: typeof import("../db").db },
+  sellerId: string,
+  pagination?: { page: number; limit: number },
+) {
+  const page = pagination?.page ?? 1;
+  const limit = pagination?.limit ?? 50;
+  const offset = (page - 1) * limit;
+
   return ctx.db.query.sampleRequests.findMany({
     where: eq(sampleRequests.sellerId, sellerId),
     orderBy: [desc(sampleRequests.createdAt)],
+    limit,
+    offset,
     with: {
       listing: {
         columns: {
@@ -236,7 +262,7 @@ function territoryFailureMessage(
 }
 
 export const sampleRequestRouter = createTRPCRouter({
-  create: buyerProcedure
+  create: verifiedBuyerProcedure
     .input(createSampleRequestSchema)
     .mutation(async ({ ctx, input }) => {
       const listing = await ctx.db.query.listings.findFirst({
@@ -246,20 +272,32 @@ export const sampleRequestRouter = createTRPCRouter({
           title: true,
           sellerId: true,
           status: true,
+          expiresAt: true,
+          totalSqFt: true,
           allowSampleRequests: true,
           confirmationDueAt: true,
           lastConfirmedAt: true,
           territoryMode: true,
           allowedDestinationStates: true,
         },
+        with: {
+          seller: {
+            columns: {
+              active: true,
+              verificationStatus: true,
+            },
+          },
+        },
       });
 
-      if (!listing || !isListingVisibleToBuyers(listing)) {
+      if (!listing) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Listing not found",
         });
       }
+
+      assertListingVisibleToViewer(listing, ctx.user);
 
       if (!listing.allowSampleRequests) {
         throw new TRPCError({
@@ -272,6 +310,21 @@ export const sampleRequestRouter = createTRPCRouter({
         throw new TRPCError({
           code: "BAD_REQUEST",
           message: "You cannot request a sample from your own listing",
+        });
+      }
+
+      try {
+        requireShippingStateMatchesZip({
+          shippingState: input.shippingState,
+          shippingZip: input.shippingZip,
+        });
+      } catch (error) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message:
+            error instanceof Error
+              ? error.message
+              : "Shipping ZIP code does not match the selected state",
         });
       }
 
@@ -405,15 +458,19 @@ export const sampleRequestRouter = createTRPCRouter({
       }
     }),
 
-  getMyRequests: buyerProcedure.query(async ({ ctx }) => {
-    const items = await listBuyerRequests(ctx, ctx.user.id);
-    return items.map((item) => serializeSampleRequest(item, "buyer"));
-  }),
+  getMyRequests: buyerProcedure
+    .input(sampleRequestPaginationSchema)
+    .query(async ({ ctx, input }) => {
+      const items = await listBuyerRequests(ctx, ctx.user.id, input);
+      return items.map((item) => serializeSampleRequest(item, "buyer"));
+    }),
 
-  getSellerRequests: sellerProcedure.query(async ({ ctx }) => {
-    const items = await listSellerRequests(ctx, ctx.user.id);
-    return items.map((item) => serializeSampleRequest(item, "seller"));
-  }),
+  getSellerRequests: sellerProcedure
+    .input(sampleRequestPaginationSchema)
+    .query(async ({ ctx, input }) => {
+      const items = await listSellerRequests(ctx, ctx.user.id, input);
+      return items.map((item) => serializeSampleRequest(item, "seller"));
+    }),
 
   getById: protectedProcedure
     .input(z.object({ requestId: z.string().uuid() }))
@@ -481,17 +538,28 @@ export const sampleRequestRouter = createTRPCRouter({
         });
 
         const occurredAt = new Date();
-        const transition = applySampleRequestAction({
-          state: {
-            status: request.status,
-            buyerConsentedToShareAddressAt:
-              request.buyerConsentedToShareAddressAt,
-          },
-          actorRole,
-          action: input.action as SampleRequestAction,
-          reason: input.reason,
-          occurredAt,
-        });
+        let transition: ReturnType<typeof applySampleRequestAction>;
+        try {
+          transition = applySampleRequestAction({
+            state: {
+              status: request.status,
+              buyerConsentedToShareAddressAt:
+                request.buyerConsentedToShareAddressAt,
+            },
+            actorRole,
+            action: input.action as SampleRequestAction,
+            reason: input.reason,
+            occurredAt,
+          });
+        } catch (error) {
+          if (error instanceof SampleRequestTransitionError) {
+            throw new TRPCError({
+              code: error.code === "FORBIDDEN" ? "FORBIDDEN" : "BAD_REQUEST",
+              message: error.message,
+            });
+          }
+          throw error;
+        }
 
         const auditLog = [
           ...(request.auditLog ?? []),
@@ -546,8 +614,10 @@ export const sampleRequestRouter = createTRPCRouter({
           .returning();
 
         if (transition.kind === "transition") {
-          const counterpartUserId =
-            actorRole === "buyer" ? request.sellerId : request.buyerId;
+          const recipientIds =
+            actorRole === "admin"
+              ? [...new Set([request.buyerId, request.sellerId])]
+              : [actorRole === "buyer" ? request.sellerId : request.buyerId];
           const notificationTitle =
             input.action === "approve"
               ? "Sample request approved"
@@ -569,9 +639,9 @@ export const sampleRequestRouter = createTRPCRouter({
                     ? `A sample for "${request.listing.title}" was marked as shipped.`
                     : `The sample for "${request.listing.title}" was marked as delivered.`;
 
-          await tx.insert(notifications).values({
-            userId: counterpartUserId,
-            type: "system",
+          const notificationRows = recipientIds.map((userId) => ({
+            userId,
+            type: "system" as const,
             title: notificationTitle,
             message: notificationMessage,
             data: {
@@ -580,7 +650,13 @@ export const sampleRequestRouter = createTRPCRouter({
               listingId: request.listingId,
               action: input.action,
             },
-          });
+          }));
+
+          if (notificationRows.length === 1) {
+            await tx.insert(notifications).values(notificationRows[0]!);
+          } else {
+            await tx.insert(notifications).values(notificationRows);
+          }
         }
 
         const updatedWithListing = {

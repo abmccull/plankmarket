@@ -1,6 +1,6 @@
 "use client";
 
-import { useReducer } from "react";
+import { useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
@@ -9,6 +9,17 @@ import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Separator } from "@/components/ui/separator";
 import { Skeleton } from "@/components/ui/skeleton";
+import { QueryErrorState } from "@/components/ui/state-panel";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
 import { toast } from "sonner";
 import { getErrorMessage } from "@/lib/utils";
 import {
@@ -21,6 +32,7 @@ import {
   FileText,
   Loader2,
   Save,
+  RotateCcw,
   ReceiptText,
   AlertTriangle,
 } from "lucide-react";
@@ -29,95 +41,182 @@ import {
   CURRENT_COMMERCIAL_POLICY,
 } from "@/lib/commercial-policy";
 
-interface SettingsForm {
-  buyerFeePercent: number;
-  sellerFeePercent: number;
-  listingExpiryDays: number;
-  maxPhotosPerListing: number;
+type EditableSettingKey =
+  | "listingExpiryDays"
+  | "maxPhotosPerListing"
+  | "platformName"
+  | "supportEmail"
+  | "escrowReleaseDays";
+
+interface SettingsDraftValues {
+  buyerFeePercent: string;
+  sellerFeePercent: string;
+  listingExpiryDays: string;
+  maxPhotosPerListing: string;
   platformName: string;
   supportEmail: string;
-  escrowReleaseDays: number;
+  escrowReleaseDays: string;
 }
 
-type FormAction =
-  | { type: "SET_FIELD"; key: keyof SettingsForm; value: string | number }
-  | { type: "RESET" };
+const EDITABLE_KEYS: EditableSettingKey[] = [
+  "escrowReleaseDays",
+  "platformName",
+  "supportEmail",
+  "maxPhotosPerListing",
+  "listingExpiryDays",
+];
 
-function formReducer(state: { form: SettingsForm; isDirty: boolean }, action: FormAction) {
-  switch (action.type) {
-    case "SET_FIELD":
-      return {
-        form: { ...state.form, [action.key]: action.value },
-        isDirty: true,
-      };
-    case "RESET":
-      return { form: state.form, isDirty: false };
-    default:
-      return state;
-  }
-}
-
-function deriveFormFromSettings(settings: Record<string, unknown> | undefined): SettingsForm {
+function deriveDraftFromSettings(
+  settings: Record<string, unknown> | undefined,
+): SettingsDraftValues {
   return {
-    buyerFeePercent: (settings?.buyerFeePercent as number) ?? 5,
-    sellerFeePercent: (settings?.sellerFeePercent as number) ?? 5,
-    listingExpiryDays: (settings?.listingExpiryDays as number) ?? 90,
-    maxPhotosPerListing: (settings?.maxPhotosPerListing as number) ?? 20,
-    platformName: (settings?.platformName as string) ?? "PlankMarket",
-    supportEmail: (settings?.supportEmail as string) ?? "support@plankmarket.com",
-    escrowReleaseDays: (settings?.escrowReleaseDays as number) ?? 3,
+    buyerFeePercent: String((settings?.buyerFeePercent as number) ?? 5),
+    sellerFeePercent: String((settings?.sellerFeePercent as number) ?? 5),
+    listingExpiryDays: String((settings?.listingExpiryDays as number) ?? 90),
+    maxPhotosPerListing: String((settings?.maxPhotosPerListing as number) ?? 20),
+    platformName: String((settings?.platformName as string) ?? "PlankMarket"),
+    supportEmail: String(
+      (settings?.supportEmail as string) ?? "support@plankmarket.com",
+    ),
+    escrowReleaseDays: String((settings?.escrowReleaseDays as number) ?? 3),
   };
 }
 
+function parseStrictInt(value: string): number | null {
+  const trimmed = value.trim();
+  if (!/^\d+$/.test(trimmed)) return null;
+  const parsed = Number.parseInt(trimmed, 10);
+  return Number.isSafeInteger(parsed) ? parsed : null;
+}
+
 export default function AdminSettingsPage() {
-  const { data: settings, isLoading } = trpc.admin.getSettings.useQuery();
-  const { data: taxReadiness } = trpc.admin.getTaxReadiness.useQuery();
+  const settingsQuery = trpc.admin.getSettings.useQuery();
+  const taxReadinessQuery = trpc.admin.getTaxReadiness.useQuery();
   const utils = trpc.useUtils();
 
-  const initialForm = deriveFormFromSettings(settings);
-  const [state, dispatch] = useReducer(formReducer, {
-    form: initialForm,
-    isDirty: false,
-  });
+  // Store only the admin's dirty overrides merged on top of live server settings.
+  // This prevents stale initial defaults from ever overwriting unrelated saved fields.
+  const [draftPatch, setDraftPatch] = useState<
+    Partial<Record<EditableSettingKey, string>>
+  >({});
+  const [validationErrors, setValidationErrors] = useState<
+    Partial<Record<EditableSettingKey, string>>
+  >({});
+  const [pendingUpdates, setPendingUpdates] = useState<
+    Array<{ key: EditableSettingKey; value: string | number }> | null
+  >(null);
 
-  // Derive the effective form values: use edited values if dirty, otherwise use server data
-  const form = state.isDirty ? state.form : deriveFormFromSettings(settings);
-  const isDirty = state.isDirty;
+  const serverValues = deriveDraftFromSettings(settingsQuery.data);
+  const form: SettingsDraftValues = {
+    ...serverValues,
+    ...draftPatch,
+  };
+
+  const dirtyKeys = EDITABLE_KEYS.filter(
+    (key) => draftPatch[key] !== undefined && draftPatch[key] !== serverValues[key],
+  );
+  const isDirty = dirtyKeys.length > 0;
 
   const updateMutation = trpc.admin.updateSettings.useMutation({
     onSuccess: () => {
       toast.success("Settings saved successfully");
-      dispatch({ type: "RESET" });
-      utils.admin.getSettings.invalidate();
+      setDraftPatch({});
+      setValidationErrors({});
+      setPendingUpdates(null);
+      void utils.admin.getSettings.invalidate();
     },
     onError: (err) => {
       toast.error(getErrorMessage(err));
     },
   });
 
-  const handleChange = (key: keyof SettingsForm, value: string | number) => {
-    dispatch({ type: "SET_FIELD", key, value });
+  const handleChange = (key: EditableSettingKey, value: string) => {
+    setDraftPatch((prev) => ({ ...prev, [key]: value }));
+    setValidationErrors((prev) => {
+      if (!prev[key]) return prev;
+      const next = { ...prev };
+      delete next[key];
+      return next;
+    });
+  };
+
+  const handleDiscard = () => {
+    setDraftPatch({});
+    setValidationErrors({});
+  };
+
+  const buildValidatedUpdates = (): Array<{
+    key: EditableSettingKey;
+    value: string | number;
+  }> | null => {
+    const errors: Partial<Record<EditableSettingKey, string>> = {};
+    const updates: Array<{ key: EditableSettingKey; value: string | number }> = [];
+
+    for (const key of dirtyKeys) {
+      const raw = form[key];
+      if (key === "escrowReleaseDays") {
+        const num = parseStrictInt(raw);
+        if (num === null || num < 1 || num > 30) {
+          errors[key] = "Enter a whole number between 1 and 30 days.";
+        } else {
+          updates.push({ key, value: num });
+        }
+      } else if (key === "maxPhotosPerListing") {
+        const num = parseStrictInt(raw);
+        if (num === null || num < 1 || num > 50) {
+          errors[key] = "Enter a whole number between 1 and 50 photos.";
+        } else {
+          updates.push({ key, value: num });
+        }
+      } else if (key === "listingExpiryDays") {
+        const num = parseStrictInt(raw);
+        if (num === null || num < 1 || num > 365) {
+          errors[key] = "Enter a whole number between 1 and 365 days.";
+        } else {
+          updates.push({ key, value: num });
+        }
+      } else if (key === "platformName") {
+        const trimmed = raw.trim();
+        if (trimmed.length < 2 || trimmed.length > 60) {
+          errors[key] = "Platform name must be 2–60 characters.";
+        } else {
+          updates.push({ key, value: trimmed });
+        }
+      } else if (key === "supportEmail") {
+        const trimmed = raw.trim();
+        if (!/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmed)) {
+          errors[key] = "Enter a valid support email address.";
+        } else {
+          updates.push({ key, value: trimmed });
+        }
+      }
+    }
+
+    setValidationErrors(errors);
+    if (Object.keys(errors).length > 0) {
+      toast.error("Please correct the highlighted setting values before saving.");
+      return null;
+    }
+
+    return updates;
   };
 
   const handleSave = () => {
-    const settingsArray = Object.entries(form)
-      .filter(
-        ([key]) =>
-          key !== "buyerFeePercent" && key !== "sellerFeePercent",
-      )
-      .map(([key, value]) => ({
-        key: key as
-          | "listingExpiryDays"
-          | "maxPhotosPerListing"
-          | "platformName"
-          | "supportEmail"
-          | "escrowReleaseDays",
-        value,
-      }));
-    updateMutation.mutate(settingsArray);
+    const updates = buildValidatedUpdates();
+    if (!updates || updates.length === 0) return;
+
+    const changesEscrowDelay = updates.some(
+      (update) => update.key === "escrowReleaseDays",
+    );
+    if (changesEscrowDelay) {
+      setPendingUpdates(updates);
+      return;
+    }
+
+    updateMutation.mutate(updates);
   };
 
-  if (isLoading) {
+  if (settingsQuery.isLoading) {
     return (
       <div className="space-y-6">
         <Skeleton className="h-9 w-48" />
@@ -137,26 +236,61 @@ export default function AdminSettingsPage() {
     );
   }
 
-  return (
-    <div className="space-y-6">
-      <div className="flex items-center justify-between">
+  if (settingsQuery.isError) {
+    return (
+      <div className="space-y-6">
         <div>
           <h1 className="text-3xl font-bold">Platform Settings</h1>
           <p className="text-muted-foreground mt-1">
             Platform configuration and fee structure
           </p>
         </div>
-        <Button
-          onClick={handleSave}
-          disabled={!isDirty || updateMutation.isPending}
-        >
-          {updateMutation.isPending ? (
-            <Loader2 className="mr-2 h-4 w-4 animate-spin" />
-          ) : (
-            <Save className="mr-2 h-4 w-4" />
+        <QueryErrorState
+          title="Platform settings unavailable"
+          description="We could not load current settings from the server. Retry before making edits so saved values are never overwritten."
+          onRetry={() => void settingsQuery.refetch()}
+          isRetrying={settingsQuery.isFetching}
+        />
+      </div>
+    );
+  }
+
+  const taxReadiness = taxReadinessQuery.data;
+
+  return (
+    <div className="space-y-6">
+      <div className="flex flex-wrap items-center justify-between gap-4">
+        <div>
+          <h1 className="text-3xl font-bold">Platform Settings</h1>
+          <p className="text-muted-foreground mt-1">
+            Platform configuration and fee structure
+          </p>
+        </div>
+        <div className="flex items-center gap-2">
+          {isDirty && (
+            <Button
+              type="button"
+              variant="outline"
+              onClick={handleDiscard}
+              disabled={updateMutation.isPending}
+            >
+              <RotateCcw className="mr-2 h-4 w-4" />
+              Discard
+            </Button>
           )}
-          Save Changes
-        </Button>
+          <Button
+            type="button"
+            onClick={handleSave}
+            disabled={!isDirty || updateMutation.isPending}
+          >
+            {updateMutation.isPending ? (
+              <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+            ) : (
+              <Save className="mr-2 h-4 w-4" />
+            )}
+            Save Changes
+          </Button>
+        </div>
       </div>
 
       {/* Fee Structure */}
@@ -165,6 +299,9 @@ export default function AdminSettingsPage() {
           <div className="flex items-center gap-2">
             <DollarSign className="h-5 w-5 text-primary" />
             <CardTitle>Fee Structure</CardTitle>
+            <Badge variant="outline" className="ml-auto">
+              Code-defined policy
+            </Badge>
           </div>
           <CardDescription>
             Version {CURRENT_COMMERCIAL_POLICY.version} is immutable for every
@@ -236,12 +373,15 @@ export default function AdminSettingsPage() {
         </CardContent>
       </Card>
 
-      {/* Payment Configuration */}
+      {/* Sales-tax readiness */}
       <Card>
         <CardHeader>
           <div className="flex items-center gap-2">
             <ReceiptText className="h-5 w-5 text-primary" />
             <CardTitle>Sales-tax readiness</CardTitle>
+            <Badge variant="outline" className="ml-auto">
+              Deployment config
+            </Badge>
           </div>
           <CardDescription>
             Configuration visibility only. The liability decision and approved
@@ -250,66 +390,77 @@ export default function AdminSettingsPage() {
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-            <div className="rounded-lg border p-4">
-              <p className="text-xs text-muted-foreground">Liability mode</p>
-              <p className="mt-1 font-medium">
-                {taxReadiness?.policy.mode ?? "Unavailable"}
-              </p>
-            </div>
-            <div className="rounded-lg border p-4">
-              <p className="text-xs text-muted-foreground">Policy version</p>
-              <p className="mt-1 font-medium">
-                {taxReadiness?.policy.version ?? "—"}
-              </p>
-            </div>
-            <div className="rounded-lg border p-4">
-              <p className="text-xs text-muted-foreground">
-                Legal decision acknowledged
-              </p>
-              <Badge
-                className="mt-1"
-                variant={
-                  taxReadiness?.policy.legalDecisionAcknowledged
-                    ? "success"
-                    : "destructive"
-                }
-              >
-                {taxReadiness?.policy.legalDecisionAcknowledged
-                  ? "Acknowledged"
-                  : "Not acknowledged"}
-              </Badge>
-            </div>
-            <div className="rounded-lg border p-4">
-              <p className="text-xs text-muted-foreground">
-                Active listing tax codes
-              </p>
-              <p className="mt-1 font-medium">
-                {taxReadiness?.listings.verifiedTaxCode ?? 0} verified /{" "}
-                {taxReadiness?.listings.active ?? 0} active
-              </p>
-            </div>
-          </div>
-          {taxReadiness?.configurationIssues &&
-            taxReadiness.configurationIssues.length > 0 && (
-              <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
-                <div className="flex items-center gap-2 font-medium">
-                  <AlertTriangle className="h-4 w-4" />
-                  Production tax gates remain
+          {taxReadinessQuery.isError ? (
+            <QueryErrorState
+              title="Sales-tax readiness unavailable"
+              description="Could not load current Stripe Tax configuration status."
+              onRetry={() => void taxReadinessQuery.refetch()}
+              isRetrying={taxReadinessQuery.isFetching}
+            />
+          ) : (
+            <>
+              <div className="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+                <div className="rounded-lg border p-4">
+                  <p className="text-xs text-muted-foreground">Liability mode</p>
+                  <p className="mt-1 font-medium">
+                    {taxReadiness?.policy.mode ?? "Unavailable"}
+                  </p>
                 </div>
-                <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
-                  {taxReadiness.configurationIssues.map((issue) => (
-                    <li key={issue}>{issue}</li>
-                  ))}
-                </ul>
+                <div className="rounded-lg border p-4">
+                  <p className="text-xs text-muted-foreground">Policy version</p>
+                  <p className="mt-1 font-medium">
+                    {taxReadiness?.policy.version ?? "—"}
+                  </p>
+                </div>
+                <div className="rounded-lg border p-4">
+                  <p className="text-xs text-muted-foreground">
+                    Legal decision acknowledged
+                  </p>
+                  <Badge
+                    className="mt-1"
+                    variant={
+                      taxReadiness?.policy.legalDecisionAcknowledged
+                        ? "success"
+                        : "destructive"
+                    }
+                  >
+                    {taxReadiness?.policy.legalDecisionAcknowledged
+                      ? "Acknowledged"
+                      : "Not acknowledged"}
+                  </Badge>
+                </div>
+                <div className="rounded-lg border p-4">
+                  <p className="text-xs text-muted-foreground">
+                    Active listing tax codes
+                  </p>
+                  <p className="mt-1 font-medium">
+                    {taxReadiness?.listings.verifiedTaxCode ?? 0} verified /{" "}
+                    {taxReadiness?.listings.active ?? 0} active
+                  </p>
+                </div>
               </div>
-            )}
-          <p className="text-xs text-muted-foreground">
-            Checkout verifies the listing code, buyer and ship-from addresses,
-            and the active Stripe registration in the selected liability
-            context. A zero-dollar tax result is accepted only as a persisted
-            provider calculation with jurisdiction evidence.
-          </p>
+              {taxReadiness?.configurationIssues &&
+                taxReadiness.configurationIssues.length > 0 && (
+                  <div className="rounded-lg border border-amber-300 bg-amber-50 p-4 text-amber-950 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-100">
+                    <div className="flex items-center gap-2 font-medium">
+                      <AlertTriangle className="h-4 w-4" />
+                      Production tax gates remain
+                    </div>
+                    <ul className="mt-2 list-disc space-y-1 pl-5 text-sm">
+                      {taxReadiness.configurationIssues.map((issue) => (
+                        <li key={issue}>{issue}</li>
+                      ))}
+                    </ul>
+                  </div>
+                )}
+              <p className="text-xs text-muted-foreground">
+                Checkout verifies the listing code, buyer and ship-from addresses,
+                and the active Stripe registration in the selected liability
+                context. A zero-dollar tax result is accepted only as a persisted
+                provider calculation with jurisdiction evidence.
+              </p>
+            </>
+          )}
         </CardContent>
       </Card>
 
@@ -319,9 +470,12 @@ export default function AdminSettingsPage() {
           <div className="flex items-center gap-2">
             <CreditCard className="h-5 w-5 text-primary" />
             <CardTitle>Payment Configuration</CardTitle>
+            <Badge variant="success" className="ml-auto">
+              Runtime effective
+            </Badge>
           </div>
           <CardDescription>
-            Stripe Connect and payout settings
+            Stripe Connect payment hold and seller transfer release timing
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-3">
@@ -333,23 +487,35 @@ export default function AdminSettingsPage() {
             <Badge variant="success">Stripe Connect</Badge>
           </div>
           <Separator />
-          <div className="flex items-center justify-between py-2">
-            <div className="flex-1">
-              <Label htmlFor="escrowReleaseDays">Payment release delay (days after carrier pickup)</Label>
+          <div className="flex flex-col gap-2 sm:flex-row sm:items-start sm:justify-between py-2">
+            <div className="flex-1 space-y-1">
+              <div className="flex items-center gap-2">
+                <Label htmlFor="escrowReleaseDays">
+                  Payment release delay (days after carrier pickup)
+                </Label>
+                <Badge variant="success" className="text-[10px]">
+                  Live runtime setting
+                </Badge>
+              </div>
               <p className="text-xs text-muted-foreground">
-                Review window before transferring held payment funds to the seller
+                Live Stripe payment-hold delay before transferring funds to the
+                seller&apos;s Connect account after verified carrier pickup (1–30 days).
               </p>
+              {validationErrors.escrowReleaseDays && (
+                <p className="text-xs text-destructive">
+                  {validationErrors.escrowReleaseDays}
+                </p>
+              )}
             </div>
             <Input
               id="escrowReleaseDays"
               type="number"
               min="1"
               max="30"
+              step="1"
               className="w-24"
               value={form.escrowReleaseDays}
-              onChange={(e) =>
-                handleChange("escrowReleaseDays", parseInt(e.target.value) || 3)
-              }
+              onChange={(e) => handleChange("escrowReleaseDays", e.target.value)}
             />
           </div>
           <Separator />
@@ -369,9 +535,13 @@ export default function AdminSettingsPage() {
           <div className="flex items-center gap-2">
             <Globe className="h-5 w-5 text-primary" />
             <CardTitle>Platform Information</CardTitle>
+            <Badge variant="secondary" className="ml-auto">
+              Reference metadata
+            </Badge>
           </div>
           <CardDescription>
-            Platform name and contact configuration
+            Stored operational metadata for administrative reference (does not
+            override hardcoded brand/email deployment environment variables).
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
@@ -383,6 +553,11 @@ export default function AdminSettingsPage() {
                 value={form.platformName}
                 onChange={(e) => handleChange("platformName", e.target.value)}
               />
+              {validationErrors.platformName && (
+                <p className="text-xs text-destructive">
+                  {validationErrors.platformName}
+                </p>
+              )}
             </div>
             <div className="space-y-2">
               <Label htmlFor="supportEmail">Support Email</Label>
@@ -392,6 +567,11 @@ export default function AdminSettingsPage() {
                 value={form.supportEmail}
                 onChange={(e) => handleChange("supportEmail", e.target.value)}
               />
+              {validationErrors.supportEmail && (
+                <p className="text-xs text-destructive">
+                  {validationErrors.supportEmail}
+                </p>
+              )}
             </div>
           </div>
         </CardContent>
@@ -404,37 +584,64 @@ export default function AdminSettingsPage() {
             <div className="flex items-center gap-2">
               <FileText className="h-5 w-5 text-primary" />
               <CardTitle className="text-base">Listing Configuration</CardTitle>
+              <Badge variant="secondary" className="ml-auto text-[10px]">
+                Reference metadata
+              </Badge>
             </div>
+            <CardDescription className="text-xs">
+              Stored reference targets; listing validators currently enforce
+              schema-level limits.
+            </CardDescription>
           </CardHeader>
           <CardContent className="space-y-3">
-            <div className="flex items-center justify-between py-1">
-              <Label htmlFor="maxPhotosPerListing" className="text-sm">Max Photos per Listing</Label>
-              <Input
-                id="maxPhotosPerListing"
-                type="number"
-                min="1"
-                max="50"
-                className="w-20"
-                value={form.maxPhotosPerListing}
-                onChange={(e) =>
-                  handleChange("maxPhotosPerListing", parseInt(e.target.value) || 20)
-                }
-              />
+            <div className="space-y-1 py-1">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="maxPhotosPerListing" className="text-sm">
+                  Max Photos per Listing
+                </Label>
+                <Input
+                  id="maxPhotosPerListing"
+                  type="number"
+                  min="1"
+                  max="50"
+                  step="1"
+                  className="w-24"
+                  value={form.maxPhotosPerListing}
+                  onChange={(e) =>
+                    handleChange("maxPhotosPerListing", e.target.value)
+                  }
+                />
+              </div>
+              {validationErrors.maxPhotosPerListing && (
+                <p className="text-xs text-destructive">
+                  {validationErrors.maxPhotosPerListing}
+                </p>
+              )}
             </div>
             <Separator />
-            <div className="flex items-center justify-between py-1">
-              <Label htmlFor="listingExpiryDays" className="text-sm">Listing Expiry (days)</Label>
-              <Input
-                id="listingExpiryDays"
-                type="number"
-                min="1"
-                max="365"
-                className="w-20"
-                value={form.listingExpiryDays}
-                onChange={(e) =>
-                  handleChange("listingExpiryDays", parseInt(e.target.value) || 90)
-                }
-              />
+            <div className="space-y-1 py-1">
+              <div className="flex items-center justify-between gap-2">
+                <Label htmlFor="listingExpiryDays" className="text-sm">
+                  Listing Expiry (days)
+                </Label>
+                <Input
+                  id="listingExpiryDays"
+                  type="number"
+                  min="1"
+                  max="365"
+                  step="1"
+                  className="w-24"
+                  value={form.listingExpiryDays}
+                  onChange={(e) =>
+                    handleChange("listingExpiryDays", e.target.value)
+                  }
+                />
+              </div>
+              {validationErrors.listingExpiryDays && (
+                <p className="text-xs text-destructive">
+                  {validationErrors.listingExpiryDays}
+                </p>
+              )}
             </div>
             <Separator />
             <div className="flex items-center justify-between py-1">
@@ -530,6 +737,44 @@ export default function AdminSettingsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Confirmation dialog when modifying live payment release delay */}
+      <AlertDialog
+        open={Boolean(pendingUpdates)}
+        onOpenChange={(open) => !open && setPendingUpdates(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              Confirm payment release delay change
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              You are changing the live Stripe payment-hold delay from{" "}
+              <strong>{serverValues.escrowReleaseDays} day(s)</strong> to{" "}
+              <strong>{form.escrowReleaseDays} day(s)</strong> after verified
+              carrier pickup. This immediately affects upcoming seller Connect
+              payout schedules and is recorded in the audit log.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={updateMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                if (pendingUpdates) {
+                  updateMutation.mutate(pendingUpdates);
+                }
+              }}
+            >
+              {updateMutation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Confirm &amp; Save
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

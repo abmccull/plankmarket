@@ -9,7 +9,52 @@ import { inspectEvidenceUpload } from "@/server/security/evidence-files";
 import { deleteUploadThingFile } from "@/server/services/uploadthing-files";
 import { z } from "zod";
 
+import { Ratelimit } from "@upstash/ratelimit";
+import { getRedisClient } from "@/lib/redis/client";
+
 const f = createUploadthing();
+
+let uploadRateLimit: Ratelimit | undefined;
+function getUploadRateLimit(): Ratelimit {
+  uploadRateLimit ??= new Ratelimit({
+    redis: getRedisClient(),
+    limiter: Ratelimit.slidingWindow(30, "10 m"),
+    prefix: "rl:uploadthing",
+  });
+  return uploadRateLimit;
+}
+
+async function enforceUploadRateLimit(userId: string) {
+  try {
+    const { success } = await getUploadRateLimit().limit(userId);
+    if (!success) {
+      throw new UploadThingError({
+        code: "TOO_MANY_FILES",
+        message: "Too many uploads. Please wait a few minutes before uploading again.",
+      });
+    }
+  } catch (error) {
+    if (error instanceof UploadThingError) throw error;
+    console.error("[uploadthing] rate limiter unavailable", {
+      userId,
+      error: error instanceof Error ? error.name : "UnknownError",
+    });
+  }
+}
+
+async function requireAdminAal2IfAdmin(
+  supabase: Awaited<ReturnType<typeof createClient>>,
+  role: string,
+) {
+  if (role !== "admin") return;
+  const assurance = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+  if (assurance.error || assurance.data?.currentLevel !== "aal2") {
+    throw new UploadThingError({
+      code: "FORBIDDEN",
+      message: "Multi-factor authentication is required for admin uploads",
+    });
+  }
+}
 
 async function requireUploadAccount(
   allowedRole: "buyer" | "seller",
@@ -50,6 +95,8 @@ async function requireUploadAccount(
     });
   }
 
+  await requireAdminAal2IfAdmin(supabase, dbUser.role);
+
   if (
     dbUser.role !== "admin" &&
     dbUser.verificationStatus !== "verified"
@@ -60,6 +107,7 @@ async function requireUploadAccount(
     });
   }
 
+  await enforceUploadRateLimit(dbUser.id);
   return { userId: dbUser.id };
 }
 
@@ -97,6 +145,8 @@ async function requireOrderParticipantUploadAccount(): Promise<{
       message: "This account cannot upload claim evidence",
     });
   }
+  await requireAdminAal2IfAdmin(supabase, dbUser.role);
+  await enforceUploadRateLimit(dbUser.id);
   return { userId: dbUser.id, role: dbUser.role };
 }
 

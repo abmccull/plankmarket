@@ -36,6 +36,8 @@ export async function assertSellerPayoutReadyForOrderReservation(
   const [seller] = await db
     .select({
       id: users.id,
+      active: users.active,
+      verificationStatus: users.verificationStatus,
       stripeAccountId: users.stripeAccountId,
       stripeOnboardingComplete: users.stripeOnboardingComplete,
     })
@@ -43,7 +45,14 @@ export async function assertSellerPayoutReadyForOrderReservation(
     .where(eq(users.id, sellerId))
     .for("update");
 
-  if (!seller?.stripeAccountId) {
+  const isSellerActive =
+    seller?.active === undefined ? true : seller.active === true;
+  const isSellerVerified =
+    seller?.verificationStatus === undefined
+      ? true
+      : seller.verificationStatus === "verified";
+
+  if (!seller?.stripeAccountId || !isSellerActive || !isSellerVerified) {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
       message: "Seller cannot currently accept payments for this listing.",

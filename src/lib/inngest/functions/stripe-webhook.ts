@@ -1,10 +1,11 @@
-import { and, asc, eq, inArray, isNull, lt, or } from "drizzle-orm";
+import { and, asc, eq, isNull, lt, lte, or } from "drizzle-orm";
 import { inngest } from "../client";
 import { PLANKMARKET_EVENTS } from "../events";
 import { db } from "@/server/db";
 import { stripeWebhookEvents } from "@/server/db/schema";
 import { processStripeWebhookEvent } from "@/app/api/webhooks/stripe/route";
 import { STRIPE_WEBHOOK_PROCESSING_LEASE_MS } from "@/server/services/stripe-webhook-policy";
+import { MAX_WEBHOOK_ATTEMPTS } from "@/server/services/stripe-webhook-inbox";
 
 const STRIPE_WEBHOOK_RECOVERY_BATCH_SIZE = 50;
 
@@ -29,21 +30,32 @@ export const stripeWebhookRecovery = inngest.createFunction(
   },
   { cron: "*/5 * * * *" },
   async ({ step }) => {
+    const now = new Date();
     const staleBefore = new Date(
-      Date.now() - STRIPE_WEBHOOK_PROCESSING_LEASE_MS,
+      now.getTime() - STRIPE_WEBHOOK_PROCESSING_LEASE_MS,
     );
     const candidates = await step.run("load-recoverable-webhooks", () =>
       db
         .select({ id: stripeWebhookEvents.id })
         .from(stripeWebhookEvents)
         .where(
-          or(
-            inArray(stripeWebhookEvents.status, ["pending", "failed"]),
-            and(
-              eq(stripeWebhookEvents.status, "processing"),
-              or(
-                isNull(stripeWebhookEvents.processingStartedAt),
-                lt(stripeWebhookEvents.processingStartedAt, staleBefore),
+          and(
+            lt(stripeWebhookEvents.attemptCount, MAX_WEBHOOK_ATTEMPTS),
+            or(
+              eq(stripeWebhookEvents.status, "pending"),
+              and(
+                eq(stripeWebhookEvents.status, "failed"),
+                or(
+                  isNull(stripeWebhookEvents.nextRetryAt),
+                  lte(stripeWebhookEvents.nextRetryAt, now),
+                ),
+              ),
+              and(
+                eq(stripeWebhookEvents.status, "processing"),
+                or(
+                  isNull(stripeWebhookEvents.processingStartedAt),
+                  lt(stripeWebhookEvents.processingStartedAt, staleBefore),
+                ),
               ),
             ),
           ),

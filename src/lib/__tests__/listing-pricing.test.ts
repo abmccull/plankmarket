@@ -312,4 +312,40 @@ describe("listing pricing", () => {
     );
     expect(result.dueAt?.toISOString()).toBe("2026-06-24T00:00:00.000Z");
   });
+
+  it("enforces explicit listing.floorPrice and stops once floor is reached without raising prices", () => {
+    const clamped = resolveAutomaticMarkdownListingUpdate({
+      listingStatus: "active",
+      currentAskPricePerSqFt: 2.7,
+      currentBuyNowPricePerSqFt: 2.7,
+      floorPrice: 2.5,
+      automaticMarkdownEnabled: true,
+      automaticMarkdownFloorPercent: 60,
+      automaticMarkdownIntervalDays: 21,
+      automaticMarkdownStartedAt: "2026-04-01T00:00:00.000Z",
+      automaticMarkdownCurrentStep: 1,
+      now: "2026-05-20T00:00:00.000Z",
+    });
+
+    expect(clamped.status).toBe("ready");
+    expect(clamped.targetAskPricePerSqFt).toBe(2.5);
+    expect(clamped.targetBuyNowPricePerSqFt).toBe(2.5);
+
+    const atFloor = resolveAutomaticMarkdownListingUpdate({
+      listingStatus: "active",
+      currentAskPricePerSqFt: 2.5,
+      currentBuyNowPricePerSqFt: 2.5,
+      floorPrice: 2.5,
+      automaticMarkdownEnabled: true,
+      automaticMarkdownFloorPercent: 60,
+      automaticMarkdownIntervalDays: 21,
+      automaticMarkdownStartedAt: "2026-04-01T00:00:00.000Z",
+      automaticMarkdownCurrentStep: 2,
+      now: "2026-06-15T00:00:00.000Z",
+    });
+
+    expect(atFloor.status).toBe("noop");
+    expect(atFloor.reason).toBe("floor_reached");
+    expect(atFloor.targetAskPricePerSqFt).toBe(2.5);
+  });
 });

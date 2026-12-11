@@ -206,8 +206,39 @@ export interface FreightFundingTerms {
   sellerFreightContribution: number;
 }
 
+export function computeFreightTotalWeight(params: {
+  quantitySqFt: number | string;
+  sqFtPerBox: NullableNumber;
+  boxesPerPallet: NullableNumber;
+  palletWeight: number;
+  palletsNeeded: number;
+}): number {
+  const quantitySqFtNum = Number(params.quantitySqFt);
+  const sqFtPerBox = Number(params.sqFtPerBox);
+  const boxesPerPallet = Number(params.boxesPerPallet);
+  const palletWeight = Number(params.palletWeight);
+  if (
+    Number.isFinite(quantitySqFtNum) &&
+    quantitySqFtNum > 0 &&
+    Number.isFinite(sqFtPerBox) &&
+    sqFtPerBox > 0 &&
+    Number.isFinite(boxesPerPallet) &&
+    boxesPerPallet > 0 &&
+    Number.isFinite(palletWeight) &&
+    palletWeight > 0
+  ) {
+    const palletEquivalent = Math.min(
+      params.palletsNeeded,
+      quantitySqFtNum / (sqFtPerBox * boxesPerPallet),
+    );
+    return Math.max(1, Math.round(palletWeight * palletEquivalent));
+  }
+  return Math.max(1, Math.round(palletWeight * params.palletsNeeded));
+}
+
 export function freightSnapshotMatchesListing(params: {
   snapshot: {
+    quantitySqFt?: number | null;
     originLocation?: { address?: { postalCode?: string | null } | null } | null;
     lineItems?: Array<{
       freightClass?: string | null;
@@ -225,6 +256,8 @@ export function freightSnapshotMatchesListing(params: {
     palletLength?: number | null;
     palletWidth?: number | null;
     palletHeight?: number | null;
+    sqFtPerBox?: number | null;
+    boxesPerPallet?: number | null;
   };
   palletsNeeded: number;
 }): boolean {
@@ -241,10 +274,27 @@ export function freightSnapshotMatchesListing(params: {
   }
   const sameNumber = (left: number | null | undefined, right: number | null | undefined) =>
     Number(left) === Number(right);
+  const fullPalletWeight =
+    Math.max(1, Math.round(Number(params.listing.palletWeight) * params.palletsNeeded));
+  const proportionalWeight =
+    params.snapshot.quantitySqFt != null &&
+    params.listing.sqFtPerBox != null &&
+    params.listing.boxesPerPallet != null
+      ? computeFreightTotalWeight({
+          quantitySqFt: params.snapshot.quantitySqFt,
+          sqFtPerBox: params.listing.sqFtPerBox,
+          boxesPerPallet: params.listing.boxesPerPallet,
+          palletWeight: Number(params.listing.palletWeight),
+          palletsNeeded: params.palletsNeeded,
+        })
+      : fullPalletWeight;
+  const weightMatches =
+    sameNumber(item.totalWeight, proportionalWeight) ||
+    sameNumber(item.totalWeight, fullPalletWeight);
   return (
     String(item.freightClass ?? "") === String(params.listing.freightClass ?? "") &&
     item.units === params.palletsNeeded &&
-    sameNumber(item.totalWeight, Number(params.listing.palletWeight) * params.palletsNeeded) &&
+    weightMatches &&
     sameNumber(item.length, params.listing.palletLength) &&
     sameNumber(item.width, params.listing.palletWidth) &&
     sameNumber(item.height, params.listing.palletHeight)
@@ -369,6 +419,9 @@ export function getOrderDispatchIneligibilityReason(params: {
   orderStatus: string;
   inventoryReleasedAt: Date | string | null;
   hasOpenDispute: boolean;
+  taxLiability?: string | null;
+  taxStatus?: string | null;
+  stripeTaxTransactionId?: string | null;
 }): string | null {
   if (params.paymentStatus !== "succeeded") {
     return `Order payment status is ${params.paymentStatus}`;
@@ -381,6 +434,15 @@ export function getOrderDispatchIneligibilityReason(params: {
     return `Order status ${params.orderStatus} is not dispatchable`;
   }
   if (params.hasOpenDispute) return "Order has an open dispute";
+  if (params.taxStatus === "reconciliation_required") {
+    return "Order tax commitment requires reconciliation before dispatch";
+  }
+  if (
+    params.taxLiability === "platform" &&
+    (params.taxStatus !== "committed" || !params.stripeTaxTransactionId)
+  ) {
+    return `Order tax status is ${params.taxStatus ?? "missing"} without committed Stripe Tax transaction`;
+  }
   return null;
 }
 
@@ -751,8 +813,8 @@ export function formatPickupDate(date: Date): string {
 
 export function formatPriority1DateValue(value: string | Date): string {
   if (typeof value === "string") {
-    const datePrefix = value.match(/^(\d{4}-\d{2}-\d{2})/);
-    if (datePrefix) return datePrefix[1];
+    const calendarDateOnly = value.trim().match(/^(\d{4}-\d{2}-\d{2})$/);
+    if (calendarDateOnly) return calendarDateOnly[1];
   }
 
   const date = value instanceof Date ? value : new Date(value);
@@ -800,11 +862,18 @@ export function computePalletsNeeded(params: {
 
 export function parseNmfcCode(
   value: NullableString,
-): { nmfcItemCode: string; nmfcSubCode: string } | undefined {
+): { nmfcItemCode: string; nmfcSubCode?: string } | undefined {
   if (!value) return undefined;
-  const match = value.trim().match(/^(\d{3,6})[-/:.]([A-Za-z0-9]+)$/);
-  if (!match) return undefined;
-  return { nmfcItemCode: match[1], nmfcSubCode: match[2] };
+  const trimmed = value.trim();
+  const paired = trimmed.match(/^(\d{3,6})[-/:.]([A-Za-z0-9]+)$/);
+  if (paired) {
+    return { nmfcItemCode: paired[1], nmfcSubCode: paired[2] };
+  }
+  const bare = trimmed.match(/^(\d{3,6})$/);
+  if (bare) {
+    return { nmfcItemCode: bare[1] };
+  }
+  return undefined;
 }
 
 function required(value: NullableString, label: string): string {
@@ -851,13 +920,49 @@ export function buildDispatchRequestForOrder(
   };
 
   const pickupDate = new Date(`${snapshot.pickupWindow.date}T12:00:00Z`);
+  const lineItems: P1LineItem[] = snapshot.lineItems.map((item) => {
+    const { nmfcItemCode, nmfcSubCode, ...rest } = item;
+    return {
+      ...rest,
+      ...(nmfcItemCode ? { nmfcItemCode } : {}),
+      ...(nmfcSubCode ? { nmfcSubCode } : {}),
+    };
+  });
+
+  const pickupNoteParts = [`PlankMarket Order ${context.order.orderNumber}`];
+  if (snapshot.originCapabilities) {
+    pickupNoteParts.push(
+      snapshot.originCapabilities.hasLoadingDock
+        ? "Loading dock available"
+        : "No loading dock",
+    );
+    pickupNoteParts.push(
+      snapshot.originCapabilities.hasForklift
+        ? "Forklift available"
+        : "No forklift",
+    );
+  }
+  if (snapshot.accessorialCodes.includes("LGPU")) {
+    pickupNoteParts.push("Liftgate pickup required");
+  }
+
+  const deliveryNoteParts = [`PlankMarket Order ${context.order.orderNumber}`];
+  if (snapshot.accessorialCodes.includes("LGDEL")) {
+    deliveryNoteParts.push("Liftgate delivery required");
+  }
+  if (snapshot.accessorialCodes.includes("RESD")) {
+    deliveryNoteParts.push("Residential delivery");
+  }
+  if (snapshot.accessorialCodes.includes("APPT")) {
+    deliveryNoteParts.push("Delivery appointment required");
+  }
 
   return {
     pickupDate,
     request: {
       originLocation: snapshot.originLocation as P1Location,
       destinationLocation,
-      lineItems: snapshot.lineItems as P1LineItem[],
+      lineItems,
       pickupWindow: snapshot.pickupWindow as P1PickupWindow,
       deliveryWindow: snapshot.deliveryWindow as P1PickupWindow,
       shipmentIdentifiers: [
@@ -867,9 +972,17 @@ export function buildDispatchRequestForOrder(
           primaryForType: true,
         },
       ],
+      ...(snapshot.accessorialCodes.length > 0
+        ? {
+            accessorialServices: snapshot.accessorialCodes.map((code) => ({
+              code,
+            })),
+          }
+        : {}),
       quoteId: snapshot.quoteId,
       insuranceAmount: 0,
-      pickupNote: `PlankMarket Order ${context.order.orderNumber}${snapshot.originCapabilities ? `; ${snapshot.originCapabilities.hasLoadingDock ? "Loading dock available" : "No loading dock"}; ${snapshot.originCapabilities.hasForklift ? "Forklift available" : "No forklift"}` : ""}`,
+      pickupNote: pickupNoteParts.join("; "),
+      deliveryNote: deliveryNoteParts.join("; "),
     },
   };
 }

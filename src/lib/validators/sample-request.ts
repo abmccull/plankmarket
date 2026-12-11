@@ -1,6 +1,7 @@
 import { z } from "zod";
 import { isValidPhoneNumber } from "libphonenumber-js";
 import { isUsStateCode, type UsStateCode } from "@/lib/selling-territory";
+import { noContactInfo } from "@/lib/content-filter/zod";
 
 export const createSampleRequestSchema = z.object({
   listingId: z.string().uuid(),
@@ -8,6 +9,7 @@ export const createSampleRequestSchema = z.object({
     .string()
     .trim()
     .max(1000, "Notes must be 1000 characters or fewer")
+    .superRefine(noContactInfo("sample request message"))
     .optional(),
   shippingName: z.string().trim().min(2, "Name is required").max(255),
   shippingAddress1: z.string().trim().min(5, "Address is required").max(255),
@@ -37,7 +39,12 @@ export const sampleRequestActionSchema = z
   .object({
     requestId: z.string().uuid(),
     action: z.enum(["approve", "decline", "cancel", "ship", "deliver"]),
-    reason: z.string().trim().min(3, "Reason is required").max(500),
+    reason: z
+      .string()
+      .trim()
+      .min(3, "Reason is required")
+      .max(500)
+      .superRefine(noContactInfo("reason")),
     carrier: z.string().trim().max(100).optional(),
     trackingNumber: z.string().trim().max(120).optional(),
   })

@@ -40,9 +40,8 @@ export function basisPointsToPercent(basisPoints: number): number {
 }
 
 export function applyBasisPoints(amount: number, basisPoints: number): number {
-  return Math.round(
-    amount * basisPoints / BASIS_POINTS_PER_UNIT * 100,
-  ) / 100;
+  const amountCents = Math.round(amount * 100);
+  return Math.round((amountCents * basisPoints) / BASIS_POINTS_PER_UNIT) / 100;
 }
 
 export function applyShippingMarkup(
@@ -51,12 +50,11 @@ export function applyShippingMarkup(
 ): number {
   const safeCarrierRate =
     Number.isFinite(carrierRate) && carrierRate >= 0 ? carrierRate : 0;
+  const carrierRateCents = Math.round(safeCarrierRate * 100);
   return (
     Math.round(
-      safeCarrierRate *
-        (BASIS_POINTS_PER_UNIT + policy.shippingMarkupBps) /
-        BASIS_POINTS_PER_UNIT *
-        100,
+      (carrierRateCents * (BASIS_POINTS_PER_UNIT + policy.shippingMarkupBps)) /
+        BASIS_POINTS_PER_UNIT,
     ) / 100
   );
 }

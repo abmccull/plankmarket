@@ -10,12 +10,24 @@ interface OrderConfirmationEmailProps {
   pricePerSqFt: string;
   subtotal: string;
   buyerFee: string;
+  taxAmount?: string;
   fullFreightCharge: string;
   buyerFreightCharge: string;
   sellerShippingCredit: string;
   hasSellerShippingCredit: boolean;
   total: string;
   orderUrl: string;
+}
+
+export function formatOrderQuantity(quantity: string): string {
+  const trimmed = quantity.trim();
+  if (!trimmed) return "";
+  if (/\bsq\.?\s*ft\.?\b/i.test(trimmed)) return trimmed;
+  const numeric = Number(trimmed.replace(/,/g, ""));
+  if (Number.isFinite(numeric)) {
+    return `${numeric.toLocaleString("en-US")} sq ft`;
+  }
+  return `${trimmed} sq ft`;
 }
 
 export default function OrderConfirmationEmail({
@@ -26,6 +38,7 @@ export default function OrderConfirmationEmail({
   pricePerSqFt = "$2.50",
   subtotal = "$6,250.00",
   buyerFee = "$312.50",
+  taxAmount,
   fullFreightCharge = "$750.00",
   buyerFreightCharge = "$250.00",
   sellerShippingCredit = "$500.00",
@@ -33,6 +46,8 @@ export default function OrderConfirmationEmail({
   total = "$6,812.50",
   orderUrl = "https://plankmarket.com/buyer/orders/123",
 }: OrderConfirmationEmailProps) {
+  const formattedQuantity = formatOrderQuantity(quantity);
+
   return (
     <EmailLayout previewText={`Order ${orderNumber} confirmed`}>
       <Text style={heading}>Order Confirmed</Text>
@@ -44,7 +59,7 @@ export default function OrderConfirmationEmail({
 
       <Section style={orderBox}>
         <Text style={orderTitle}>{listingTitle}</Text>
-        <Text style={orderDetail}>Quantity: {quantity}</Text>
+        <Text style={orderDetail}>Quantity: {formattedQuantity}</Text>
         <Text style={orderDetail}>Price: {pricePerSqFt}/sq ft</Text>
         <Hr style={divider} />
         <Text style={orderDetail}>Subtotal: {subtotal}</Text>
@@ -64,6 +79,9 @@ export default function OrderConfirmationEmail({
         ) : (
           <Text style={orderDetail}>Buyer shipping: {buyerFreightCharge}</Text>
         )}
+        {taxAmount ? (
+          <Text style={orderDetail}>Sales tax: {taxAmount}</Text>
+        ) : null}
         <Text style={orderTotal}>Total paid: {total}</Text>
       </Section>
 

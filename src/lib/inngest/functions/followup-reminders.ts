@@ -3,12 +3,14 @@ import { PLANKMARKET_EVENTS } from "../events";
 import { db } from "@/server/db";
 import { followups } from "@/server/db/schema/crm";
 import { notifications } from "@/server/db/schema/notifications";
+import { orders } from "@/server/db/schema/orders";
 import { users } from "@/server/db/schema/users";
 import { eq, and, gt, inArray, lte, or, sql } from "drizzle-orm";
 import { sendEmailOrThrow } from "@/lib/email/delivery";
 import { buildEmailIdempotencyKey } from "@/lib/email/delivery-policy";
 import { env } from "@/env";
 import { escapeHtml } from "@/lib/utils";
+import { isPro } from "@/lib/pro";
 
 const FOLLOWUP_REMINDER_BATCH_SIZE = 100;
 
@@ -28,6 +30,7 @@ function buildFollowupCursorWhere(input: {
   const baseWhere = and(
     eq(followups.status, "pending"),
     lte(followups.dueAt, input.scanStartedAt),
+    eq(users.active, true),
   );
 
   if (!input.afterDueAt || !input.afterFollowupId) {
@@ -61,6 +64,9 @@ async function loadPendingFollowupsPage(input: {
       buyerId: followups.buyerId,
       sellerEmail: users.email,
       sellerName: users.name,
+      sellerActive: users.active,
+      sellerProStatus: users.proStatus,
+      sellerProExpiresAt: users.proExpiresAt,
     })
     .from(followups)
     .innerJoin(users, eq(followups.sellerId, users.id))
@@ -104,26 +110,83 @@ export async function processFollowupReminderPage(
   let remindersSent = 0;
   const failures: unknown[] = [];
   const reminderDay = scanStartedAt.toISOString().slice(0, 10);
-  const buyerIds = Array.from(
+
+  const eligibleFollowups = pendingFollowups.filter(
+    (followup) =>
+      followup.sellerActive === true &&
+      isPro(
+        {
+          proStatus: followup.sellerProStatus,
+          proExpiresAt: followup.sellerProExpiresAt,
+        },
+        scanStartedAt,
+      ),
+  );
+
+  const sellerBuyerPairs = Array.from(
+    new Map(
+      eligibleFollowups
+        .filter((followup): followup is typeof followup & { buyerId: string } =>
+          Boolean(followup.buyerId),
+        )
+        .map((followup) => [
+          `${followup.sellerId}:${followup.buyerId}`,
+          { sellerId: followup.sellerId, buyerId: followup.buyerId },
+        ]),
+    ).values(),
+  );
+
+  const deliveredPairKeys = new Set<string>();
+  if (sellerBuyerPairs.length > 0) {
+    const deliveredOrders = await db
+      .select({
+        sellerId: orders.sellerId,
+        buyerId: orders.buyerId,
+      })
+      .from(orders)
+      .where(
+        and(
+          eq(orders.status, "delivered"),
+          or(
+            ...sellerBuyerPairs.map((pair) =>
+              and(
+                eq(orders.sellerId, pair.sellerId),
+                eq(orders.buyerId, pair.buyerId),
+              ),
+            ),
+          )!,
+        ),
+      );
+    for (const order of deliveredOrders) {
+      deliveredPairKeys.add(`${order.sellerId}:${order.buyerId}`);
+    }
+  }
+
+  const revealableBuyerIds = Array.from(
     new Set(
-      pendingFollowups
-        .map((followup) => followup.buyerId)
-        .filter((buyerId): buyerId is string => Boolean(buyerId)),
+      sellerBuyerPairs
+        .filter((pair) => deliveredPairKeys.has(`${pair.sellerId}:${pair.buyerId}`))
+        .map((pair) => pair.buyerId),
     ),
   );
   const buyers =
-    buyerIds.length > 0
+    revealableBuyerIds.length > 0
       ? await db.query.users.findMany({
-          where: inArray(users.id, buyerIds),
+          where: inArray(users.id, revealableBuyerIds),
           columns: { id: true, name: true },
         })
       : [];
   const buyerNames = new Map(buyers.map((buyer) => [buyer.id, buyer.name ?? null]));
 
-  for (const followup of pendingFollowups) {
+  for (const followup of eligibleFollowups) {
     try {
-      const buyerName = followup.buyerId
-        ? (buyerNames.get(followup.buyerId) ?? null)
+      const canRevealBuyerIdentity =
+        Boolean(followup.buyerId) &&
+        deliveredPairKeys.has(`${followup.sellerId}:${followup.buyerId}`);
+      const buyerDisplayName = followup.buyerId
+        ? canRevealBuyerIdentity
+          ? (buyerNames.get(followup.buyerId) ?? "Verified Buyer")
+          : "Verified Buyer"
         : null;
       const dueDate = new Date(followup.dueAt).toLocaleDateString("en-US", {
         weekday: "long",
@@ -131,9 +194,9 @@ export async function processFollowupReminderPage(
         month: "long",
         day: "numeric",
       });
-      const notificationMessage = buyerName
-        ? `Your followup "${escapeHtml(followup.title)}" with ${escapeHtml(buyerName)} was due on ${dueDate}.`
-        : `Your followup "${escapeHtml(followup.title)}" was due on ${dueDate}.`;
+      const notificationMessage = buyerDisplayName
+        ? `Your followup "${followup.title}" with ${buyerDisplayName} was due on ${dueDate}.`
+        : `Your followup "${followup.title}" was due on ${dueDate}.`;
 
       try {
         const existingNotification = await db
@@ -186,7 +249,7 @@ export async function processFollowupReminderPage(
           message: {
             from: env.EMAIL_FROM,
             to: followup.sellerEmail,
-            subject: `Followup reminder: ${escapeHtml(followup.title)}`,
+            subject: `Followup reminder: ${followup.title}`,
             html: `
             <p>Hi ${escapeHtml(followup.sellerName ?? "")},</p>
             <p>This is a reminder about a followup that is due.</p>
@@ -196,10 +259,10 @@ export async function processFollowupReminderPage(
                 <td style="padding:8px 0;">${escapeHtml(followup.title)}</td>
               </tr>
               ${
-                buyerName
+                buyerDisplayName
                   ? `<tr>
                 <td style="padding:8px 0;font-weight:bold;color:#555;">Buyer</td>
-                <td style="padding:8px 0;">${escapeHtml(buyerName)}</td>
+                <td style="padding:8px 0;">${escapeHtml(buyerDisplayName)}</td>
               </tr>`
                   : ""
               }

@@ -45,6 +45,7 @@ import {
   readPublicReadCache,
   writePublicReadCache,
 } from "@/server/services/public-read-cache";
+import { FEATURES } from "@/lib/feature-flags";
 
 type PublicListingDto = ReturnType<typeof toPublicListingCard>;
 type PublicPromotionSummary = Pick<
@@ -59,6 +60,22 @@ const PRICING: Record<string, Record<number, number>> = {
   premium: { 7: 199, 14: 349, 30: 599 },
 };
 
+const PROMOTION_CREDIT_RESTORE_WINDOW_MS = 90 * 24 * 60 * 60 * 1000;
+
+/**
+ * Enforces the 30% category concentration cap while allowing a second distinct
+ * seller to purchase slot #2 when only 1–2 total promotions exist in the category.
+ */
+export function exceedsPromotionCategoryCap(
+  sellerCount: number,
+  totalCount: number,
+): boolean {
+  if (totalCount <= 0) return false;
+  if (totalCount < 3) {
+    return sellerCount >= 1;
+  }
+  return (sellerCount + 1) / (totalCount + 1) > 0.3;
+}
 
 export const promotionRouter = createTRPCRouter({
   // Return the pricing matrix (no DB query)
@@ -70,6 +87,13 @@ export const promotionRouter = createTRPCRouter({
   purchase: strictSellerProcedure
     .input(purchasePromotionSchema)
     .mutation(async ({ ctx, input }) => {
+      if (!FEATURES.PROMOTIONS_ENABLED) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message: "Listing promotions are not currently enabled.",
+        });
+      }
+
       // Validate listing exists, is active, and belongs to the seller
       const listing = await ctx.db.query.listings.findFirst({
         where: and(
@@ -133,24 +157,8 @@ export const promotionRouter = createTRPCRouter({
         });
       }
 
-      // No existing active promotion on this listing
-      const existingPromotion =
-        await ctx.db.query.listingPromotions.findFirst({
-          where: and(
-            eq(listingPromotions.listingId, input.listingId),
-            eq(listingPromotions.isActive, true),
-            gt(listingPromotions.expiresAt, new Date())
-          ),
-        });
-
-      if (existingPromotion) {
-        throw new TRPCError({
-          code: "CONFLICT",
-          message: "This listing already has an active promotion",
-        });
-      }
-
       // Check 30% category cap: seller can't hold >30% of promoted slots in same materialType
+      const now = new Date();
       const [promotedInCategory] = await ctx.db
         .select({ count: sql<number>`count(*)::int` })
         .from(listingPromotions)
@@ -159,7 +167,7 @@ export const promotionRouter = createTRPCRouter({
           and(
             eq(listings.materialType, listing.materialType),
             eq(listingPromotions.isActive, true),
-            gt(listingPromotions.expiresAt, new Date()),
+            gt(listingPromotions.expiresAt, now),
             eq(listingPromotions.sellerId, ctx.user.id)
           )
         );
@@ -172,15 +180,14 @@ export const promotionRouter = createTRPCRouter({
           and(
             eq(listings.materialType, listing.materialType),
             eq(listingPromotions.isActive, true),
-            gt(listingPromotions.expiresAt, new Date())
+            gt(listingPromotions.expiresAt, now)
           )
         );
 
       const sellerCount = promotedInCategory?.count ?? 0;
       const totalCount = totalPromotedInCategory?.count ?? 0;
 
-      // After adding this one, seller would have sellerCount+1 out of totalCount+1
-      if (totalCount > 0 && (sellerCount + 1) / (totalCount + 1) > 0.3) {
+      if (exceedsPromotionCategoryCap(sellerCount, totalCount)) {
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
@@ -196,13 +203,63 @@ export const promotionRouter = createTRPCRouter({
           message: "Invalid tier or duration",
         });
       }
+      const priceCents = Math.round(price * 100);
+      const promotionExpiresAt = new Date(
+        now.getTime() + input.durationDays * 24 * 60 * 60 * 1000,
+      );
 
-      const now = new Date();
+      // Atomically lock listing + credits in a single transaction, reserve credits
+      // with a strict remainingCents === 0 assertion, and insert the promotion row
+      // (active for full-credit, pending for Stripe checkout) before any external call.
+      const reservation = await ctx.db.transaction(async (tx) => {
+        const [lockedListing] = await tx
+          .select({
+            id: listings.id,
+            status: listings.status,
+            sellerId: listings.sellerId,
+          })
+          .from(listings)
+          .where(
+            and(
+              eq(listings.id, input.listingId),
+              eq(listings.sellerId, ctx.user.id),
+            ),
+          )
+          .for("update");
 
-      // Read credits with FOR UPDATE lock inside transaction to prevent double-spend.
-      // Decide full/partial/no-credit path within the same transaction context.
-      const creditResult = await ctx.db.transaction(async (tx) => {
-        // Lock and read credits inside transaction to prevent concurrent spend
+        if (!lockedListing || lockedListing.status !== "active") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Only active listings can be promoted",
+          });
+        }
+
+        const [existingPromotion] = await tx
+          .select({ id: listingPromotions.id })
+          .from(listingPromotions)
+          .where(
+            and(
+              eq(listingPromotions.listingId, input.listingId),
+              isNull(listingPromotions.cancelledAt),
+              or(
+                and(
+                  eq(listingPromotions.isActive, true),
+                  gt(listingPromotions.expiresAt, now),
+                ),
+                eq(listingPromotions.paymentStatus, "pending"),
+              ),
+            ),
+          )
+          .limit(1);
+
+        if (existingPromotion) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "This listing already has an active or pending promotion",
+          });
+        }
+
         const lockedCredits = await tx.execute(
           sql`SELECT id, amount, used_amount, expires_at
               FROM promotion_credits
@@ -210,7 +267,7 @@ export const promotionRouter = createTRPCRouter({
                 AND expires_at > now()
                 AND used_amount < amount
               ORDER BY expires_at ASC
-              FOR UPDATE`
+              FOR UPDATE`,
         );
 
         const availableCredits = (lockedCredits as unknown) as Array<{
@@ -220,26 +277,44 @@ export const promotionRouter = createTRPCRouter({
           expires_at: Date;
         }>;
 
-        const totalCredit = availableCredits.reduce(
-          (sum, c) => sum + (Number(c.amount) - Number(c.used_amount)),
-          0
-        );
+        const totalCreditCents = availableCredits.reduce((sum, c) => {
+          const availCents = Math.max(
+            0,
+            Math.round(Number(c.amount) * 100) -
+              Math.round(Number(c.used_amount) * 100),
+          );
+          return sum + availCents;
+        }, 0);
 
-        // FULL CREDIT PATH: credits fully cover the price, skip Stripe
-        if (totalCredit >= price) {
-          let remaining = price;
-          for (const credit of availableCredits) {
-            if (remaining <= 0) break;
-            const available = Number(credit.amount) - Number(credit.used_amount);
-            const deduct = Math.min(available, remaining);
-            await tx
-              .update(promotionCredits)
-              .set({ usedAmount: Number(credit.used_amount) + deduct })
-              .where(eq(promotionCredits.id, credit.id));
-            remaining -= deduct;
-          }
+        const creditToApplyCents = Math.min(totalCreditCents, priceCents);
+        let remainingCents = creditToApplyCents;
 
-          // Create promotion as immediately active (paid via credits)
+        for (const credit of availableCredits) {
+          if (remainingCents <= 0) break;
+          const amountCents = Math.round(Number(credit.amount) * 100);
+          const usedCents = Math.round(Number(credit.used_amount) * 100);
+          const availableCents = Math.max(0, amountCents - usedCents);
+          const deductCents = Math.min(availableCents, remainingCents);
+          if (deductCents <= 0) continue;
+          await tx
+            .update(promotionCredits)
+            .set({ usedAmount: (usedCents + deductCents) / 100 })
+            .where(eq(promotionCredits.id, credit.id));
+          remainingCents -= deductCents;
+        }
+
+        if (remainingCents !== 0) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "Promotion credit balance changed concurrently. Please try again.",
+          });
+        }
+
+        const creditApplied = creditToApplyCents / 100;
+        const chargeAmountCents = priceCents - creditToApplyCents;
+
+        if (chargeAmountCents === 0) {
           const [promotion] = await tx
             .insert(listingPromotions)
             .values({
@@ -249,23 +324,18 @@ export const promotionRouter = createTRPCRouter({
               durationDays: input.durationDays,
               pricePaid: price,
               startsAt: now,
-              expiresAt: new Date(
-                now.getTime() + input.durationDays * 24 * 60 * 60 * 1000
-              ),
+              expiresAt: promotionExpiresAt,
               isActive: true,
               stripePaymentIntentId: null,
               paymentStatus: "succeeded",
             })
             .returning();
 
-          // Denormalize promotion fields onto the listing
           await tx
             .update(listings)
             .set({
               promotionTier: input.tier,
-              promotionExpiresAt: new Date(
-                now.getTime() + input.durationDays * 24 * 60 * 60 * 1000
-              ),
+              promotionExpiresAt,
               updatedAt: now,
             })
             .where(eq(listings.id, input.listingId));
@@ -273,107 +343,123 @@ export const promotionRouter = createTRPCRouter({
           return {
             type: "full_credit" as const,
             promotionId: promotion.id,
-            creditApplied: price,
+            creditApplied,
           };
         }
 
-        // PARTIAL or NO CREDIT PATH: return credit info but don't deduct yet.
-        // Credits will be deducted AFTER Stripe PaymentIntent succeeds.
+        const [promotion] = await tx
+          .insert(listingPromotions)
+          .values({
+            listingId: input.listingId,
+            sellerId: ctx.user.id,
+            tier: input.tier,
+            durationDays: input.durationDays,
+            pricePaid: price,
+            startsAt: now,
+            expiresAt: promotionExpiresAt,
+            isActive: false,
+            stripePaymentIntentId: null,
+            paymentStatus: "pending",
+          })
+          .returning();
+
         return {
           type: "needs_stripe" as const,
-          totalCredit,
-          availableCredits,
+          promotionId: promotion.id,
+          creditApplied,
+          chargeAmountCents,
         };
       });
 
-      // Full credit path — return immediately
-      if (creditResult.type === "full_credit") {
+      if (reservation.type === "full_credit") {
         return {
-          promotionId: creditResult.promotionId,
+          promotionId: reservation.promotionId,
           clientSecret: null,
           price,
-          creditApplied: creditResult.creditApplied,
+          creditApplied: reservation.creditApplied,
           paidViaCredits: true,
         };
       }
 
-      // Partial or no credit: create Stripe PaymentIntent FIRST, then deduct credits
-      const creditToApply = Math.min(creditResult.totalCredit, price);
-      const chargeAmount = price - creditToApply;
+      // Create Stripe PaymentIntent outside DB lock with deterministic idempotency key.
+      // If Stripe fails, cancel the pending promotion and restore reserved credits.
+      let paymentIntent;
+      try {
+        paymentIntent = await stripe.paymentIntents.create(
+          {
+            amount: reservation.chargeAmountCents,
+            currency: "usd",
+            metadata: {
+              type: "promotion",
+              promotionId: reservation.promotionId,
+              listingId: input.listingId,
+              sellerId: ctx.user.id,
+              tier: input.tier,
+              durationDays: input.durationDays.toString(),
+              creditApplied: reservation.creditApplied.toString(),
+            },
+          },
+          {
+            idempotencyKey: `promotion-payment-intent:${reservation.promotionId}`,
+          },
+        );
 
-      // Create Stripe PaymentIntent for the remaining amount BEFORE touching credits.
-      // If Stripe fails, no credits are lost.
-      const paymentIntent = await stripe.paymentIntents.create({
-        amount: Math.round(chargeAmount * 100),
-        currency: "usd",
-        metadata: {
-          type: "promotion",
-          listingId: input.listingId,
-          sellerId: ctx.user.id,
-          tier: input.tier,
-          durationDays: input.durationDays.toString(),
-          creditApplied: creditToApply.toString(),
-        },
-      });
+        await ctx.db
+          .update(listingPromotions)
+          .set({ stripePaymentIntentId: paymentIntent.id })
+          .where(eq(listingPromotions.id, reservation.promotionId));
+      } catch (error) {
+        const failedAt = new Date();
+        await ctx.db
+          .transaction(async (tx) => {
+            const [failedPromo] = await tx
+              .update(listingPromotions)
+              .set({
+                paymentStatus: "failed",
+                cancelledAt: failedAt,
+              })
+              .where(
+                and(
+                  eq(listingPromotions.id, reservation.promotionId),
+                  eq(listingPromotions.paymentStatus, "pending"),
+                  isNull(listingPromotions.cancelledAt),
+                ),
+              )
+              .returning({ id: listingPromotions.id });
 
-      // Now deduct credits in a transaction with FOR UPDATE (safe from double-spend)
-      if (creditToApply > 0) {
-        await ctx.db.transaction(async (tx) => {
-          // Re-lock credits to prevent double-spend even after the gap
-          const lockedCredits = await tx.execute(
-            sql`SELECT id, amount, used_amount
-                FROM promotion_credits
-                WHERE user_id = ${ctx.user.id}
-                  AND expires_at > now()
-                  AND used_amount < amount
-                ORDER BY expires_at ASC
-                FOR UPDATE`
-          );
-
-          const freshCredits = (lockedCredits as unknown) as Array<{
-            id: string;
-            amount: number;
-            used_amount: number;
-          }>;
-
-          let remaining = creditToApply;
-          for (const credit of freshCredits) {
-            if (remaining <= 0) break;
-            const available = Number(credit.amount) - Number(credit.used_amount);
-            const deduct = Math.min(available, remaining);
-            await tx
-              .update(promotionCredits)
-              .set({ usedAmount: Number(credit.used_amount) + deduct })
-              .where(eq(promotionCredits.id, credit.id));
-            remaining -= deduct;
-          }
-        });
+            if (failedPromo && reservation.creditApplied > 0) {
+              await tx
+                .insert(promotionCredits)
+                .values({
+                  userId: ctx.user.id,
+                  amount: reservation.creditApplied,
+                  usedAmount: 0,
+                  source: "refund",
+                  stripeInvoiceId: `promotion-credit-restore:${reservation.promotionId}`,
+                  expiresAt: new Date(
+                    failedAt.getTime() + PROMOTION_CREDIT_RESTORE_WINDOW_MS,
+                  ),
+                })
+                .onConflictDoNothing();
+            }
+          })
+          .catch((cleanupError) => {
+            console.error(
+              "Failed to clean up pending promotion after Stripe error",
+              {
+                promotionId: reservation.promotionId,
+                cleanupError,
+              },
+            );
+          });
+        throw error;
       }
 
-      // Insert promotion row with pending payment status
-      const [promotion] = await ctx.db
-        .insert(listingPromotions)
-        .values({
-          listingId: input.listingId,
-          sellerId: ctx.user.id,
-          tier: input.tier,
-          durationDays: input.durationDays,
-          pricePaid: price,
-          startsAt: now,
-          expiresAt: new Date(
-            now.getTime() + input.durationDays * 24 * 60 * 60 * 1000
-          ),
-          isActive: false, // Activated on payment success
-          stripePaymentIntentId: paymentIntent.id,
-          paymentStatus: "pending",
-        })
-        .returning();
-
       return {
-        promotionId: promotion.id,
+        promotionId: reservation.promotionId,
         clientSecret: paymentIntent.client_secret,
         price,
-        creditApplied: creditToApply,
+        creditApplied: reservation.creditApplied,
         paidViaCredits: false,
       };
     }),

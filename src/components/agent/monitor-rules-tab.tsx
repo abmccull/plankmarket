@@ -22,7 +22,15 @@ interface MonitorRulesTabProps {
 }
 
 export function MonitorRulesTab({ config }: MonitorRulesTabProps) {
-  const [enabled, setEnabled] = useState(config?.monitorEnabled ?? false);
+  const [draft, setDraft] = useState<{
+    source: AgentConfig | null;
+    enabled: boolean;
+  } | null>(null);
+
+  const enabled =
+    draft && draft.source === config
+      ? draft.enabled
+      : (config?.monitorEnabled ?? false);
 
   const utils = trpc.useUtils();
   const mutation = trpc.agent.updateMonitorRules.useMutation({
@@ -44,7 +52,7 @@ export function MonitorRulesTab({ config }: MonitorRulesTabProps) {
   return (
     <Card>
       <CardHeader>
-        <div className="flex items-center justify-between">
+        <div className="flex items-center justify-between gap-4">
           <div>
             <CardTitle className="text-lg">Listing Monitor</CardTitle>
             <CardDescription>
@@ -58,28 +66,35 @@ export function MonitorRulesTab({ config }: MonitorRulesTabProps) {
             <Switch
               id="monitor-toggle"
               checked={enabled}
-              onCheckedChange={setEnabled}
+              onCheckedChange={(checked) =>
+                setDraft({ source: config, enabled: checked })
+              }
               aria-label="Monitor saved searches for new matches"
             />
           </div>
         </div>
       </CardHeader>
-      {enabled && (
-        <CardContent className="space-y-4">
+      <CardContent className="space-y-4">
+        {enabled ? (
           <div className="rounded-md border bg-muted/40 p-3 text-sm text-muted-foreground">
             Matching uses the filters and alert settings from your saved
             searches. The monitor sends notifications only; it never places an
             offer or spends money for you.
           </div>
+        ) : (
+          <p className="text-sm text-muted-foreground">
+            Listing monitoring is disabled. Save changes to stop automated saved
+            search alerts from your AI agent.
+          </p>
+        )}
 
-          <Button onClick={handleSave} disabled={mutation.isPending}>
-            {mutation.isPending && (
-              <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
-            )}
-            Save Monitor Rules
-          </Button>
-        </CardContent>
-      )}
+        <Button type="button" onClick={handleSave} disabled={mutation.isPending}>
+          {mutation.isPending && (
+            <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
+          )}
+          Save Monitor Rules
+        </Button>
+      </CardContent>
     </Card>
   );
 }

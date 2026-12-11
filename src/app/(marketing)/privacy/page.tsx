@@ -5,7 +5,6 @@ import {
   Card,
   CardContent,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Separator } from "@/components/ui/separator";
@@ -44,10 +43,10 @@ export default function PrivacyPolicyPage() {
       content: (
         <div className="space-y-4">
           <div>
-            <h4 className="font-semibold text-sm mb-2">Information You Provide</h4>
+            <h3 className="font-semibold text-sm mb-2">Information You Provide</h3>
             <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Registration info (name, email, business information, phone number)</li>
-              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Verification data you submit (EIN/tax ID, business website, business address details, and document URLs)</li>
+              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Verification data you submit (EIN/tax ID, business website, business address details, and uploaded supporting business documents)</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Listing details (product details, images, location)</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Transaction info (billing information, shipping address)</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Communications (messages, support requests)</li>
@@ -55,18 +54,18 @@ export default function PrivacyPolicyPage() {
             </ul>
           </div>
           <div>
-            <h4 className="font-semibold text-sm mb-2">Automatically Collected Information</h4>
+            <h3 className="font-semibold text-sm mb-2">Automatically Collected Information</h3>
             <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Device information (IP address, browser type, operating system)</li>
-              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Usage data (pages viewed, time spent, click patterns)</li>
+              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Usage data (pages viewed and product interactions when analytics consent is enabled)</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Location data (approximate geographic location based on IP)</li>
-              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Cookies and similar tracking technologies</li>
+              <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Essential session cookies and optional analytics storage</li>
             </ul>
           </div>
           <div>
-            <h4 className="font-semibold text-sm mb-2">Payment Information</h4>
+            <h3 className="font-semibold text-sm mb-2">Payment Information</h3>
             <p className="text-sm text-muted-foreground">
-              Payment information is processed by our third-party payment processor. We do not store complete credit card numbers or sensitive payment data on our servers. We may store limited payment information such as the last four digits and expiration date for reference purposes.
+              Payment information is collected and processed directly by Stripe. PlankMarket does not store credit card numbers, card expiration dates, or security codes on our servers; we store only Stripe customer/Connect account identifiers and transaction references required to manage orders, refunds, and payouts.
             </p>
           </div>
         </div>
@@ -84,7 +83,7 @@ export default function PrivacyPolicyPage() {
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Process transactions and send related information</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Send administrative information, updates, and security alerts</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Respond to your comments, questions, and support requests</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Monitor and analyze usage patterns and trends</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Monitor and analyze usage patterns and trends (when analytics consent is granted)</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Detect, prevent, and address fraud and security issues</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Review and process account verification requests and approval status for checkout/listing eligibility</li>
             <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Personalize your experience and show relevant listings</li>
@@ -101,13 +100,13 @@ export default function PrivacyPolicyPage() {
       content: (
         <div className="space-y-4">
           <div>
-            <h4 className="font-semibold text-sm mb-2">With Other Users</h4>
+            <h3 className="font-semibold text-sm mb-2">With Other Users</h3>
             <p className="text-sm text-muted-foreground">
               When you create a listing or make a purchase, certain information (such as your business name and location) may be visible to other users to facilitate transactions.
             </p>
           </div>
           <div>
-            <h4 className="font-semibold text-sm mb-2">With Service Providers</h4>
+            <h3 className="font-semibold text-sm mb-2">With Service Providers</h3>
             <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Payment processing and fraud detection</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Identity and business verification support services</li>
@@ -118,7 +117,7 @@ export default function PrivacyPolicyPage() {
             </ul>
           </div>
           <div>
-            <h4 className="font-semibold text-sm mb-2">For Legal Reasons</h4>
+            <h3 className="font-semibold text-sm mb-2">For Legal Reasons</h3>
             <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Comply with legal obligations or respond to lawful requests</li>
               <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Protect the rights, property, or safety of PlankMarket or others</li>
@@ -127,7 +126,7 @@ export default function PrivacyPolicyPage() {
             </ul>
           </div>
           <div>
-            <h4 className="font-semibold text-sm mb-2">Business Transfers</h4>
+            <h3 className="font-semibold text-sm mb-2">Business Transfers</h3>
             <p className="text-sm text-muted-foreground">
               In the event of a merger, acquisition, or sale of assets, your information may be transferred to the acquiring entity. We will notify you of any such change.
             </p>
@@ -142,9 +141,6 @@ export default function PrivacyPolicyPage() {
       content: (
         <div className="space-y-3">
           <p className="text-sm text-muted-foreground">
-            We implement appropriate technical and organizational security measures to protect your information:
-          </p>
-          <p className="text-sm text-muted-foreground mb-3">
             We use reasonable administrative, technical, and physical safeguards to protect your information. Data is transmitted using industry-standard encryption protocols.
           </p>
           <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
@@ -181,12 +177,16 @@ export default function PrivacyPolicyPage() {
               text: "You can opt out of marketing emails by clicking the unsubscribe link in any marketing message or by updating your account preferences.",
             },
             {
+              subtitle: "Product Analytics Consent",
+              text: "Optional product analytics (powered by PostHog) are opt-in. You can accept or decline via the analytics consent banner and change your choice at any time in your account preferences.",
+            },
+            {
               subtitle: "Do Not Track",
-              text: "Some browsers include a Do Not Track feature. Our platform does not currently respond to Do Not Track signals.",
+              text: "Some browsers include a Do Not Track feature. Our platform does not currently respond to browser Do Not Track headers, though optional analytics require your explicit opt-in consent.",
             },
           ].map((item) => (
             <div key={item.subtitle}>
-              <h4 className="font-semibold text-sm mb-1">{item.subtitle}</h4>
+              <h3 className="font-semibold text-sm mb-1">{item.subtitle}</h3>
               <p className="text-sm text-muted-foreground">{item.text}</p>
             </div>
           ))}
@@ -199,15 +199,14 @@ export default function PrivacyPolicyPage() {
       title: "Cookies and Tracking Technologies",
       content: (
         <div className="space-y-3">
-          <p className="text-sm text-muted-foreground">We use cookies and similar tracking technologies to:</p>
+          <p className="text-sm text-muted-foreground">We use essential cookies and, only with your opt-in consent, product analytics tools to:</p>
           <ul className="space-y-1.5 text-sm text-muted-foreground ml-4">
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Keep you logged in to your account</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Remember your preferences and settings</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Analyze usage patterns and improve our platform</li>
-            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Provide personalized content and advertising</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Keep you signed in and protect your account session (strictly necessary)</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Remember your interface preferences and consent choices</li>
+            <li className="flex items-start gap-2"><span className="text-primary mt-1.5 shrink-0">&#8226;</span>Measure product usage and improve marketplace performance via PostHog when you opt in</li>
           </ul>
           <p className="text-sm text-muted-foreground">
-            You can control cookies through your browser settings. Disabling cookies may affect the functionality of certain features.
+            We do not use third-party cross-site advertising cookies or sell your data to ad networks. You can manage optional analytics consent via the analytics consent banner or in your account preferences, and you can control cookies through your browser settings (disabling strictly necessary cookies may affect sign-in and checkout).
           </p>
         </div>
       ),
@@ -317,8 +316,8 @@ export default function PrivacyPolicyPage() {
     <>
       {/* Hero Section */}
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
 
         <div className="container mx-auto px-4 relative z-10">
           <div className="mx-auto max-w-3xl text-center">
@@ -346,13 +345,13 @@ export default function PrivacyPolicyPage() {
               <Card key={section.number}>
                 <CardHeader className="flex-row items-start gap-4 pb-3">
                   <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary/10 to-secondary/10 flex items-center justify-center shrink-0">
-                    <section.icon className="h-5 w-5 text-primary" />
+                    <section.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                   </div>
-                  <CardTitle className="text-lg font-display pt-1.5">
+                  <h2 className="text-lg font-display font-semibold leading-none tracking-tight pt-1.5">
                     {section.number}. {section.title}
-                  </CardTitle>
+                  </h2>
                 </CardHeader>
-                <CardContent className="pl-[4.5rem]">
+                <CardContent className="sm:pl-[4.5rem]">
                   {section.content}
                 </CardContent>
               </Card>
@@ -367,23 +366,23 @@ export default function PrivacyPolicyPage() {
           <div className="max-w-3xl mx-auto text-center">
             <Separator className="mb-8" />
             <div className="flex items-center justify-center gap-2 mb-4">
-              <Gavel className="h-5 w-5 text-primary" />
+              <Gavel className="h-5 w-5 text-primary" aria-hidden="true" />
               <h2 className="font-display text-xl">Related Policies</h2>
             </div>
             <p className="text-sm text-muted-foreground mb-6">
               Please also review our other policies that govern your use of PlankMarket.
             </p>
             <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-              <Link href="/terms">
-                <Button variant="outline">
-                  Terms of Service <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
-              <Link href="/contact">
-                <Button variant="outline">
-                  Contact Us <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
+              <Button asChild variant="outline">
+                <Link href="/terms">
+                  Terms of Service <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
+              <Button asChild variant="outline">
+                <Link href="/contact">
+                  Contact Us <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
             </div>
           </div>
         </div>

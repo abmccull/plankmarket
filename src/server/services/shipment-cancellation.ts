@@ -18,6 +18,22 @@ type DbTransaction = Parameters<Parameters<Database["transaction"]>[0]>[0];
 type ShipmentStatus = typeof shipments.$inferSelect.status;
 
 const SHIPMENT_CANCELLATION_LEASE_MS = 5 * 60 * 1000;
+export const MAX_SHIPMENT_CANCELLATION_ATTEMPTS = 10;
+const CANCELLATION_RETRY_BASE_MS = 60 * 1000; // 1 minute
+const CANCELLATION_RETRY_MAX_MS = 60 * 60 * 1000; // 1 hour
+
+export function computeShipmentCancellationNextRetryAt(
+  attemptCount: number,
+  now = new Date(),
+): Date {
+  const exponent = Math.max(0, attemptCount - 1);
+  const delayMs = Math.min(
+    CANCELLATION_RETRY_MAX_MS,
+    CANCELLATION_RETRY_BASE_MS * Math.pow(2, exponent),
+  );
+  return new Date(now.getTime() + delayMs);
+}
+
 const TERMINAL_SHIPMENT_STATUS_RANK: Record<ShipmentStatus, number> = {
   pending: 0,
   dispatched: 1,
@@ -46,6 +62,7 @@ type CancellationClaim = CancellationRequest & {
   localStatus: typeof shipments.$inferSelect.status;
   priority1ShipmentId: string | null;
   dispatchAttemptedAt: Date | null;
+  attemptCount: number;
 };
 
 type CancellationTerminalResolution = {
@@ -247,6 +264,8 @@ async function finalizeTerminalCancellationResolution(
         cancellationRequestedAt: null,
         cancellationClaimToken: null,
         cancellationClaimedAt: null,
+        cancellationNextRetryAt: null,
+        cancellationTerminalError: null,
         lastError: resolution.reason,
         updatedAt: now,
       })
@@ -334,6 +353,9 @@ async function requestCancellationWithLocks(
       .update(shipments)
       .set({
         cancellationRequestedAt: new Date(),
+        cancellationAttemptCount: 0,
+        cancellationNextRetryAt: null,
+        cancellationTerminalError: null,
         lastError: null,
         updatedAt: new Date(),
       })
@@ -400,6 +422,14 @@ async function claimCancellation(
         reason: "Shipment cancellation has not been requested",
       };
     }
+    if (shipment.cancellationTerminalError) {
+      return {
+        cancelled: false,
+        shipmentId: shipment.id,
+        priority1ShipmentId: shipment.priority1ShipmentId ?? undefined,
+        reason: shipment.cancellationTerminalError,
+      };
+    }
 
     const [claimed] = await tx
       .update(shipments)
@@ -435,6 +465,7 @@ async function claimCancellation(
       localStatus: shipment.status,
       priority1ShipmentId: shipment.priority1ShipmentId,
       dispatchAttemptedAt: shipment.dispatchAttemptedAt,
+      attemptCount: shipment.cancellationAttemptCount ?? 0,
     };
   });
 }
@@ -574,6 +605,8 @@ export async function processRequestedPriority1ShipmentCancellation(
           cancellationRequestedAt: null,
           cancellationClaimToken: null,
           cancellationClaimedAt: null,
+          cancellationNextRetryAt: null,
+          cancellationTerminalError: null,
           lastError: null,
           updatedAt: new Date(),
         })
@@ -622,20 +655,101 @@ export async function processRequestedPriority1ShipmentCancellation(
       error instanceof Error
         ? error.message
         : "Unknown freight cancellation error";
-    await db
-      .update(shipments)
-      .set({
-        cancellationClaimToken: null,
-        cancellationClaimedAt: null,
-        lastError: message,
-        updatedAt: new Date(),
-      })
-      .where(
-        and(
-          eq(shipments.id, claim.shipmentId),
-          eq(shipments.cancellationClaimToken, claim.claimToken),
-        ),
-      );
+    const now = new Date();
+    const nextAttemptCount = (claim.attemptCount ?? 0) + 1;
+
+    if (nextAttemptCount >= MAX_SHIPMENT_CANCELLATION_ATTEMPTS) {
+      const terminalError = `Exceeded ${MAX_SHIPMENT_CANCELLATION_ATTEMPTS} freight cancellation attempts: ${message}`;
+      try {
+        await db.transaction(async (tx) => {
+          const [lockedShipment] = await tx
+            .select({ cancellationClaimToken: shipments.cancellationClaimToken })
+            .from(shipments)
+            .where(eq(shipments.id, claim.shipmentId))
+            .for("update");
+          if (
+            !lockedShipment ||
+            lockedShipment.cancellationClaimToken !== claim.claimToken
+          ) {
+            return;
+          }
+
+          await tx
+            .update(shipments)
+            .set({
+              cancellationClaimToken: null,
+              cancellationClaimedAt: null,
+              cancellationAttemptCount: nextAttemptCount,
+              cancellationNextRetryAt: null,
+              cancellationTerminalError: terminalError,
+              lastError: message,
+              updatedAt: now,
+            })
+            .where(
+              and(
+                eq(shipments.id, claim.shipmentId),
+                eq(shipments.cancellationClaimToken, claim.claimToken),
+              ),
+            );
+
+          await openReconciliationCaseInTransaction(tx, {
+            caseKey: `shipment-cancel-exhausted:${claim.orderId}`,
+            type: "shipment_ambiguity",
+            source: "priority1",
+            severity: "critical",
+            title: "Freight cancellation retries exhausted",
+            summary: terminalError,
+            orderId: claim.orderId,
+            externalReference: priority1ShipmentId ?? claim.orderNumber,
+            details: {
+              shipmentId: claim.shipmentId,
+              priority1ShipmentId,
+              attempts: nextAttemptCount,
+              lastError: message,
+            },
+          });
+        });
+      } catch {
+        await db
+          .update(shipments)
+          .set({
+            cancellationClaimToken: null,
+            cancellationClaimedAt: null,
+            cancellationAttemptCount: nextAttemptCount,
+            cancellationNextRetryAt: null,
+            cancellationTerminalError: terminalError,
+            lastError: message,
+            updatedAt: now,
+          })
+          .where(
+            and(
+              eq(shipments.id, claim.shipmentId),
+              eq(shipments.cancellationClaimToken, claim.claimToken),
+            ),
+          );
+      }
+    } else {
+      await db
+        .update(shipments)
+        .set({
+          cancellationClaimToken: null,
+          cancellationClaimedAt: null,
+          cancellationAttemptCount: nextAttemptCount,
+          cancellationNextRetryAt: computeShipmentCancellationNextRetryAt(
+            nextAttemptCount,
+            now,
+          ),
+          lastError: message,
+          updatedAt: now,
+        })
+        .where(
+          and(
+            eq(shipments.id, claim.shipmentId),
+            eq(shipments.cancellationClaimToken, claim.claimToken),
+          ),
+        );
+    }
+
     throw error instanceof ShipmentCancellationError
       ? error
       : new ShipmentCancellationError(message, { cause: error });

@@ -166,7 +166,7 @@ describe("VerificationGate", () => {
     ).toBeInTheDocument();
     expect(
       screen.getByRole("link", { name: /submit buyer verification/i }),
-    ).toHaveAttribute("href", "/buyer/settings");
+    ).toHaveAttribute("href", "/buyer/verification");
     expect(screen.getByText("Buyer Dashboard")).toBeInTheDocument();
   });
 

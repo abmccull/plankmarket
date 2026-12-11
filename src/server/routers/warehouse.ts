@@ -12,20 +12,33 @@ export const warehouseRouter = createTRPCRouter({
    listings: await ctx.db.select({ id: listings.id, title: listings.title, warehouseId: listings.warehouseId }).from(listings).where(eq(listings.sellerId, ctx.user.id)).orderBy(asc(listings.title)),
  })),
  save: strictSellerProcedure.input(z.object({ id: z.string().uuid().optional(), data: inputSchema })).mutation(async ({ctx,input}) => {
-   requireShippingStateMatchesZip({shippingState:input.data.state,shippingZip:input.data.zip});
+   try {
+     requireShippingStateMatchesZip({shippingState:input.data.state,shippingZip:input.data.zip});
+   } catch (error) {
+     throw new TRPCError({
+       code: "BAD_REQUEST",
+       message:
+         error instanceof Error
+           ? error.message
+           : "The shipping state does not match the shipping ZIP code",
+     });
+   }
    const coordinates = zipcodes.lookup(input.data.zip);
    if (!coordinates) throw new TRPCError({code:"BAD_REQUEST",message:"Enter a recognized US ZIP code"});
    const geoFields = {latitude:coordinates.latitude,longitude:coordinates.longitude,coordinateSource:"zip_centroid"};
    return ctx.db.transaction(async tx => {
      await tx.select({id:users.id}).from(users).where(eq(users.id,ctx.user.id)).for("update");
      // Match checkout's listing -> warehouse lock order to avoid reassignment races.
-     const attached = input.id ? await tx.select({id:listings.id}).from(listings).where(and(eq(listings.warehouseId,input.id),eq(listings.sellerId,ctx.user.id))).orderBy(asc(listings.id)).for("update") : [];
+     const attached = input.id ? await tx.select({id:listings.id,status:listings.status}).from(listings).where(and(eq(listings.warehouseId,input.id),eq(listings.sellerId,ctx.user.id))).orderBy(asc(listings.id)).for("update") : [];
      const [existing] = input.id ? await tx.select().from(warehouses).where(and(eq(warehouses.id,input.id),eq(warehouses.sellerId,ctx.user.id))).for("update") : [];
      if(input.id && !existing) throw new TRPCError({code:"NOT_FOUND",message:"Warehouse not found"});
      const originChanged = existing && ["address","city","state","zip","contactName","phone","active","pickupStart","pickupEnd","hasLoadingDock","hasForklift"].some(k => existing[k as keyof typeof existing] !== input.data[k as keyof typeof input.data]);
      if(originChanged && attached.length) {
        const [reserved] = await tx.select({id:orders.id}).from(orders).where(and(inArray(orders.listingId,attached.map(x=>x.id)),isNull(orders.inventoryReleasedAt),inArray(orders.status,["pending","confirmed","processing","shipped","cancelled"]))).limit(1);
        if(reserved) throw new TRPCError({code:"CONFLICT",message:"Complete or cancel reserved orders before changing this pickup location."});
+     }
+     if(!input.data.active && attached.some(listing => listing.status === "active")) {
+       throw new TRPCError({code:"CONFLICT",message:"Reassign or archive active listings using this warehouse before deactivating it."});
      }
      if(input.data.isDefault) await tx.update(warehouses).set({isDefault:false,updatedAt:new Date()}).where(eq(warehouses.sellerId,ctx.user.id));
      const [saved] = existing ? await tx.update(warehouses).set({...input.data,...geoFields,revision:originChanged ? existing.revision+1 : existing.revision,updatedAt:new Date()}).where(eq(warehouses.id,existing.id)).returning() : await tx.insert(warehouses).values({...input.data,...geoFields,sellerId:ctx.user.id}).returning();

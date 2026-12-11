@@ -58,9 +58,35 @@ export function isListingVisibleToBuyers(input: {
   status?: string | null;
   lastConfirmedAt?: MaybeDate;
   confirmationDueAt?: MaybeDate;
+  expiresAt?: MaybeDate;
+  totalSqFt?: number | null;
+  seller?: {
+    active?: boolean | null;
+    verificationStatus?: string | null;
+  } | null;
   now?: MaybeDate;
 }): boolean {
   if (input.status !== "active") return false;
+
+  const now = toDate(input.now) ?? new Date();
+  const expiresAt = toDate(input.expiresAt);
+  if (expiresAt && expiresAt.getTime() <= now.getTime()) {
+    return false;
+  }
+  if (typeof input.totalSqFt === "number" && input.totalSqFt <= 0) {
+    return false;
+  }
+  if (input.seller) {
+    if (input.seller.active === false) {
+      return false;
+    }
+    if (
+      input.seller.verificationStatus != null &&
+      input.seller.verificationStatus !== "verified"
+    ) {
+      return false;
+    }
+  }
 
   const freshnessStatus = getListingFreshnessStatus(input);
   return freshnessStatus === "fresh" || freshnessStatus === "reconfirm_soon";

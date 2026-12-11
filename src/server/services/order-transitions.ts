@@ -103,22 +103,43 @@ export function isStripePaymentIntentCancelable(status: string): boolean {
 }
 
 function hasCapturedPayment(paymentStatus: string | null | undefined): boolean {
-  return paymentStatus === "succeeded" || paymentStatus === "partially_refunded";
+  return (
+    paymentStatus === "succeeded" ||
+    paymentStatus === "partially_refunded" ||
+    paymentStatus === "paid"
+  );
+}
+
+function hasCapturedOrInFlightPayment(
+  paymentStatus: string | null | undefined,
+): boolean {
+  return (
+    hasCapturedPayment(paymentStatus) ||
+    paymentStatus === "processing" ||
+    paymentStatus === "refund_pending" ||
+    paymentStatus === "reconciliation_required" ||
+    paymentStatus === "refunded"
+  );
 }
 
 export function canSellerUpdateOrderStatus(params: {
   currentStatus: string;
   nextStatus: string;
   paymentStatus: string | null | undefined;
+  escrowStatus?: string | null;
 }): boolean {
-  const { currentStatus, nextStatus, paymentStatus } = params;
+  const { currentStatus, nextStatus, paymentStatus, escrowStatus } = params;
+
+  if (escrowStatus === "disputed") {
+    return false;
+  }
 
   if (!isValidTransition(currentStatus, nextStatus)) {
     return false;
   }
 
   if (nextStatus === "cancelled") {
-    return !hasCapturedPayment(paymentStatus);
+    return !hasCapturedOrInFlightPayment(paymentStatus);
   }
 
   if (nextStatus === "confirmed") {

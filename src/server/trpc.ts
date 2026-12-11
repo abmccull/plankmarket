@@ -71,11 +71,19 @@ function parseNumber(value: unknown, fallback = 0): number {
 }
 
 function getClientIpFromHeaders(headers: Headers): string {
-  return (
-    headers.get("x-forwarded-for")?.split(",")[0]?.trim() ??
-    headers.get("x-real-ip") ??
-    "unknown"
-  );
+  const vercelForwarded = headers
+    .get("x-vercel-forwarded-for")
+    ?.split(",")[0]
+    ?.trim();
+  if (vercelForwarded) return vercelForwarded;
+
+  const forwarded = headers.get("x-forwarded-for")?.split(",")[0]?.trim();
+  if (forwarded) return forwarded;
+
+  const realIp = headers.get("x-real-ip")?.trim();
+  if (realIp) return realIp;
+
+  return "unknown";
 }
 
 function hasPotentialSupabaseSession(headers: Headers): boolean {
@@ -224,7 +232,7 @@ export async function createTRPCContext(opts: FetchCreateContextFnOptions) {
   const supabase = await createClient();
   const { authUser, user, clientIp } = await resolveRequestViewer(
     opts.req.headers,
-    { supabase },
+    { supabase, allowAnonymousShortcut: true },
   );
   let authAssurancePromise: Promise<AuthAssuranceState> | null = null;
 
@@ -475,10 +483,14 @@ const enforceAuthAssurance = t.middleware(async ({ ctx, next, path }) => {
   return next();
 });
 
-export const protectedProcedure = t.procedure.use(enforceAuth).use(enforceRateLimit);
+export const protectedProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceRateLimit)
+  .use(enforceAuthAssurance);
 export const strictProtectedProcedure = t.procedure
   .use(enforceAuth)
-  .use(enforceStrictRateLimit);
+  .use(enforceStrictRateLimit)
+  .use(enforceAuthAssurance);
 
 // Verified user middleware - requires authenticated + verified (or admin)
 const enforceVerified = t.middleware(({ ctx, next }) => {
@@ -502,7 +514,11 @@ const enforceVerified = t.middleware(({ ctx, next }) => {
   });
 });
 
-export const verifiedProcedure = t.procedure.use(enforceAuth).use(enforceRateLimit).use(enforceVerified);
+export const verifiedProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
+  .use(enforceVerified);
 
 // Seller-only middleware (also requires verified)
 const enforceSeller = t.middleware(({ ctx, next }) => {
@@ -533,7 +549,11 @@ const enforceSeller = t.middleware(({ ctx, next }) => {
   });
 });
 
-export const sellerProcedure = t.procedure.use(enforceAuth).use(enforceRateLimit).use(enforceSeller);
+export const sellerProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
+  .use(enforceSeller);
 export const strictSellerProcedure = t.procedure
   .use(enforceAuth)
   .use(enforceStrictRateLimit)
@@ -554,11 +574,18 @@ const enforceSellerOrPending = t.middleware(({ ctx, next }) => {
       message: "Only sellers can perform this action",
     });
   }
-  // Allow pending, verified, and admin - only block rejected/unverified
-  if (ctx.user.role !== "admin" && ctx.user.verificationStatus === "rejected") {
+  // Allow pending, verified, and admin - block rejected and unverified
+  if (
+    ctx.user.role !== "admin" &&
+    (ctx.user.verificationStatus === "rejected" ||
+      ctx.user.verificationStatus === "unverified")
+  ) {
     throw new TRPCError({
       code: "FORBIDDEN",
-      message: "Your verification was rejected. Please resubmit.",
+      message:
+        ctx.user.verificationStatus === "rejected"
+          ? "Your verification was rejected. Please resubmit at /seller/verification."
+          : "Please submit business verification at /seller/verification before continuing.",
     });
   }
   return next({
@@ -569,9 +596,13 @@ const enforceSellerOrPending = t.middleware(({ ctx, next }) => {
   });
 });
 
-export const sellerOrPendingProcedure = t.procedure.use(enforceAuth).use(enforceRateLimit).use(enforceSellerOrPending);
+export const sellerOrPendingProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
+  .use(enforceSellerOrPending);
 
-// Buyer-only middleware (also requires verified)
+// Buyer-only middleware (role gate; use verifiedBuyerProcedure for verified-only actions)
 const enforceBuyer = t.middleware(({ ctx, next }) => {
   if (!ctx.authUser || !ctx.user) {
     throw new TRPCError({
@@ -593,13 +624,18 @@ const enforceBuyer = t.middleware(({ ctx, next }) => {
   });
 });
 
-export const buyerProcedure = t.procedure.use(enforceAuth).use(enforceRateLimit).use(enforceBuyer);
+export const buyerProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
+  .use(enforceBuyer);
 export const strictBuyerProcedure = t.procedure
   .use(enforceAuth)
   .use(enforceStrictRateLimit)
+  .use(enforceAuthAssurance)
   .use(enforceBuyer);
 
-// Buyer-only + verified (for transactional checkout/payment operations)
+// Buyer-only + verified (for transactional checkout/payment/quote/offer operations)
 const enforceVerifiedBuyer = t.middleware(({ ctx, next }) => {
   if (!ctx.authUser || !ctx.user) {
     throw new TRPCError({
@@ -617,7 +653,7 @@ const enforceVerifiedBuyer = t.middleware(({ ctx, next }) => {
     throw new TRPCError({
       code: "FORBIDDEN",
       message:
-        "Buyer verification required before checkout. Complete verification at /buyer/settings.",
+        "Buyer verification required before checkout. Complete verification at /buyer/verification.",
     });
   }
   return next({
@@ -631,10 +667,12 @@ const enforceVerifiedBuyer = t.middleware(({ ctx, next }) => {
 export const verifiedBuyerProcedure = t.procedure
   .use(enforceAuth)
   .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
   .use(enforceVerifiedBuyer);
 export const strictVerifiedBuyerProcedure = t.procedure
   .use(enforceAuth)
   .use(enforceStrictRateLimit)
+  .use(enforceAuthAssurance)
   .use(enforceVerifiedBuyer);
 
 // Admin-only middleware
@@ -672,7 +710,10 @@ export const strictAdminProcedure = t.procedure
   .use(enforceAdmin);
 
 // Strict rate limited procedure for sensitive operations (e.g., payment creation)
-export const strictRateLimitedProcedure = t.procedure.use(enforceAuth).use(enforceStrictRateLimit);
+export const strictRateLimitedProcedure = t.procedure
+  .use(enforceAuth)
+  .use(enforceStrictRateLimit)
+  .use(enforceAuthAssurance);
 
 // Messaging rate limit: 5 messages per hour for users with 3+ content violations
 let messagingRateLimit: Ratelimit | undefined;
@@ -687,7 +728,7 @@ function getMessagingRateLimit(): Ratelimit {
 
 // Content policy enforcement middleware
 // Checks user's violation history and applies escalating consequences:
-// - 1-2 violations: allowed (warning is shown in Zod rejection message)
+// - 1-2 violations: allowed (warning is shown in rejection message)
 // - 3-4 violations: messaging rate-limited to 5/hour
 // - 5+ violations: auto-suspend account
 const enforceContentPolicy = t.middleware(async ({ ctx, next }) => {
@@ -695,13 +736,22 @@ const enforceContentPolicy = t.middleware(async ({ ctx, next }) => {
     return next();
   }
 
-  const status = await checkViolationStatus(ctx.user.id);
+  let status: Awaited<ReturnType<typeof checkViolationStatus>>;
+  try {
+    status = await checkViolationStatus(ctx.user.id);
+  } catch (error) {
+    console.error("[content-policy] violation status check unavailable", {
+      userId: ctx.user.id,
+      error: error instanceof Error ? error.name : "UnknownError",
+    });
+    return next();
+  }
 
   if (status.action === "suspend") {
     // Auto-suspend the account
     await db
       .update(users)
-      .set({ active: false })
+      .set({ active: false, updatedAt: new Date() })
       .where(eq(users.id, ctx.user.id));
 
     throw new TRPCError({
@@ -712,7 +762,16 @@ const enforceContentPolicy = t.middleware(async ({ ctx, next }) => {
   }
 
   if (status.action === "rate_limit") {
-    const { success } = await getMessagingRateLimit().limit(ctx.user.id);
+    let success = true;
+    try {
+      ({ success } = await getMessagingRateLimit().limit(ctx.user.id));
+    } catch (error) {
+      console.error("[content-policy] restricted messaging limiter unavailable", {
+        userId: ctx.user.id,
+        error: error instanceof Error ? error.name : "UnknownError",
+      });
+      return next();
+    }
     if (!success) {
       throw new TRPCError({
         code: "TOO_MANY_REQUESTS",
@@ -725,8 +784,9 @@ const enforceContentPolicy = t.middleware(async ({ ctx, next }) => {
   return next();
 });
 
-// Messaging procedure — authenticated + content policy enforcement
+// Messaging procedure — authenticated + auth assurance + content policy enforcement
 export const messagingProcedure = t.procedure
   .use(enforceAuth)
   .use(enforceRateLimit)
+  .use(enforceAuthAssurance)
   .use(enforceContentPolicy);

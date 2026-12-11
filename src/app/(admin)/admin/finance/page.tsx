@@ -1,8 +1,9 @@
 "use client";
 
-import { useState } from "react";
+import Link from "next/link";
+import { useEffect, useState } from "react";
 import { trpc } from "@/lib/trpc/client";
-import { formatCurrency, formatDate } from "@/lib/utils";
+import { formatCurrency, formatDate, getErrorMessage } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
@@ -23,6 +24,17 @@ import {
   TableHeader,
   TableRow,
 } from "@/components/ui/table";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { OrderStatusBadge } from "@/components/dashboard/status-badge";
 import {
   Loader2,
@@ -36,9 +48,10 @@ import {
   X,
   AlertTriangle,
   RotateCcw,
+  ChevronDown,
+  ChevronUp,
 } from "lucide-react";
 import { toast } from "sonner";
-import { getErrorMessage } from "@/lib/utils";
 import {
   AreaChart,
   Area,
@@ -65,13 +78,23 @@ const statusVariant: Record<
   refunded: "destructive",
 };
 
+function formatYearMonthLabel(yearMonth: string): string {
+  const [year, month] = yearMonth.split("-").map(Number);
+  if (!year || !month) return yearMonth;
+  // Construct in local calendar time so US timezones never shift YYYY-MM-01 back one month.
+  return new Date(year, month - 1, 1).toLocaleDateString("en-US", {
+    month: "short",
+    year: "2-digit",
+  });
+}
+
 export default function AdminFinancePage() {
   return (
     <div className="space-y-6">
       <div>
         <h1 className="text-3xl font-bold">Finance</h1>
         <p className="text-muted-foreground mt-1">
-          Platform financial performance and analytics
+          Platform financial performance and analytics (realized paid orders)
         </p>
       </div>
 
@@ -101,9 +124,9 @@ export default function AdminFinancePage() {
 /* ─── Overview Tab ─── */
 
 function OverviewTab() {
-  const { data, isLoading } = trpc.admin.getFinanceStats.useQuery();
+  const financeQuery = trpc.admin.getFinanceStats.useQuery();
 
-  if (isLoading) {
+  if (financeQuery.isLoading) {
     return (
       <div className="flex items-center justify-center min-h-[400px]">
         <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
@@ -111,22 +134,25 @@ function OverviewTab() {
     );
   }
 
-  if (!data) {
+  if (financeQuery.isError || !financeQuery.data) {
     return (
-      <div className="text-center py-12">
-        <p className="text-muted-foreground">Unable to load finance data</p>
+      <div className="mt-4">
+        <QueryErrorState
+          title="Finance overview unavailable"
+          description="We could not load platform financial metrics. Try again to reload realized totals."
+          onRetry={() => void financeQuery.refetch()}
+          isRetrying={financeQuery.isFetching}
+        />
       </div>
     );
   }
 
-  const { summary, byStatus, monthlyTrend, escrowBreakdown, topSellers, recentOrders } = data;
+  const { summary, byStatus, monthlyTrend, escrowBreakdown, topSellers, recentOrders } =
+    financeQuery.data;
 
   const chartData = monthlyTrend.map((m) => ({
     month: m.month,
-    label: new Date(m.month + "-01").toLocaleDateString("en-US", {
-      month: "short",
-      year: "2-digit",
-    }),
+    label: formatYearMonthLabel(m.month),
     gmv: Number(m.gmv),
     fees: Number(m.buyerFees) + Number(m.sellerFees),
     orders: m.orderCount,
@@ -136,7 +162,7 @@ function OverviewTab() {
     <div className="space-y-6 mt-4">
       {/* KPI Cards */}
       <div className="grid gap-4 md:grid-cols-2 xl:grid-cols-4">
-        <KpiCard title="Total GMV" value={formatCurrency(Number(summary.totalGmv))} icon={DollarSign} />
+        <KpiCard title="Realized GMV" value={formatCurrency(Number(summary.totalGmv))} icon={DollarSign} />
         <KpiCard title="Platform Gross Revenue" value={formatCurrency(Number(summary.platformRevenue))} icon={TrendingUp} />
         <KpiCard title="Avg Order Value" value={formatCurrency(Number(summary.avgOrderValue))} icon={ShoppingCart} />
         <KpiCard title="Buyer Fees" value={formatCurrency(Number(summary.totalBuyerFees))} icon={Receipt} />
@@ -179,7 +205,7 @@ function OverviewTab() {
       {/* Order Volume */}
       <Card>
         <CardHeader>
-          <CardTitle>Order Volume</CardTitle>
+          <CardTitle>Realized Order Volume</CardTitle>
         </CardHeader>
         <CardContent>
           {chartData.length > 0 ? (
@@ -275,7 +301,12 @@ function OverviewTab() {
               {recentOrders.map((order) => (
                 <div key={order.id} className="flex items-center justify-between">
                   <div>
-                    <p className="text-sm font-mono">{order.orderNumber}</p>
+                    <Link
+                      href={`/admin/orders?order=${order.id}`}
+                      className="text-sm font-mono text-primary hover:underline"
+                    >
+                      {order.orderNumber}
+                    </Link>
                     <p className="text-xs text-muted-foreground">{formatDate(order.createdAt)}</p>
                   </div>
                   <div className="flex items-center gap-2">
@@ -296,13 +327,22 @@ function OverviewTab() {
 /* ─── Transactions Tab ─── */
 
 function TransactionsTab() {
-  const [search, setSearch] = useState("");
+  const [searchInput, setSearchInput] = useState("");
+  const [debouncedSearch, setDebouncedSearch] = useState("");
   const [statusFilter, setStatusFilter] = useState<string>("all");
   const [escrowFilter, setEscrowFilter] = useState<string>("all");
   const [page, setPage] = useState(1);
 
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      setDebouncedSearch(searchInput.trim());
+      setPage(1);
+    }, 300);
+    return () => clearTimeout(timer);
+  }, [searchInput]);
+
   const queryInput = {
-    search: search || undefined,
+    search: debouncedSearch || undefined,
     status:
       statusFilter !== "all"
         ? (statusFilter as "pending" | "confirmed" | "processing" | "shipped" | "delivered" | "cancelled" | "refunded")
@@ -312,16 +352,20 @@ function TransactionsTab() {
     limit: 50,
   };
 
-  const { data, isLoading } = trpc.admin.getFinanceTransactions.useQuery(queryInput);
+  const transactionsQuery = trpc.admin.getFinanceTransactions.useQuery(queryInput);
 
   const clearFilters = () => {
-    setSearch("");
+    setSearchInput("");
+    setDebouncedSearch("");
     setStatusFilter("all");
     setEscrowFilter("all");
     setPage(1);
   };
 
-  const hasFilters = search || statusFilter !== "all" || escrowFilter !== "all";
+  const hasFilters = Boolean(
+    searchInput || statusFilter !== "all" || escrowFilter !== "all",
+  );
+  const data = transactionsQuery.data;
 
   return (
     <div className="space-y-4 mt-4">
@@ -330,18 +374,19 @@ function TransactionsTab() {
         <CardContent className="pt-6">
           <div className="flex flex-wrap items-end gap-3">
             <div className="flex-1 min-w-[200px]">
-              <label className="text-xs font-medium text-muted-foreground mb-1.5 block">
+              <label
+                htmlFor="financeTransactionSearch"
+                className="text-xs font-medium text-muted-foreground mb-1.5 block"
+              >
                 Search
               </label>
               <div className="relative">
                 <Search className="absolute left-2.5 top-2.5 h-4 w-4 text-muted-foreground" />
                 <Input
+                  id="financeTransactionSearch"
                   placeholder="Order number..."
-                  value={search}
-                  onChange={(e) => {
-                    setSearch(e.target.value);
-                    setPage(1);
-                  }}
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
                   className="pl-8"
                 />
               </div>
@@ -409,13 +454,20 @@ function TransactionsTab() {
       </Card>
 
       {/* Table */}
-      {isLoading ? (
+      {transactionsQuery.isLoading ? (
         <div className="flex items-center justify-center py-12">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
+      ) : transactionsQuery.isError ? (
+        <QueryErrorState
+          title="Transactions unavailable"
+          description="We could not load financial transactions. Retry to try again."
+          onRetry={() => void transactionsQuery.refetch()}
+          isRetrying={transactionsQuery.isFetching}
+        />
       ) : data && data.transactions.length > 0 ? (
         <>
-          <div className="rounded-md border">
+          <div className="overflow-x-auto rounded-md border">
             <Table>
               <TableHeader>
                 <TableRow>
@@ -445,7 +497,12 @@ function TransactionsTab() {
                 {data.transactions.map((tx) => (
                   <TableRow key={tx.id}>
                     <TableCell className="font-mono text-sm">
-                      {tx.orderNumber}
+                      <Link
+                        href={`/admin/orders?order=${tx.id}`}
+                        className="text-primary hover:underline"
+                      >
+                        {tx.orderNumber}
+                      </Link>
                     </TableCell>
                     <TableCell className="text-sm whitespace-nowrap">
                       {formatDate(tx.createdAt)}
@@ -555,22 +612,37 @@ function TransactionsTab() {
 
 /* ─── Failed Transfers Tab ─── */
 
+interface FailedTransferRow {
+  id: string;
+  orderNumber: string;
+  sellerPayout: number;
+  escrowStatus: string;
+  transferFailedAt: Date | string | null;
+  transferError: string | null;
+  seller: { id: string; name: string; businessName: string | null } | null;
+}
+
 function FailedTransfersTab() {
-  const { data: failedTransfers, isLoading } =
-    trpc.admin.getFailedTransfers.useQuery();
+  const failedTransfersQuery = trpc.admin.getFailedTransfers.useQuery();
   const utils = trpc.useUtils();
+  const [expandedErrors, setExpandedErrors] = useState<Record<string, boolean>>({});
+  const [confirmOrder, setConfirmOrder] = useState<FailedTransferRow | null>(null);
+  const [retryingOrderId, setRetryingOrderId] = useState<string | null>(null);
 
   const retryMutation = trpc.admin.retryTransfer.useMutation({
     onSuccess: () => {
-      toast.success("Transfer retry initiated");
-      utils.admin.getFailedTransfers.invalidate();
+      toast.success("Transfer retry queued");
+      void utils.admin.getFailedTransfers.invalidate();
+      setConfirmOrder(null);
+      setRetryingOrderId(null);
     },
     onError: (err) => {
       toast.error(getErrorMessage(err));
+      setRetryingOrderId(null);
     },
   });
 
-  if (isLoading) {
+  if (failedTransfersQuery.isLoading) {
     return (
       <div className="flex items-center justify-center py-12">
         <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
@@ -578,7 +650,22 @@ function FailedTransfersTab() {
     );
   }
 
-  if (!failedTransfers?.length) {
+  if (failedTransfersQuery.isError) {
+    return (
+      <div className="mt-4">
+        <QueryErrorState
+          title="Failed transfers unavailable"
+          description="We could not load failed seller payouts. Retry to inspect any blocked transfers."
+          onRetry={() => void failedTransfersQuery.refetch()}
+          isRetrying={failedTransfersQuery.isFetching}
+        />
+      </div>
+    );
+  }
+
+  const failedTransfers = (failedTransfersQuery.data ?? []) as FailedTransferRow[];
+
+  if (!failedTransfers.length) {
     return (
       <div className="text-center py-12 mt-4">
         <p className="text-muted-foreground">No failed transfers</p>
@@ -596,60 +683,150 @@ function FailedTransfersTab() {
           </CardTitle>
         </CardHeader>
         <CardContent>
-          <Table>
-            <TableHeader>
-              <TableRow>
-                <TableHead>Order #</TableHead>
-                <TableHead>Seller</TableHead>
-                <TableHead className="text-right">Net Payout</TableHead>
-                <TableHead>Failed At</TableHead>
-                <TableHead>Error</TableHead>
-                <TableHead>Action</TableHead>
-              </TableRow>
-            </TableHeader>
-            <TableBody>
-              {failedTransfers.map((order) => (
-                <TableRow key={order.id}>
-                  <TableCell className="font-mono text-sm">
-                    {order.orderNumber}
-                  </TableCell>
-                  <TableCell>
-                    {order.seller?.businessName || order.seller?.name || "—"}
-                  </TableCell>
-                  <TableCell className="text-right font-medium">
-                    {formatCurrency(Number(order.sellerPayout))}
-                  </TableCell>
-                  <TableCell className="text-sm">
-                    {order.transferFailedAt
-                      ? formatDate(order.transferFailedAt)
-                      : "—"}
-                  </TableCell>
-                  <TableCell className="text-sm text-destructive max-w-[300px] truncate">
-                    {order.transferError || "Unknown error"}
-                  </TableCell>
-                  <TableCell>
-                    <Button
-                      variant="outline"
-                      size="sm"
-                      disabled={retryMutation.isPending}
-                      onClick={() =>
-                        retryMutation.mutate({ orderId: order.id })
-                      }
-                    >
-                      {retryMutation.isPending ? (
-                        <Loader2 className="mr-1 h-3 w-3 animate-spin" />
-                      ) : (
-                        <RotateCcw className="mr-1 h-3 w-3" />
-                      )}
-                      Retry
-                    </Button>
-                  </TableCell>
+          <div className="overflow-x-auto">
+            <Table>
+              <TableHeader>
+                <TableRow>
+                  <TableHead>Order #</TableHead>
+                  <TableHead>Seller</TableHead>
+                  <TableHead className="text-right">Net Payout</TableHead>
+                  <TableHead>Failed At</TableHead>
+                  <TableHead>Error</TableHead>
+                  <TableHead>Action</TableHead>
                 </TableRow>
-              ))}
-            </TableBody>
-          </Table>
+              </TableHeader>
+              <TableBody>
+                {failedTransfers.map((order) => {
+                  const isExpanded = Boolean(expandedErrors[order.id]);
+                  const isRetrying = retryingOrderId === order.id;
+                  const errorText = order.transferError || "Unknown error";
+
+                  return (
+                    <TableRow key={order.id}>
+                      <TableCell className="font-mono text-sm">
+                        <Link
+                          href={`/admin/orders?order=${order.id}`}
+                          className="text-primary hover:underline"
+                        >
+                          {order.orderNumber}
+                        </Link>
+                      </TableCell>
+                      <TableCell>
+                        {order.seller?.businessName || order.seller?.name || "—"}
+                      </TableCell>
+                      <TableCell className="text-right font-medium">
+                        {formatCurrency(Number(order.sellerPayout))}
+                      </TableCell>
+                      <TableCell className="text-sm whitespace-nowrap">
+                        {order.transferFailedAt
+                          ? formatDate(order.transferFailedAt)
+                          : "—"}
+                      </TableCell>
+                      <TableCell className="text-sm text-destructive max-w-[360px]">
+                        <div className="space-y-1">
+                          <p
+                            className={
+                              isExpanded
+                                ? "whitespace-pre-wrap break-words"
+                                : "truncate"
+                            }
+                          >
+                            {errorText}
+                          </p>
+                          {errorText.length > 60 && (
+                            <Button
+                              type="button"
+                              variant="link"
+                              size="sm"
+                              className="h-auto p-0 text-xs"
+                              onClick={() =>
+                                setExpandedErrors((prev) => ({
+                                  ...prev,
+                                  [order.id]: !prev[order.id],
+                                }))
+                              }
+                            >
+                              {isExpanded ? (
+                                <>
+                                  <ChevronUp className="mr-1 h-3 w-3" />
+                                  Show less
+                                </>
+                              ) : (
+                                <>
+                                  <ChevronDown className="mr-1 h-3 w-3" />
+                                  Show full error
+                                </>
+                              )}
+                            </Button>
+                          )}
+                        </div>
+                      </TableCell>
+                      <TableCell>
+                        <Button
+                          variant="outline"
+                          size="sm"
+                          disabled={retryingOrderId !== null}
+                          onClick={() => setConfirmOrder(order)}
+                        >
+                          {isRetrying ? (
+                            <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                          ) : (
+                            <RotateCcw className="mr-1 h-3 w-3" />
+                          )}
+                          Retry
+                        </Button>
+                      </TableCell>
+                    </TableRow>
+                  );
+                })}
+              </TableBody>
+            </Table>
+          </div>
         </CardContent>
       </Card>
+
+      <AlertDialog
+        open={Boolean(confirmOrder)}
+        onOpenChange={(open) => !open && setConfirmOrder(null)}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Retry seller payout transfer?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Re-queue the Stripe Connect transfer of{" "}
+              <strong>
+                {confirmOrder
+                  ? formatCurrency(Number(confirmOrder.sellerPayout))
+                  : ""}
+              </strong>{" "}
+              for order <strong>{confirmOrder?.orderNumber}</strong> to{" "}
+              <strong>
+                {confirmOrder?.seller?.businessName ||
+                  confirmOrder?.seller?.name ||
+                  "the seller"}
+              </strong>
+              ? Confirm the underlying Connect account issue is resolved first.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel>Cancel</AlertDialogCancel>
+            <AlertDialogAction
+              disabled={retryMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                if (!confirmOrder) return;
+                setRetryingOrderId(confirmOrder.id);
+                retryMutation.mutate({ orderId: confirmOrder.id });
+              }}
+            >
+              {retryMutation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Queue Transfer Retry
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
     </div>
   );
 }

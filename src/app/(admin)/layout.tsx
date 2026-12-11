@@ -4,6 +4,7 @@ import { useEffect } from "react";
 import { useRouter } from "next/navigation";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { AdminSidebar } from "@/components/admin/admin-sidebar";
+import { ErrorBoundary } from "@/components/ui/error-boundary";
 import { Loader2 } from "lucide-react";
 
 export default function AdminLayout({
@@ -35,7 +36,9 @@ export default function AdminLayout({
   return (
     <div className="flex flex-1">
       <AdminSidebar />
-      <div className="min-w-0 flex-1 p-6 lg:p-8">{children}</div>
+      <div className="min-w-0 flex-1 p-6 lg:p-8">
+        <ErrorBoundary>{children}</ErrorBoundary>
+      </div>
     </div>
   );
 }

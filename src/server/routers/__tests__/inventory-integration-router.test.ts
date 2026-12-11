@@ -61,8 +61,14 @@ function createCallerContext(overrides: Record<string, unknown> = {}) {
     },
     supabase: {},
     clientIp: "127.0.0.1",
+    getAuthAssurance: vi.fn().mockResolvedValue({
+      currentLevel: "aal2",
+      nextLevel: "aal2",
+      lastFactorVerificationAt: new Date().toISOString(),
+      recentVerificationSatisfied: true,
+    }),
     ...overrides,
-  } as Parameters<typeof createCaller>[0];
+  } as unknown as Parameters<typeof createCaller>[0];
 }
 
 describe("inventoryIntegrationRouter source creation", () => {
@@ -137,5 +143,147 @@ describe("inventoryIntegrationRouter source creation", () => {
 
     expect(db.transaction).not.toHaveBeenCalled();
     expect(appendAuditEvent).not.toHaveBeenCalled();
+  });
+});
+
+describe("inventoryIntegrationRouter adminSetSourceStatus", () => {
+  const SOURCE_ID = "22222222-2222-4222-8222-222222222222";
+  const SELLER_ID = "11111111-1111-4111-8111-111111111111";
+  const ADMIN_ID = "99999999-9999-4999-8999-999999999999";
+
+  beforeEach(() => {
+    vi.clearAllMocks();
+  });
+
+  function createAdminContext(db: unknown) {
+    return createCallerContext({
+      db,
+      authUser: { id: "auth-admin-1" },
+      user: {
+        id: ADMIN_ID,
+        role: "admin" as const,
+        active: true,
+        verificationStatus: "verified",
+        businessName: "PlankMarket Ops",
+        name: "Admin Ops",
+        proStatus: "active",
+        proExpiresAt: null,
+      },
+    });
+  }
+
+  it("allows admins to pause an active seller feed and writes an audit event", async () => {
+    const selectFor = vi.fn().mockResolvedValue([
+      {
+        id: SOURCE_ID,
+        sellerId: SELLER_ID,
+        name: "Denver ERP",
+        status: "active",
+      },
+    ]);
+    const select = vi.fn(() => ({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({ for: selectFor })),
+      })),
+    }));
+    const returning = vi.fn().mockResolvedValue([
+      {
+        id: SOURCE_ID,
+        sellerId: SELLER_ID,
+        status: "paused",
+      },
+    ]);
+    const updateSet = vi.fn(() => ({
+      where: vi.fn(() => ({ returning })),
+    }));
+    const update = vi.fn(() => ({ set: updateSet }));
+    const tx = { select, update };
+    const db = {
+      transaction: vi.fn(
+        async (callback: (executor: typeof tx) => Promise<unknown>) =>
+          callback(tx),
+      ),
+    };
+
+    const caller = createCaller(createAdminContext(db));
+    const result = await caller.inventoryIntegration.adminSetSourceStatus({
+      sourceId: SOURCE_ID,
+      status: "paused",
+      reason: "Misbehaving ERP webhook retries",
+    });
+
+    expect(result).toEqual({
+      id: SOURCE_ID,
+      sellerId: SELLER_ID,
+      status: "paused",
+    });
+    expect(selectFor).toHaveBeenCalledWith("update");
+    expect(appendAuditEvent).toHaveBeenCalledWith(
+      tx,
+      expect.objectContaining({
+        actorType: "admin",
+        actorId: ADMIN_ID,
+        action: "inventory.admin_source_status_changed",
+        entityType: "inventory_source",
+        entityId: SOURCE_ID,
+        metadata: expect.objectContaining({
+          sellerId: SELLER_ID,
+          previousStatus: "active",
+          nextStatus: "paused",
+          reason: "Misbehaving ERP webhook retries",
+        }),
+      }),
+    );
+  });
+
+  it("rejects resuming a revoked source", async () => {
+    const select = vi.fn(() => ({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          for: vi.fn().mockResolvedValue([
+            {
+              id: SOURCE_ID,
+              sellerId: SELLER_ID,
+              name: "Revoked Feed",
+              status: "revoked",
+            },
+          ]),
+        })),
+      })),
+    }));
+    const db = {
+      transaction: vi.fn(
+        async (callback: (executor: { select: typeof select }) => Promise<unknown>) =>
+          callback({ select }),
+      ),
+    };
+
+    const caller = createCaller(createAdminContext(db));
+
+    await expect(
+      caller.inventoryIntegration.adminSetSourceStatus({
+        sourceId: SOURCE_ID,
+        status: "active",
+      }),
+    ).rejects.toMatchObject({
+      code: "CONFLICT",
+      message: "A revoked source cannot be resumed",
+    });
+    expect(appendAuditEvent).not.toHaveBeenCalled();
+  });
+
+  it("rejects non-admin callers with FORBIDDEN", async () => {
+    const db = { transaction: vi.fn() };
+    const caller = createCaller(createCallerContext({ db }));
+
+    await expect(
+      caller.inventoryIntegration.adminSetSourceStatus({
+        sourceId: SOURCE_ID,
+        status: "paused",
+      }),
+    ).rejects.toMatchObject({
+      code: "FORBIDDEN",
+    });
+    expect(db.transaction).not.toHaveBeenCalled();
   });
 });

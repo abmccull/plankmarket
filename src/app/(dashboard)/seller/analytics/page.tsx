@@ -425,15 +425,23 @@ function InventoryTab({ period }: { period: Period }) {
         </ChartCard>
 
         <ChartCard title="Top Listings by Views">
-          <BarChart
-            data={topViewed.slice(0, 10).map((l) => ({
-              name:
-                l.title.length > 25 ? l.title.slice(0, 25) + "..." : l.title,
-              value: l.viewsCount,
-            }))}
-            layout="horizontal"
-            height={Math.max(200, topViewed.length * 35)}
-          />
+          {(() => {
+            const topTen = topViewed.slice(0, 10);
+            return (
+              <BarChart
+                data={topTen.map((l) => ({
+                  id: l.id,
+                  name:
+                    l.title.length > 25
+                      ? l.title.slice(0, 25) + "..."
+                      : l.title,
+                  value: l.viewsCount,
+                }))}
+                layout="horizontal"
+                height={Math.max(200, topTen.length * 35)}
+              />
+            );
+          })()}
         </ChartCard>
       </div>
 

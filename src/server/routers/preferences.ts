@@ -5,8 +5,9 @@ import {
   strictSellerProcedure,
 } from "../trpc";
 import {
+  buyerPreferencesSchema,
   sellerCommercialDefaultsSchema,
-  upsertPreferencesSchema,
+  sellerPreferencesSchema,
   type SellerCommercialDefaults,
 } from "@/lib/validators/preferences";
 import { userPreferences } from "../db/schema/user-preferences";
@@ -258,11 +259,107 @@ const SELLER_CORE_FIELDS: Array<keyof typeof userPreferences.$inferSelect> = [
   "originZip",
   "shipCapable",
   "typicalMaterialTypes",
-  "minLotSqFt",
+  "avgLotSqFt",
   "preferredBuyerRadiusMiles",
   "pricingStyle",
   "leadTimeDaysMin",
 ];
+
+const nullableBuyerPreferencesSchema = z.object({
+  preferredZip: buyerPreferencesSchema.shape.preferredZip.unwrap().nullable().optional(),
+  preferredRadiusMiles: buyerPreferencesSchema.shape.preferredRadiusMiles.unwrap().nullable().optional(),
+  preferredMaterialTypes: buyerPreferencesSchema.shape.preferredMaterialTypes.unwrap().nullable().optional(),
+  preferredSpecies: buyerPreferencesSchema.shape.preferredSpecies.unwrap().nullable().optional(),
+  preferredUseCase: buyerPreferencesSchema.shape.preferredUseCase.unwrap().nullable().optional(),
+  minLotSizeSqFt: buyerPreferencesSchema.shape.minLotSizeSqFt.unwrap().nullable().optional(),
+  maxLotSizeSqFt: buyerPreferencesSchema.shape.maxLotSizeSqFt.unwrap().nullable().optional(),
+  priceMinPerSqFt: buyerPreferencesSchema.shape.priceMinPerSqFt.unwrap().nullable().optional(),
+  priceMaxPerSqFt: buyerPreferencesSchema.shape.priceMaxPerSqFt.unwrap().nullable().optional(),
+  preferredShippingMode: buyerPreferencesSchema.shape.preferredShippingMode.unwrap().nullable().optional(),
+  urgency: buyerPreferencesSchema.shape.urgency.unwrap().nullable().optional(),
+  preferredInstallTypes: buyerPreferencesSchema.shape.preferredInstallTypes.unwrap().nullable().optional(),
+  minThicknessMm: buyerPreferencesSchema.shape.minThicknessMm.unwrap().nullable().optional(),
+  minWearLayerMil: buyerPreferencesSchema.shape.minWearLayerMil.unwrap().nullable().optional(),
+  preferredCertifications: buyerPreferencesSchema.shape.preferredCertifications.unwrap().nullable().optional(),
+  waterproofRequired: buyerPreferencesSchema.shape.waterproofRequired.unwrap().nullable().optional(),
+});
+
+const nullableSellerPreferencesSchema = z.object({
+  originZip: sellerPreferencesSchema.shape.originZip.unwrap().nullable().optional(),
+  shipCapable: sellerPreferencesSchema.shape.shipCapable.unwrap().nullable().optional(),
+  leadTimeDaysMin: sellerPreferencesSchema.shape.leadTimeDaysMin.unwrap().nullable().optional(),
+  leadTimeDaysMax: sellerPreferencesSchema.shape.leadTimeDaysMax.unwrap().nullable().optional(),
+  typicalMaterialTypes: sellerPreferencesSchema.shape.typicalMaterialTypes.unwrap().nullable().optional(),
+  minLotSqFt: sellerPreferencesSchema.shape.minLotSqFt.unwrap().nullable().optional(),
+  avgLotSqFt: sellerPreferencesSchema.shape.avgLotSqFt.unwrap().nullable().optional(),
+  canSplitLots: sellerPreferencesSchema.shape.canSplitLots.unwrap().nullable().optional(),
+  preferredBuyerRadiusMiles: sellerPreferencesSchema.shape.preferredBuyerRadiusMiles.unwrap().nullable().optional(),
+  pricingStyle: sellerPreferencesSchema.shape.pricingStyle.unwrap().nullable().optional(),
+  palletizationCapable: sellerPreferencesSchema.shape.palletizationCapable.unwrap().nullable().optional(),
+  inventorySource: sellerPreferencesSchema.shape.inventorySource.unwrap().nullable().optional(),
+  partialQuantityMarkupPercent: sellerPreferencesSchema.shape.partialQuantityMarkupPercent,
+  automaticMarkdownEnabled: sellerPreferencesSchema.shape.automaticMarkdownEnabled,
+  automaticMarkdownFloorPercent: sellerPreferencesSchema.shape.automaticMarkdownFloorPercent,
+  automaticMarkdownIntervalDays: sellerPreferencesSchema.shape.automaticMarkdownIntervalDays,
+  defaultAllowOffers: sellerPreferencesSchema.shape.defaultAllowOffers,
+  allowSampleRequests: sellerPreferencesSchema.shape.allowSampleRequests,
+  sellingTerritoryMode: sellerPreferencesSchema.shape.sellingTerritoryMode,
+  allowedDestinationStates: sellerPreferencesSchema.shape.allowedDestinationStates.unwrap().nullable().optional(),
+  freightPaymentMode: sellerPreferencesSchema.shape.freightPaymentMode,
+  sellerFreightStates: sellerPreferencesSchema.shape.sellerFreightStates.unwrap().nullable().optional(),
+  freightDropCharge: sellerPreferencesSchema.shape.freightDropCharge,
+  taxRegisteredStates: sellerPreferencesSchema.shape.taxRegisteredStates.unwrap().nullable().optional(),
+});
+
+const upsertPreferencesWithClearingSchema = z
+  .discriminatedUnion("role", [
+    z
+      .object({
+        role: z.literal("buyer"),
+        analyticsTrackingEnabled: z.boolean().nullable().optional(),
+      })
+      .merge(nullableBuyerPreferencesSchema),
+    z
+      .object({
+        role: z.literal("seller"),
+        analyticsTrackingEnabled: z.boolean().nullable().optional(),
+      })
+      .merge(nullableSellerPreferencesSchema),
+  ])
+  .superRefine((data, ctx) => {
+    if (data.role !== "seller") return;
+
+    if (
+      data.automaticMarkdownEnabled &&
+      data.automaticMarkdownFloorPercent == null
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["automaticMarkdownFloorPercent"],
+        message: "Enter a lowest price for automatic markdown",
+      });
+    }
+    if (
+      data.automaticMarkdownEnabled &&
+      data.automaticMarkdownIntervalDays == null
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["automaticMarkdownIntervalDays"],
+        message: "Enter a markdown interval",
+      });
+    }
+    if (
+      data.sellingTerritoryMode === "allowed_states" &&
+      (data.allowedDestinationStates?.length ?? 0) === 0
+    ) {
+      ctx.addIssue({
+        code: "custom",
+        path: ["allowedDestinationStates"],
+        message: "Select at least one allowed destination state",
+      });
+    }
+  });
 
 /**
  * Returns a list of fields that are filled (non-null, non-empty) from a preferences record.
@@ -327,7 +424,7 @@ export const preferencesRouter = createTRPCRouter({
    * actual profile role — input role must match. Uses onConflictDoUpdate on userId.
    */
   upsert: protectedProcedure
-    .input(upsertPreferencesSchema)
+    .input(upsertPreferencesWithClearingSchema)
     .mutation(async ({ ctx, input }) => {
       const userRole = ctx.user.role;
 
@@ -342,12 +439,16 @@ export const preferencesRouter = createTRPCRouter({
 
       const now = new Date();
 
-      // Build the upsert payload from input, spreading role-specific fields.
-      // Explicitly clear dependent seller fields when their parent option is
-      // disabled so saved defaults can never retain a contradictory hidden
-      // state from an earlier form submission.
+      // Build the upsert payload from input, preserving explicit null, false,
+      // and [] values so cleared fields overwrite previous database values
+      // instead of being skipped by Drizzle's undefined omission.
       const { role, ...inputRoleFields } = input;
-      const roleFields: Record<string, unknown> = { ...inputRoleFields };
+      const roleFields: Record<string, unknown> = {};
+      for (const [key, value] of Object.entries(inputRoleFields)) {
+        if (value !== undefined) {
+          roleFields[key] = value;
+        }
+      }
       if (role === "seller") {
         if (roleFields.canSplitLots === false) {
           roleFields.partialQuantityMarkupPercent = null;

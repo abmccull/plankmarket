@@ -32,7 +32,7 @@ export const auditEvents = pgTable(
     id: uuid("id").primaryKey().defaultRandom(),
     actorType: auditActorTypeEnum("actor_type").notNull(),
     actorId: uuid("actor_id").references(() => users.id, {
-      onDelete: "set null",
+      onDelete: "restrict",
     }),
     action: varchar("action", { length: 120 }).notNull(),
     entityType: varchar("entity_type", { length: 80 }).notNull(),

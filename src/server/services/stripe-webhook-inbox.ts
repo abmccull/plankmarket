@@ -3,6 +3,19 @@ import { and, eq, isNull, lt, or, sql } from "drizzle-orm";
 import { db } from "@/server/db";
 import { stripeWebhookEvents } from "@/server/db/schema";
 import { STRIPE_WEBHOOK_PROCESSING_LEASE_MS } from "./stripe-webhook-policy";
+import { openReconciliationCase } from "./reconciliation-cases";
+
+export const MAX_WEBHOOK_ATTEMPTS = 12;
+const WEBHOOK_BASE_RETRY_DELAY_MS = 30_000;
+const WEBHOOK_MAX_RETRY_DELAY_MS = 60 * 60 * 1_000;
+
+export function calculateWebhookRetryDelayMs(attemptCount: number): number {
+  const exponent = Math.max(0, attemptCount - 1);
+  return Math.min(
+    WEBHOOK_MAX_RETRY_DELAY_MS,
+    WEBHOOK_BASE_RETRY_DELAY_MS * 2 ** exponent,
+  );
+}
 
 export type StripeWebhookClaim =
   | { state: "claimed"; event: Stripe.Event; startedAt: Date }
@@ -33,6 +46,8 @@ export async function receiveStripeWebhookEvent(event: Stripe.Event): Promise<{
       processingStartedAt: null,
       completedAt: null,
       lastError: null,
+      nextRetryAt: null,
+      deadLetteredAt: null,
     })
     .onConflictDoNothing()
     .returning({ id: stripeWebhookEvents.id });
@@ -43,6 +58,7 @@ export async function receiveStripeWebhookEvent(event: Stripe.Event): Promise<{
     columns: { status: true },
   });
   if (existing?.status === "completed") return { completed: true };
+  if (existing?.status === "dead_letter") return { completed: false };
 
   await db
     .update(stripeWebhookEvents)
@@ -55,6 +71,7 @@ export async function receiveStripeWebhookEvent(event: Stripe.Event): Promise<{
       processingStartedAt: null,
       completedAt: null,
       lastError: null,
+      nextRetryAt: null,
     })
     .where(
       and(
@@ -88,6 +105,7 @@ export async function claimStripeWebhookEvent(
     .where(
       and(
         eq(stripeWebhookEvents.id, eventId),
+        lt(stripeWebhookEvents.attemptCount, MAX_WEBHOOK_ATTEMPTS),
         or(
           eq(stripeWebhookEvents.status, "pending"),
           eq(stripeWebhookEvents.status, "failed"),
@@ -132,6 +150,8 @@ export async function completeStripeWebhookEvent(
       completedAt: new Date(),
       processingStartedAt: null,
       lastError: null,
+      nextRetryAt: null,
+      deadLetteredAt: null,
     })
     .where(
       and(
@@ -148,18 +168,20 @@ export async function failStripeWebhookEvent(
   eventId: string,
   startedAt: Date,
   error: unknown,
-): Promise<void> {
-  await db
-    .update(stripeWebhookEvents)
-    .set({
-      status: "failed",
-      processingStartedAt: null,
-      completedAt: null,
-      lastError:
-        error instanceof Error
-          ? `${error.name}: ${error.message}`.slice(0, 1_000)
-          : "UnknownError",
+): Promise<{ status: "failed" | "dead_letter"; attemptCount: number } | null> {
+  const now = new Date();
+  const errorMessage =
+    error instanceof Error
+      ? `${error.name}: ${error.message}`.slice(0, 1_000)
+      : "UnknownError";
+
+  const [current] = await db
+    .select({
+      id: stripeWebhookEvents.id,
+      eventType: stripeWebhookEvents.eventType,
+      attemptCount: stripeWebhookEvents.attemptCount,
     })
+    .from(stripeWebhookEvents)
     .where(
       and(
         eq(stripeWebhookEvents.id, eventId),
@@ -167,4 +189,56 @@ export async function failStripeWebhookEvent(
         eq(stripeWebhookEvents.processingStartedAt, startedAt),
       ),
     );
+  if (!current) return null;
+
+  const shouldDeadLetter = current.attemptCount >= MAX_WEBHOOK_ATTEMPTS;
+  const nextRetryAt = shouldDeadLetter
+    ? null
+    : new Date(now.getTime() + calculateWebhookRetryDelayMs(current.attemptCount));
+  const nextStatus = shouldDeadLetter ? "dead_letter" : "failed";
+
+  const [updated] = await db
+    .update(stripeWebhookEvents)
+    .set({
+      status: nextStatus,
+      processingStartedAt: null,
+      completedAt: null,
+      lastError: errorMessage,
+      nextRetryAt,
+      deadLetteredAt: shouldDeadLetter ? now : null,
+    })
+    .where(
+      and(
+        eq(stripeWebhookEvents.id, eventId),
+        eq(stripeWebhookEvents.status, "processing"),
+        eq(stripeWebhookEvents.processingStartedAt, startedAt),
+      ),
+    )
+    .returning({
+      id: stripeWebhookEvents.id,
+      eventType: stripeWebhookEvents.eventType,
+      attemptCount: stripeWebhookEvents.attemptCount,
+    });
+
+  if (!updated) return null;
+
+  if (shouldDeadLetter) {
+    await openReconciliationCase(db, {
+      caseKey: `stripe-webhook-dead-letter:${updated.id}`,
+      type: "webhook_failure",
+      source: "stripe",
+      severity: "critical",
+      title: `Stripe webhook dead-lettered (${updated.eventType})`,
+      summary: `Stripe webhook ${updated.id} (${updated.eventType}) failed after ${updated.attemptCount} attempts and was moved to dead_letter: ${errorMessage}`,
+      externalReference: updated.id,
+      details: {
+        eventId: updated.id,
+        eventType: updated.eventType,
+        attemptCount: updated.attemptCount,
+        lastError: errorMessage,
+      },
+    });
+  }
+
+  return { status: nextStatus, attemptCount: updated.attemptCount };
 }

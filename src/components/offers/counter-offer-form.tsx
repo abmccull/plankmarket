@@ -26,6 +26,7 @@ type CounterOfferFormValues = z.infer<typeof counterOfferFormSchema>;
 
 interface CounterOfferFormProps {
   currentPricePerSqFt: number;
+  askPricePerSqFt?: number;
   quantitySqFt: number;
   onSubmit: (data: { pricePerSqFt: number; message?: string }) => Promise<void>;
   onCancel: () => void;
@@ -34,6 +35,7 @@ interface CounterOfferFormProps {
 
 export function CounterOfferForm({
   currentPricePerSqFt,
+  askPricePerSqFt,
   quantitySqFt,
   onSubmit,
   onCancel,
@@ -58,10 +60,20 @@ export function CounterOfferForm({
 
   const handlePriceChange = (value: string) => {
     setCounterPrice(value);
-    setValue("pricePerSqFt", parseFloat(value) || 0);
+    const parsed = parseFloat(value);
+    setValue("pricePerSqFt", Number.isFinite(parsed) ? parsed : 0, {
+      shouldValidate: true,
+      shouldDirty: true,
+    });
   };
 
-  const calculatedTotal = parseFloat(counterPrice) * quantitySqFt || 0;
+  const parsedCounter = parseFloat(counterPrice);
+  const calculatedTotal =
+    Number.isFinite(parsedCounter) ? parsedCounter * quantitySqFt : 0;
+  const pctOfAsk =
+    askPricePerSqFt && askPricePerSqFt > 0 && Number.isFinite(parsedCounter)
+      ? Math.round((parsedCounter / askPricePerSqFt) * 100)
+      : null;
 
   const onSubmitForm = async (data: CounterOfferFormValues) => {
     await onSubmit({
@@ -73,7 +85,15 @@ export function CounterOfferForm({
   return (
     <form onSubmit={handleSubmit(onSubmitForm)} className="space-y-4">
       {/* Price comparison */}
-      <div className="rounded-lg border bg-muted/30 p-4 space-y-2 text-sm">
+      <div className="space-y-2 rounded-lg border bg-muted/30 p-4 text-sm">
+        {askPricePerSqFt !== undefined && (
+          <div className="flex justify-between">
+            <span className="text-muted-foreground">Listing ask price</span>
+            <span className="font-medium tabular-nums">
+              {formatCurrency(askPricePerSqFt)}/sq ft
+            </span>
+          </div>
+        )}
         <div className="flex justify-between">
           <span className="text-muted-foreground">Current offer</span>
           <span className="font-medium tabular-nums">
@@ -83,11 +103,17 @@ export function CounterOfferForm({
         <div className="flex justify-between text-base font-semibold">
           <span>Your counter</span>
           <span className="tabular-nums">
-            {counterPrice && !isNaN(parseFloat(counterPrice))
-              ? `${formatCurrency(parseFloat(counterPrice))}/sq ft`
+            {counterPrice && Number.isFinite(parsedCounter)
+              ? `${formatCurrency(parsedCounter)}/sq ft`
               : "—"}
           </span>
         </div>
+        {pctOfAsk !== null && (
+          <div className="flex justify-between text-xs text-muted-foreground">
+            <span>vs. asking price</span>
+            <span className="tabular-nums">{pctOfAsk}% of ask</span>
+          </div>
+        )}
       </div>
 
       {/* Price input */}
@@ -102,7 +128,6 @@ export function CounterOfferForm({
           min="0.01"
           max="1000"
           placeholder="0.00"
-          {...register("pricePerSqFt", { valueAsNumber: true })}
           value={counterPrice}
           onChange={(e) => handlePriceChange(e.target.value)}
           aria-invalid={!!errors.pricePerSqFt}

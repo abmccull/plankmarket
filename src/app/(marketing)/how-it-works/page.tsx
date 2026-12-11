@@ -41,8 +41,8 @@ export default function HowItWorksPage() {
     <>
       {/* Hero Section */}
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
 
         <div className="container mx-auto px-4 relative z-10">
           <div className="mx-auto max-w-3xl text-center">
@@ -266,19 +266,19 @@ export default function HowItWorksPage() {
           <div className="max-w-3xl mx-auto space-y-4">
             {[
               {
-                question: "Who arranges freight?",
+                question: "Who arranges and pays for freight?",
                 answer:
-                  "PlankMarket provides an integrated displayed freight charge at checkout. Buyers enter their delivery address and select a carrier rate, and the seller coordinates pickup from their warehouse.",
+                  "PlankMarket provides integrated LTL carrier quotes at checkout. Buyers enter their delivery address and select a carrier rate, and the seller coordinates pickup from their warehouse. Depending on the listing terms, freight is either buyer-paid at checkout or offset by a seller-funded shipping credit or free-shipping offer.",
               },
               {
                 question: "When is shipping quoted?",
                 answer:
-                  "Freight quotes are generated at checkout based on the buyer's delivery address, pallet weight, and dimensions. The displayed shipping charge is shown before payment, added separately from the inventory subtotal, and may include carrier charges plus PlankMarket shipping service margin.",
+                  "Freight quotes are generated at checkout based on the buyer's delivery address, pallet weight, and dimensions. The displayed shipping charge is shown before payment, added separately from the inventory subtotal, and may include carrier charges plus PlankMarket shipping service margin (unless covered by seller-funded freight terms on the listing).",
               },
               {
                 question: "Can the seller arrange their own freight?",
                 answer:
-                  "Checkout uses PlankMarket's integrated carrier quotes. After payment, the seller coordinates the scheduled warehouse pickup through the order workflow.",
+                  "Checkout uses PlankMarket's integrated carrier quotes so pickup and delivery milestones stay tracked on the order. Sellers can offer seller-funded shipping or a shipping credit on eligible listings, and after payment the seller coordinates scheduled warehouse pickup through the order workflow.",
               },
             ].map((item) => (
               <Card key={item.question} className="card-hover-lift">
@@ -296,7 +296,7 @@ export default function HowItWorksPage() {
       <section className="py-20">
         <div className="container mx-auto px-4">
           <div className="rounded-3xl bg-gradient-to-br from-primary to-secondary p-12 text-white relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-64 h-64 bg-accent/20 rounded-full blur-3xl" />
+            <div aria-hidden="true" className="absolute top-0 right-0 w-64 h-64 bg-accent/20 rounded-full blur-3xl" />
             <div className="text-center relative z-10">
               <h2 className="font-display text-3xl mb-4">
                 Ready to Get Started?
@@ -305,23 +305,19 @@ export default function HowItWorksPage() {
                 Whether you are looking to source surplus flooring or clear out excess inventory, PlankMarket makes it easy.
               </p>
               <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-                <Link href="/register?role=buyer">
-                  <Button
-                    size="xl"
-                    variant="gold"
-                  >
-                    Start Buying <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/register?role=seller">
-                  <Button
-                    size="xl"
-                    variant="secondary"
-                    className="border-2 border-white/70 text-white bg-white/10 hover:bg-white/20"
-                  >
-                    Start Selling
-                  </Button>
-                </Link>
+                <Button asChild size="xl" variant="gold">
+                  <Link href="/register?role=buyer">
+                    Start Buying <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="xl"
+                  variant="secondary"
+                  className="border-2 border-white/70 text-white bg-white/10 hover:bg-white/20"
+                >
+                  <Link href="/register?role=seller">Start Selling</Link>
+                </Button>
               </div>
             </div>
           </div>

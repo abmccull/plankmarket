@@ -96,7 +96,7 @@ describe("PostHogAnalyticsProvider", () => {
       name: "Help improve PlankMarket",
     });
     expect(consentRegion).toBeInTheDocument();
-    expect(consentRegion).not.toHaveClass("fixed");
+    expect(consentRegion).toHaveClass("fixed", "bottom-4");
     expect(
       consentRegion.compareDocumentPosition(screen.getByText("child")) &
         Node.DOCUMENT_POSITION_FOLLOWING,

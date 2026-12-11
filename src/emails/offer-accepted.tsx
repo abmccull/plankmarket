@@ -12,6 +12,31 @@ interface OfferAcceptedEmailProps {
   expiresAt: string;
 }
 
+const ISO_TIMESTAMP_PATTERN =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+export function formatOfferExpiry(expiresAt: string): string {
+  const trimmed = expiresAt.trim();
+  if (!trimmed || !ISO_TIMESTAMP_PATTERN.test(trimmed)) {
+    return trimmed;
+  }
+
+  const parsed = new Date(trimmed);
+  if (Number.isNaN(parsed.getTime())) {
+    return trimmed;
+  }
+
+  return new Intl.DateTimeFormat("en-US", {
+    month: "long",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+    timeZone: "America/Chicago",
+    timeZoneName: "short",
+  }).format(parsed);
+}
+
 export default function OfferAcceptedEmail({
   buyerName = "there",
   listingTitle = "Premium White Oak Hardwood",
@@ -21,6 +46,8 @@ export default function OfferAcceptedEmail({
   checkoutUrl = "https://plankmarket.com/listings/123/checkout?offerId=456",
   expiresAt = "March 1, 2026 at 3:00 PM EST",
 }: OfferAcceptedEmailProps) {
+  const formattedExpiresAt = formatOfferExpiry(expiresAt);
+
   return (
     <EmailLayout previewText="Your offer has been accepted!">
       <Text style={heading}>Your Offer Has Been Accepted!</Text>
@@ -41,8 +68,8 @@ export default function OfferAcceptedEmail({
 
       <Section style={urgencyBox}>
         <Text style={urgencyText}>
-          Complete your purchase by <strong>{expiresAt}</strong>. Your accepted
-          offer expires in 48 hours.
+          Complete your purchase by <strong>{formattedExpiresAt}</strong>. Your
+          accepted offer expires in 48 hours.
         </Text>
       </Section>
 
