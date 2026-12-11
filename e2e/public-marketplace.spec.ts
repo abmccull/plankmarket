@@ -53,6 +53,7 @@ async function expectNoBlockingAccessibilityViolations(page: Page) {
 
 for (const route of publicRoutes) {
   test(`${route.path} is public, rendered, and accessible`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
     const response = await page.goto(route.path, {
       waitUntil: "domcontentloaded",
     });
