@@ -19,7 +19,7 @@ import * as dotenv from "dotenv";
 dotenv.config({ path: ".env.local" });
 
 import { drizzle } from "drizzle-orm/postgres-js";
-import { eq } from "drizzle-orm";
+import { eq, sql } from "drizzle-orm";
 import postgres from "postgres";
 import {
   createClient,
@@ -34,6 +34,7 @@ import {
   listings,
   media,
   orders,
+  checkoutAbandonments,
   reviews,
   watchlist,
   notifications,
@@ -43,9 +44,39 @@ import {
   conversations,
   messages,
   disputes,
+  disputeEvidence,
   disputeMessages,
+  reconciliationCases,
+  reconciliationCaseEvents,
+  shipments,
   feedback,
   listingPromotions,
+  promotionCredits,
+  inventoryReconciliations,
+  inventorySourceItems,
+  inventoryIngestBatches,
+  inventorySources,
+  buyerRequests,
+  buyerRequestResponses,
+  sampleRequests,
+  warehouses,
+  contentViolations,
+  emailDeliveries,
+  emailRecipientSuppressions,
+  resendWebhookEvents,
+  stripeWebhookEvents,
+  verificationDocuments,
+  verificationDrafts,
+  importRequests,
+  listingDraftsAi,
+  agentActions,
+  agentConfigs,
+  userPreferences,
+  shippingAddresses,
+  sellerBuyerTags,
+  sellerBuyerNotes,
+  followups,
+  platformSettings,
 } from "@/server/db/schema";
 
 // ---------------------------------------------------------------------------
@@ -945,20 +976,93 @@ async function seed() {
   // -----------------------------------------------------------------------
   console.log("Clearing existing data...");
 
+  // Clear nullable circular reference between offers and orders before wiping
+  try {
+    await db.update(offers).set({ orderId: null });
+  } catch (error) {
+    if ((error as { code?: string }).code !== "42P01") {
+      throw error;
+    }
+  }
+
   // Some tables may not be migrated yet — skip gracefully
-  const tables = [
-    messages, conversations, offerEvents,
-    disputeMessages, disputes, feedback, savedSearches,
-    notifications, watchlist, reviews, listingPromotions,
-    offers, orders, media, listings, users,
+  const tablesBeforeAppendOnly = [
+    reconciliationCaseEvents,
+    reconciliationCases,
+    disputeEvidence,
+    disputeMessages,
+    disputes,
+    shipments,
+    followups,
+    sellerBuyerTags,
+    sellerBuyerNotes,
+    messages,
+    conversations,
+    offerEvents,
+    reviews,
+    checkoutAbandonments,
+    orders,
+    offers,
+    inventoryReconciliations,
+    inventorySourceItems,
+    inventoryIngestBatches,
+    inventorySources,
+    sampleRequests,
+    buyerRequestResponses,
+    media,
+    buyerRequests,
+    listingDraftsAi,
+    listingPromotions,
+    promotionCredits,
+    watchlist,
+    savedSearches,
+    notifications,
+    feedback,
+    contentViolations,
+    agentActions,
+    agentConfigs,
+    emailDeliveries,
+    emailRecipientSuppressions,
+    resendWebhookEvents,
+    stripeWebhookEvents,
+    importRequests,
+    verificationDocuments,
+    verificationDrafts,
+    userPreferences,
+    shippingAddresses,
+    listings,
+    warehouses,
+    platformSettings,
   ];
-  for (const table of tables) {
+  for (const table of tablesBeforeAppendOnly) {
     try {
       await db.delete(table);
     } catch (error) {
       if ((error as { code?: string }).code !== "42P01") {
         throw error;
       }
+    }
+  }
+
+  // Append-only tables enforce BEFORE DELETE triggers; TRUNCATE clears disposable local dev rows cleanly.
+  for (const truncateStatement of [
+    sql`TRUNCATE TABLE "inventory_adjustments"`,
+    sql`TRUNCATE TABLE "audit_events"`,
+  ]) {
+    try {
+      await db.execute(truncateStatement);
+    } catch (error) {
+      if ((error as { code?: string }).code !== "42P01") {
+        throw error;
+      }
+    }
+  }
+
+  try {
+    await db.delete(users);
+  } catch (error) {
+    if ((error as { code?: string }).code !== "42P01") {
+      throw error;
     }
   }
 
@@ -993,6 +1097,7 @@ async function seed() {
         email_confirm: true,
         app_metadata: {
           seededBy: SEED_AUTH_MARKER,
+          role: u.role,
         },
       });
 

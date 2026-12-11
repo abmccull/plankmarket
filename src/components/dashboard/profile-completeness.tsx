@@ -15,7 +15,7 @@ const PROFILE_FIELDS: ProfileField[] = [
   { label: "Name", getValue: (user) => user.name },
   { label: "Email", getValue: (user) => user.email },
   { label: "Business name", getValue: (user) => user.businessName },
-  { label: "Avatar", getValue: (user) => user.avatarUrl },
+  { label: "ZIP code", getValue: (user) => user.zipCode },
 ];
 
 function calculateCompleteness(

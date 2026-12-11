@@ -26,7 +26,6 @@ import {
   requireShippingBookingSnapshotForOrder,
 } from "@/server/services/shipping-workflow";
 import { cancelUncapturedOrderPayment } from "@/server/services/payment-intent-cancellation";
-import { canApplyPaymentIntentSucceeded } from "@/server/services/order-transitions";
 import { isStripeChargeRefunded } from "@/server/services/stripe-charge-state";
 import { releaseReservedInventory } from "@/server/services/inventory-reservation";
 import { inngest } from "@/lib/inngest/client";
@@ -100,6 +99,8 @@ export const paymentRouter = createTRPCRouter({
             taxCalculationEvidence: orders.taxCalculationEvidence,
             sellerStripeAccountId: users.stripeAccountId,
             sellerStripeOnboardingComplete: users.stripeOnboardingComplete,
+            sellerActive: users.active,
+            sellerVerificationStatus: users.verificationStatus,
           })
           .from(orders)
           .innerJoin(users, eq(users.id, orders.sellerId))
@@ -138,6 +139,7 @@ export const paymentRouter = createTRPCRouter({
 
         if (
           order.paymentStatus === "succeeded" ||
+          order.paymentStatus === "paid" ||
           order.paymentStatus === "refunded" ||
           order.paymentStatus === "partially_refunded"
         ) {
@@ -147,9 +149,31 @@ export const paymentRouter = createTRPCRouter({
           });
         }
 
+        if (order.paymentStatus === "processing") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "Payment is already processing for this order. Please wait for confirmation.",
+          });
+        }
+
+        if (
+          order.paymentStatus === "refund_pending" ||
+          order.paymentStatus === "reconciliation_required"
+        ) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "This order has a pending payment reconciliation or refund and cannot be paid.",
+          });
+        }
+
         if (
           !order.sellerStripeAccountId ||
-          !order.sellerStripeOnboardingComplete
+          !order.sellerStripeOnboardingComplete ||
+          order.sellerActive === false ||
+          (order.sellerVerificationStatus !== undefined &&
+            order.sellerVerificationStatus !== "verified")
         ) {
           throw new TRPCError({
             code: "BAD_REQUEST",
@@ -178,6 +202,7 @@ export const paymentRouter = createTRPCRouter({
           if (!(error instanceof ShippingBookingReviewError)) throw error;
           return {
             kind: "requote" as const,
+            reason: "shipping_quote_expired" as const,
             orderId: order.id,
             paymentIntentId: order.stripePaymentIntentId,
             expectedAmountCents: Math.round(Number(order.totalPrice) * 100),
@@ -189,6 +214,20 @@ export const paymentRouter = createTRPCRouter({
           taxCalculationId = requirePaymentIntentTaxCalculation(order);
         } catch (error) {
           if (!(error instanceof TaxReadinessError)) throw error;
+          const taxCalculationExpired = Boolean(
+            order.taxCalculationEvidence?.calculationExpiresAt &&
+              new Date(order.taxCalculationEvidence.calculationExpiresAt) <=
+                new Date(),
+          );
+          if (taxCalculationExpired) {
+            return {
+              kind: "requote" as const,
+              reason: "tax_expired" as const,
+              orderId: order.id,
+              paymentIntentId: order.stripePaymentIntentId,
+              expectedAmountCents: Math.round(Number(order.totalPrice) * 100),
+            };
+          }
           throw new TRPCError({
             code: "PRECONDITION_FAILED",
             message: error.message,
@@ -247,6 +286,15 @@ export const paymentRouter = createTRPCRouter({
           expectedAmountCents: preparation.expectedAmountCents,
         });
 
+        const cancelNote =
+          preparation.reason === "tax_expired"
+            ? "Cancelled automatically: tax calculation expired before payment"
+            : "Cancelled automatically: shipping quote requires a fresh checkout";
+        const releaseReason =
+          preparation.reason === "tax_expired"
+            ? "tax_calculation_expired"
+            : "shipping_quote_requires_fresh_checkout";
+
         await ctx.db.transaction(async (tx) => {
           const [current] = await tx
             .select({
@@ -278,15 +326,14 @@ export const paymentRouter = createTRPCRouter({
               paymentIntentClaimedAt: null,
               cancelledAt: new Date(),
               updatedAt: new Date(),
-              notes:
-                "Cancelled automatically: shipping quote requires a fresh checkout",
+              notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${cancelNote})`,
             })
             .where(
               and(
                 eq(orders.id, preparation.orderId),
                 eq(orders.status, "pending"),
                 isNull(orders.inventoryReleasedAt),
-                sql`${orders.paymentStatus} NOT IN ('succeeded', 'refunded', 'partially_refunded')`,
+                sql`${orders.paymentStatus} NOT IN ('succeeded', 'paid', 'processing', 'refund_pending', 'reconciliation_required', 'refunded', 'partially_refunded')`,
               ),
             )
             .returning({ id: orders.id });
@@ -294,20 +341,24 @@ export const paymentRouter = createTRPCRouter({
             throw new TRPCError({
               code: "CONFLICT",
               message:
-                "The order changed while its expired shipping quote was being cancelled. Refresh the order before continuing.",
+                preparation.reason === "tax_expired"
+                  ? "The order changed while its expired tax calculation was being cancelled. Refresh the order before continuing."
+                  : "The order changed while its expired shipping quote was being cancelled. Refresh the order before continuing.",
             });
           }
           await releaseReservedInventory({
             db: tx,
             orderId: preparation.orderId,
-            reason: "shipping_quote_requires_fresh_checkout",
+            reason: releaseReason,
           });
         });
 
         throw new TRPCError({
           code: "BAD_REQUEST",
           message:
-            "This shipping quote can no longer be safely booked. The old order was cancelled and its inventory was released; please start checkout again with a fresh shipping option.",
+            preparation.reason === "tax_expired"
+              ? "The tax calculation for this order expired before payment. The pending order was cancelled and its inventory was released; please start checkout again."
+              : "This shipping quote can no longer be safely booked. The old order was cancelled and its inventory was released; please start checkout again with a fresh shipping option.",
         });
       }
 
@@ -316,13 +367,13 @@ export const paymentRouter = createTRPCRouter({
         "requires_payment_method",
         "requires_confirmation",
         "requires_action",
-        "processing",
       ]);
 
       let result:
         | {
             clientSecret: string;
             paymentIntentId: string;
+            alreadyPaid: boolean;
             checkoutEvent: typeof preparation.checkoutEvent;
           }
         | undefined;
@@ -386,6 +437,29 @@ export const paymentRouter = createTRPCRouter({
             message: "Stored payment intent does not match this order",
           });
         }
+        if (paymentIntent.status === "processing") {
+          await ctx.db
+            .update(orders)
+            .set({
+              stripePaymentIntentId: paymentIntent.id,
+              paymentStatus: "processing",
+              paymentIntentClaimToken: null,
+              paymentIntentClaimedAt: null,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(orders.id, order.id),
+                eq(orders.status, "pending"),
+                sql`${orders.paymentStatus} IN ('pending', 'failed')`,
+              ),
+            );
+          throw new TRPCError({
+            code: "CONFLICT",
+            message:
+              "Payment is already processing for this order. Please wait for confirmation.",
+          });
+        }
         if (paymentIntent.status === "succeeded") {
           const livePaymentIntent = await stripe.paymentIntents.retrieve(
             paymentIntent.id,
@@ -397,37 +471,27 @@ export const paymentRouter = createTRPCRouter({
               message: "This payment was refunded and cannot be reused.",
             });
           }
-          if (
-            canApplyPaymentIntentSucceeded({
-              orderStatus: order.status,
-              paymentStatus: order.paymentStatus,
-              storedPaymentIntentId: order.stripePaymentIntentId,
-              eventPaymentIntentId: paymentIntent.id,
-              inventoryReleasedAt: order.inventoryReleasedAt,
+          // Release the preparation claim without mutating orders.status directly;
+          // verified settlement (including Stripe Tax commit + order/paid dispatch)
+          // is owned exclusively by the Stripe payment_intent.succeeded webhook.
+          await ctx.db
+            .update(orders)
+            .set({
+              stripePaymentIntentId: paymentIntent.id,
+              paymentIntentClaimToken: null,
+              paymentIntentClaimedAt: null,
+              updatedAt: new Date(),
             })
-          ) {
-            await ctx.db
-              .update(orders)
-              .set({
-                paymentStatus: "succeeded",
-                status: "confirmed",
-                confirmedAt: new Date(),
-                paymentIntentClaimToken: null,
-                paymentIntentClaimedAt: null,
-                updatedAt: new Date(),
-              })
-              .where(
-                and(
-                  eq(orders.id, order.id),
-                  eq(orders.status, "pending"),
-                  eq(orders.stripePaymentIntentId, paymentIntent.id),
-                  isNull(orders.inventoryReleasedAt),
-                ),
-              );
-          }
+            .where(
+              and(
+                eq(orders.id, order.id),
+                eq(orders.paymentIntentClaimToken, claimToken),
+              ),
+            );
           result = {
             clientSecret: paymentIntent.client_secret ?? "",
             paymentIntentId: paymentIntent.id,
+            alreadyPaid: true,
             checkoutEvent: preparation.checkoutEvent,
           };
         } else if (!reusableStatuses.has(paymentIntent.status)) {
@@ -444,7 +508,7 @@ export const paymentRouter = createTRPCRouter({
         }
 
         if (result) {
-          // Already captured and applied locally.
+          // Already paid on Stripe; awaiting or completed via verified webhook settlement.
         } else {
         const [finalized] = await ctx.db
           .update(orders)
@@ -462,7 +526,7 @@ export const paymentRouter = createTRPCRouter({
               eq(orders.status, "pending"),
               eq(orders.escrowStatus, "held"),
               isNull(orders.inventoryReleasedAt),
-              sql`${orders.paymentStatus} NOT IN ('succeeded', 'refunded', 'partially_refunded')`,
+              sql`${orders.paymentStatus} NOT IN ('succeeded', 'paid', 'processing', 'refund_pending', 'reconciliation_required', 'refunded', 'partially_refunded')`,
               order.stripePaymentIntentId
                 ? eq(
                     orders.stripePaymentIntentId,
@@ -544,6 +608,7 @@ export const paymentRouter = createTRPCRouter({
             result = {
               clientSecret: paymentIntent.client_secret ?? "",
               paymentIntentId: paymentIntent.id,
+              alreadyPaid: false,
               checkoutEvent: preparation.checkoutEvent,
             };
           } else if (finalizationLoss === "newer_claim") {
@@ -590,6 +655,7 @@ export const paymentRouter = createTRPCRouter({
           result = {
             clientSecret: paymentIntent.client_secret ?? "",
             paymentIntentId: paymentIntent.id,
+            alreadyPaid: false,
             checkoutEvent: preparation.checkoutEvent,
           };
         }
@@ -624,23 +690,26 @@ export const paymentRouter = createTRPCRouter({
         });
       }
 
-      try {
-        await inngest.send(
-          buildCheckoutStartedEvent({
-            ...result.checkoutEvent,
-            paymentIntentId: result.paymentIntentId,
-          }),
-        );
-      } catch {
-        // Reminder analytics must never turn a successfully prepared Stripe
-        // checkout into a buyer-visible payment failure.
-        console.error("Failed to enqueue checkout/started event", {
-          checkoutId: result.checkoutEvent.checkoutId,
-        });
+      if (!result.alreadyPaid) {
+        try {
+          await inngest.send(
+            buildCheckoutStartedEvent({
+              ...result.checkoutEvent,
+              paymentIntentId: result.paymentIntentId,
+            }),
+          );
+        } catch {
+          // Reminder analytics must never turn a successfully prepared Stripe
+          // checkout into a buyer-visible payment failure.
+          console.error("Failed to enqueue checkout/started event", {
+            checkoutId: result.checkoutEvent.checkoutId,
+          });
+        }
       }
       return {
         clientSecret: result.clientSecret,
         paymentIntentId: result.paymentIntentId,
+        alreadyPaid: result.alreadyPaid,
       };
     }),
 
@@ -780,7 +849,7 @@ export const paymentRouter = createTRPCRouter({
         payouts: {
           enabled: true,
           features: {
-            instant_payouts: true,
+            instant_payouts: false,
             standard_payouts: true,
             edit_payout_schedule: true,
             external_account_collection: true,
@@ -919,40 +988,41 @@ export const paymentRouter = createTRPCRouter({
           .where(where),
         ctx.db
           .select({
-            totalEarned: sql<number>`coalesce(sum(${orders.sellerPayout}), 0)::float`,
+            totalEarned: sql<string>`coalesce(sum(${orders.sellerPayout}), 0)::text`,
             totalSellerFreightContributions:
-              sql<number>`coalesce(sum(${orders.sellerFreightContribution}), 0)::float`,
+              sql<string>`coalesce(sum(${orders.sellerFreightContribution}), 0)::text`,
             totalOrders: sql<number>`count(*)::int`,
           })
           .from(orders)
           .where(where),
       ]);
 
-      // Also get pending escrow amount
+      // Also get pending held payout amount for actually paid orders only
       const [pendingResult] = await ctx.db
         .select({
-          pendingAmount: sql<number>`coalesce(sum(${orders.sellerPayout}), 0)::float`,
+          pendingAmount: sql<string>`coalesce(sum(${orders.sellerPayout}), 0)::text`,
           pendingSellerFreightContributions:
-            sql<number>`coalesce(sum(${orders.sellerFreightContribution}), 0)::float`,
+            sql<string>`coalesce(sum(${orders.sellerFreightContribution}), 0)::text`,
           pendingCount: sql<number>`count(*)::int`,
         })
         .from(orders)
         .where(
           and(
             eq(orders.sellerId, ctx.user.id),
-            eq(orders.escrowStatus, "held")
-          )
+            eq(orders.escrowStatus, "held"),
+            eq(orders.paymentStatus, "succeeded"),
+          ),
         );
 
       const total = countResult[0]?.count ?? 0;
       const summary = summaryResult[0] ?? {
-        totalEarned: 0,
-        totalSellerFreightContributions: 0,
+        totalEarned: "0",
+        totalSellerFreightContributions: "0",
         totalOrders: 0,
       };
       const pending = pendingResult ?? {
-        pendingAmount: 0,
-        pendingSellerFreightContributions: 0,
+        pendingAmount: "0",
+        pendingSellerFreightContributions: "0",
         pendingCount: 0,
       };
 
@@ -963,13 +1033,15 @@ export const paymentRouter = createTRPCRouter({
         limit: input.limit,
         totalPages: Math.ceil(total / input.limit),
         summary: {
-          totalEarned: summary.totalEarned,
-          totalSellerFreightContributions:
+          totalEarned: Number(summary.totalEarned),
+          totalSellerFreightContributions: Number(
             summary.totalSellerFreightContributions,
+          ),
           completedPayouts: summary.totalOrders,
-          pendingEscrow: pending.pendingAmount,
-          pendingSellerFreightContributions:
+          pendingEscrow: Number(pending.pendingAmount),
+          pendingSellerFreightContributions: Number(
             pending.pendingSellerFreightContributions,
+          ),
           pendingCount: pending.pendingCount,
         },
       };

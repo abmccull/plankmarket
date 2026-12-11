@@ -68,7 +68,7 @@ export function ReviewCard({
         </div>
 
         {/* Title */}
-        {title && <h4 className="font-semibold mb-2">{title}</h4>}
+        {title && <p className="font-semibold mb-2">{title}</p>}
 
         {/* Comment */}
         <p className="text-sm text-muted-foreground mb-4">{comment}</p>

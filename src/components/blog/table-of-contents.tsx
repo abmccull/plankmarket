@@ -5,9 +5,9 @@ export function TableOfContents({ headings }: { headings: Heading[] }) {
 
   return (
     <nav className="sticky top-24" aria-label="Table of contents">
-      <h4 className="font-display text-sm text-muted-foreground mb-3 uppercase tracking-wide">
+      <p className="font-display text-sm text-muted-foreground mb-3 uppercase tracking-wide">
         On this page
-      </h4>
+      </p>
       <ul className="space-y-1.5 text-sm border-l border-border">
         {headings.map((h) => (
           <li key={h.id}>

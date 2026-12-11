@@ -182,8 +182,8 @@ describe("ListingDetailClient", () => {
 
     render(<ListingDetailClient listing={listing} />);
 
-    // Price per sq ft: $2.50/sq ft
-    expect(screen.getByText("$2.50/sq ft")).toBeInTheDocument();
+    // Price per sq ft: $2.50/sq ft (shown in price header and integrated cost estimator)
+    expect(screen.getAllByText("$2.50/sq ft").length).toBeGreaterThanOrEqual(1);
     // Lot value: 2.5 * 1000 = $2,500.00
     expect(screen.getByText(/Direct purchase lot:/)).toHaveTextContent(
       "Direct purchase lot: $2,500.00"
@@ -202,7 +202,7 @@ describe("ListingDetailClient", () => {
 
     expect(screen.getAllByRole("link", { name: /Buy Now/i })).toHaveLength(2);
     expect(screen.getByText(/Buy Now - \$3\.00\/sq ft/)).toBeInTheDocument();
-    expect(screen.getByText("$3.00/sq ft")).toBeInTheDocument();
+    expect(screen.getAllByText("$3.00/sq ft").length).toBeGreaterThanOrEqual(1);
     expect(screen.getByText(/Direct purchase lot:/)).toHaveTextContent(
       "Direct purchase lot: $3,000.00",
     );
@@ -287,12 +287,46 @@ describe("ListingDetailClient", () => {
 
     render(<ListingDetailClient listing={listing} />);
 
-    // Display name is shaped and approved by the server.
-    expect(screen.getByText("Verified Seller")).toBeInTheDocument();
+    // Display name is shaped and approved by the server and linked to seller profile.
+    const sellerLink = screen.getByRole("link", { name: "Verified Seller" });
+    expect(sellerLink).toHaveAttribute("href", "/sellers/seller-456");
     // Initials are mocked to return "VS"
     expect(screen.getByText("VS")).toBeInTheDocument();
-    // "New to Plank Market" is shown when no reputation data
-    expect(screen.getByText("New to Plank Market")).toBeInTheDocument();
+    // "New to PlankMarket" is shown when no reputation data
+    expect(screen.getByText("New to PlankMarket")).toBeInTheDocument();
+  });
+
+  it("uses canonical listing UUID instead of route slug for tRPC calls", () => {
+    (useParams as Mock).mockReturnValue({ id: "oak-hardwood-flooring-slug" });
+    const listing = createListing({
+      id: "11111111-1111-4111-8111-111111111111",
+      slug: "oak-hardwood-flooring-slug",
+    });
+
+    render(<ListingDetailClient listing={listing} />);
+
+    expect(trpc.listing.getPurchaseConfig.useQuery).toHaveBeenCalledWith(
+      { listingId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ enabled: true }),
+    );
+    expect(trpc.watchlist.isWatchlisted.useQuery).toHaveBeenCalledWith(
+      { listingId: "11111111-1111-4111-8111-111111111111" },
+      expect.objectContaining({ enabled: true }),
+    );
+  });
+
+  it("labels offer-only listings accurately instead of Direct purchase", () => {
+    const listing = createListing({
+      buyNowPrice: null,
+      allowOffers: true,
+    });
+
+    render(<ListingDetailClient listing={listing} />);
+
+    expect(screen.getByText(/Offer only — asking lot:/)).toBeInTheDocument();
+    expect(screen.getByTestId("mobile-listing-action-bar")).toHaveTextContent(
+      "Offer only",
+    );
   });
 
   it("keeps the primary purchase action available in the mobile action bar", () => {
@@ -350,7 +384,7 @@ describe("ListingDetailClient", () => {
 
     render(<ListingDetailClient listing={listing} />);
 
-    expect(screen.getByText("Portland, OR")).toBeInTheDocument();
+    expect(screen.getAllByText("Portland, OR").length).toBeGreaterThanOrEqual(1);
   });
 
   it("shows watchlist toggle button with correct aria-label", () => {

@@ -20,6 +20,7 @@ import {
   orders,
   users,
   userPreferences,
+  warehouses,
 } from "../db/schema";
 import { eq, and, sql, gte, lte, inArray, desc, asc, ilike, or, isNull } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
@@ -46,6 +47,7 @@ import {
   publicListingCardColumns,
   publicMediaColumns,
   publicSellerColumns,
+  type PublicWarehouseSource,
   toPublicListing,
   toPublicListingCard,
 } from "@/server/security/public-data";
@@ -72,7 +74,7 @@ import {
 
 import { sellerSpecificationProvenance, specificationReviewInvalidated } from "@/lib/product-specifications";
 
- type PublicListingDto = ReturnType<typeof toPublicListingCard>;
+type PublicListingDto = ReturnType<typeof toPublicListingCard>;
 type PublicListingBrowseResponse = {
   items: Array<PublicListingDto & { isPromoted: boolean }>;
   total: number;
@@ -83,6 +85,8 @@ type PublicListingBrowseResponse = {
   hasMore: boolean;
   locationLabel: string | null;
 };
+
+const LISTING_EXPIRY_MS = 90 * 24 * 60 * 60 * 1000;
 
 const LISTING_SELLING_RULE_FIELD_KEYS = [
   "fullLotOnly",
@@ -111,6 +115,83 @@ function hasOwnKey<T extends object>(
   key: PropertyKey,
 ): key is keyof T {
   return Object.prototype.hasOwnProperty.call(value, key);
+}
+
+async function attachPublicWarehouses<
+  T extends { warehouseId?: string | null },
+>(
+  db: typeof import("../db").db,
+  items: T[],
+): Promise<Array<T & { warehouse: PublicWarehouseSource | null }>> {
+  const warehouseIds = [
+    ...new Set(
+      items
+        .map((item) => item.warehouseId)
+        .filter((id): id is string => typeof id === "string" && id.length > 0),
+    ),
+  ];
+
+  if (warehouseIds.length === 0) {
+    return items.map((item) => ({ ...item, warehouse: null }));
+  }
+
+  const rows = await db
+    .select({
+      id: warehouses.id,
+      sellerId: warehouses.sellerId,
+      active: warehouses.active,
+      address: warehouses.address,
+      city: warehouses.city,
+      state: warehouses.state,
+      zip: warehouses.zip,
+      contactName: warehouses.contactName,
+      phone: warehouses.phone,
+    })
+    .from(warehouses)
+    .where(inArray(warehouses.id, warehouseIds));
+
+  const byId = new Map(rows.map((row) => [row.id, row]));
+  return items.map((item) => ({
+    ...item,
+    warehouse: item.warehouseId ? (byId.get(item.warehouseId) ?? null) : null,
+  }));
+}
+
+async function enforceFreeActiveListingLimitTx(
+  tx: {
+    execute?: typeof import("../db").db.execute;
+    select: typeof import("../db").db.select;
+  },
+  user: Parameters<typeof isPro>[0] & { id: string },
+  additionalCount: number,
+) {
+  if (isPro(user)) return;
+
+  if (typeof tx.execute === "function") {
+    await tx.execute(
+      sql`select pg_advisory_xact_lock(hashtext(${`active-listings:${user.id}`}))`,
+    );
+  }
+
+  const [activeCount] = await tx
+    .select({ count: sql<number>`count(*)::int` })
+    .from(listings)
+    .where(and(eq(listings.sellerId, user.id), eq(listings.status, "active")));
+  const currentActive = activeCount?.count ?? 0;
+
+  if (currentActive + additionalCount > FREE_LIMITS.activeListings) {
+    if (additionalCount > 1) {
+      const canPublish = FREE_LIMITS.activeListings - currentActive;
+      throw new TRPCError({
+        code: "FORBIDDEN",
+        message: `Free accounts are limited to ${FREE_LIMITS.activeListings} active listings. You can publish ${Math.max(0, canPublish)} more. Upgrade to Pro for unlimited.`,
+      });
+    }
+    throw new TRPCError({
+      code: "FORBIDDEN",
+      message: `Free accounts are limited to ${FREE_LIMITS.activeListings} active listings. Upgrade to Pro for unlimited listings.`,
+    });
+  }
 }
 
 async function getSellerListingDefaultsForUser(
@@ -181,23 +262,6 @@ export const listingRouter = createTRPCRouter({
   create: sellerProcedure
     .input(listingFormSchema)
     .mutation(async ({ ctx, input }) => {
-      // Free-tier listing limit check
-      if (!isPro(ctx.user)) {
-        const [activeCount] = await ctx.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(listings)
-          .where(and(
-            eq(listings.sellerId, ctx.user.id),
-            eq(listings.status, "active"),
-          ));
-        if ((activeCount?.count ?? 0) >= FREE_LIMITS.activeListings) {
-          throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Free accounts are limited to ${FREE_LIMITS.activeListings} active listings. Upgrade to Pro for unlimited listings.`,
-          });
-        }
-      }
-
       const {
         mediaIds,
         automaticMarkdownStartedAt,
@@ -258,55 +322,57 @@ export const listingRouter = createTRPCRouter({
         now,
       });
       const { listing, trustedListing } = await ctx.db.transaction(async (tx) => {
-      const [listing] = await tx
-        .insert(listings)
-        .values({
-          ...listingData,
-          specificationProvenance: sellerSpecificationProvenance(listingData),
-          ...sellingRuleFields,
-          ...markdownFields,
-          sellerId: ctx.user.id,
-          status: "active",
-          publishedAt: now,
-          originalTotalSqFt: listingData.totalSqFt,
-          originalAskPricePerSqFt: listingData.askPricePerSqFt,
-          pricingRulesVersion: PRICING_RULES_VERSION,
-          locationLat,
-          locationLng,
-          expiresAt: new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000), // 90 days
-        })
-        .returning();
+        await enforceFreeActiveListingLimitTx(tx, ctx.user, 1);
 
-      // Generate and update slug (title + first 6 chars of UUID for uniqueness)
-      const slug = `${slugify(input.title)}-${listing.id.slice(0, 6)}`;
-      await tx
-        .update(listings)
-        .set({ slug })
-        .where(eq(listings.id, listing.id));
+        const [listing] = await tx
+          .insert(listings)
+          .values({
+            ...listingData,
+            specificationProvenance: sellerSpecificationProvenance(listingData),
+            ...sellingRuleFields,
+            ...markdownFields,
+            sellerId: ctx.user.id,
+            status: "active",
+            publishedAt: now,
+            originalTotalSqFt: listingData.totalSqFt,
+            originalAskPricePerSqFt: listingData.askPricePerSqFt,
+            pricingRulesVersion: PRICING_RULES_VERSION,
+            locationLat,
+            locationLng,
+            expiresAt: new Date(now.getTime() + LISTING_EXPIRY_MS), // 90 days
+          })
+          .returning();
 
-      await saveListingMedia(tx, ctx.user.id, listing.id, mediaIds ?? []);
+        // Generate and update slug (title + first 6 chars of UUID for uniqueness)
+        const slug = `${slugify(input.title)}-${listing.id.slice(0, 6)}`;
+        await tx
+          .update(listings)
+          .set({ slug })
+          .where(eq(listings.id, listing.id));
 
-      const [photoCountResult] = await tx
-        .select({ count: sql<number>`count(*)::int` })
-        .from(media)
-        .where(eq(media.listingId, listing.id));
-      const photoCount = photoCountResult?.count ?? 0;
+        await saveListingMedia(tx, ctx.user.id, listing.id, mediaIds ?? []);
 
-      const [trustedListing] = await tx
-        .update(listings)
-        .set(
-          deriveListingTrustFields(
-            {
-              ...listing,
-              photoCount,
-            },
-            now,
-          ),
-        )
-        .where(eq(listings.id, listing.id))
-        .returning();
+        const [photoCountResult] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(media)
+          .where(eq(media.listingId, listing.id));
+        const photoCount = photoCountResult?.count ?? 0;
 
-      return { listing, trustedListing };
+        const [trustedListing] = await tx
+          .update(listings)
+          .set(
+            deriveListingTrustFields(
+              {
+                ...listing,
+                photoCount,
+              },
+              now,
+            ),
+          )
+          .where(eq(listings.id, listing.id))
+          .returning();
+
+        return { listing, trustedListing };
       });
 
       // Only call Priority1 for freight class if seller didn't provide one
@@ -463,7 +529,7 @@ export const listingRouter = createTRPCRouter({
               pricingRulesVersion: PRICING_RULES_VERSION,
               certifications: [],
               ...trustFields,
-              expiresAt: new Date(Date.now() + 90 * 24 * 60 * 60 * 1000),
+              expiresAt: new Date(confirmedAt.getTime() + LISTING_EXPIRY_MS),
             })
             .returning();
 
@@ -485,25 +551,26 @@ export const listingRouter = createTRPCRouter({
         await tx.update(importRequests).set({ response }).where(eq(importRequests.id, claim.id));
         return response;
       });
-      // Fire-and-forget freight class calculations (only for rows without a freight class)
-      for (const row of input.rows) {
+      // Fire-and-forget freight class calculations (only for rows without a freight class).
+      // Map rows to createdListings by index rather than title so duplicate CSV titles stay distinct.
+      for (let index = 0; index < input.rows.length; index += 1) {
+        const row = input.rows[index];
+        const listing = createdListings[index];
+        if (!row || !listing) continue;
         const rowFreightClass = row.freightClass ?? getFreightDefaults(row.materialType)?.freightClass;
         if (!rowFreightClass && row.palletWeight && row.palletLength && row.palletWidth && row.palletHeight) {
-          const listing = createdListings.find((l) => l.title === row.title);
-          if (listing) {
-            priority1.getSuggestedClass({
-              totalWeight: row.palletWeight,
-              length: row.palletLength,
-              width: row.palletWidth,
-              height: row.palletHeight,
-              units: 1,
-            }).then(async (result) => {
-              await ctx.db
-                .update(listings)
-                .set({ freightClass: result.suggestedClass, updatedAt: new Date() })
-                .where(eq(listings.id, listing.id));
-            }).catch(() => {});
-          }
+          priority1.getSuggestedClass({
+            totalWeight: row.palletWeight,
+            length: row.palletLength,
+            width: row.palletWidth,
+            height: row.palletHeight,
+            units: 1,
+          }).then(async (result) => {
+            await ctx.db
+              .update(listings)
+              .set({ freightClass: result.suggestedClass, updatedAt: new Date() })
+              .where(eq(listings.id, listing.id));
+          }).catch(() => {});
         }
       }
 
@@ -513,56 +580,41 @@ export const listingRouter = createTRPCRouter({
   publishBulk: sellerProcedure
     .input(z.object({ listingIds: z.array(z.string().uuid()).min(1).max(100) }))
     .mutation(async ({ ctx, input }) => {
-      // Verify ownership and draft status, and check for media
-      const ownedListings = await ctx.db.query.listings.findMany({
-        where: and(
-          inArray(listings.id, input.listingIds),
-          eq(listings.sellerId, ctx.user.id),
-          eq(listings.status, "draft")
-        ),
-        with: {
-          media: { columns: { id: true } },
-        },
-      });
-
-      const publishable = ownedListings.filter((l) => l.media.length > 0);
-      const skipped = ownedListings.filter((l) => l.media.length === 0);
-
-      if (publishable.length === 0) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "No listings have photos to publish. Add photos before publishing.",
-        });
-      }
-
-      // Free-tier listing limit check
-      if (!isPro(ctx.user)) {
-        const [activeCount] = await ctx.db
-          .select({ count: sql<number>`count(*)::int` })
-          .from(listings)
-          .where(and(
+      const confirmedAt = new Date();
+      const { publishedIds, skippedCount } = await ctx.db.transaction(async (tx) => {
+        // Verify ownership and draft status inside the transaction under an advisory lock
+        // when enforcing free-tier active listing caps.
+        const ownedListings = await tx.query.listings.findMany({
+          where: and(
+            inArray(listings.id, input.listingIds),
             eq(listings.sellerId, ctx.user.id),
-            eq(listings.status, "active"),
-          ));
-        const currentActive = activeCount?.count ?? 0;
-        if (currentActive + publishable.length > FREE_LIMITS.activeListings) {
-          const canPublish = FREE_LIMITS.activeListings - currentActive;
+            eq(listings.status, "draft"),
+          ),
+          with: {
+            media: { columns: { id: true } },
+          },
+        });
+
+        const publishable = ownedListings.filter((l) => l.media.length > 0);
+        const skipped = ownedListings.filter((l) => l.media.length === 0);
+
+        if (publishable.length === 0) {
           throw new TRPCError({
-            code: "FORBIDDEN",
-            message: `Free accounts are limited to ${FREE_LIMITS.activeListings} active listings. You can publish ${Math.max(0, canPublish)} more. Upgrade to Pro for unlimited.`,
+            code: "BAD_REQUEST",
+            message: "No listings have photos to publish. Add photos before publishing.",
           });
         }
-      }
 
-      const publishedIds = publishable.map((l) => l.id);
-      const confirmedAt = new Date();
-      await ctx.db.transaction(async (tx) => {
+        await enforceFreeActiveListingLimitTx(tx, ctx.user, publishable.length);
+
+        const nextExpiresAt = new Date(confirmedAt.getTime() + LISTING_EXPIRY_MS);
         for (const listing of publishable) {
           await tx
             .update(listings)
             .set({
               status: "active",
               publishedAt: confirmedAt,
+              expiresAt: nextExpiresAt,
               updatedAt: confirmedAt,
               ...deriveListingTrustFields(
                 {
@@ -575,6 +627,11 @@ export const listingRouter = createTRPCRouter({
             })
             .where(eq(listings.id, listing.id));
         }
+
+        return {
+          publishedIds: publishable.map((l) => l.id),
+          skippedCount: skipped.length,
+        };
       });
 
       try {
@@ -594,10 +651,108 @@ export const listingRouter = createTRPCRouter({
       }
 
       return {
-        publishedCount: publishable.length,
-        skippedCount: skipped.length,
+        publishedCount: publishedIds.length,
+        skippedCount,
         publishedIds,
       };
+    }),
+
+  publishDraft: sellerProcedure
+    .input(z.object({ id: z.string().uuid() }))
+    .mutation(async ({ ctx, input }) => {
+      const now = new Date();
+      const published = await ctx.db.transaction(async (tx) => {
+        const [lockedListing] = await tx
+          .select()
+          .from(listings)
+          .where(
+            and(
+              eq(listings.id, input.id),
+              eq(listings.sellerId, ctx.user.id),
+            ),
+          )
+          .for("update");
+
+        if (!lockedListing) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Listing not found or you do not have permission to publish it",
+          });
+        }
+
+        if (lockedListing.status !== "draft" && lockedListing.status !== "expired") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Only draft or expired listings can be published",
+          });
+        }
+
+        if (lockedListing.totalSqFt <= 0) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Listing must have available square footage before publishing",
+          });
+        }
+
+        const [photoCountResult] = await tx
+          .select({ count: sql<number>`count(*)::int` })
+          .from(media)
+          .where(eq(media.listingId, lockedListing.id));
+        const photoCount = photoCountResult?.count ?? 0;
+
+        if (photoCount <= 0) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Add at least one photo before publishing.",
+          });
+        }
+
+        await enforceFreeActiveListingLimitTx(tx, ctx.user, 1);
+
+        const [updated] = await tx
+          .update(listings)
+          .set({
+            status: "active",
+            publishedAt: lockedListing.publishedAt ?? now,
+            expiresAt: new Date(now.getTime() + LISTING_EXPIRY_MS),
+            updatedAt: now,
+            ...deriveListingTrustFields(
+              {
+                ...lockedListing,
+                status: "active",
+                photoCount,
+              },
+              now,
+            ),
+          })
+          .where(eq(listings.id, lockedListing.id))
+          .returning();
+
+        if (!updated) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "Listing changed while publishing. Please retry.",
+          });
+        }
+
+        return updated;
+      });
+
+      try {
+        await inngest.send(
+          buildListingCreatedEvent({
+            listingId: published.id,
+            sellerId: ctx.user.id,
+          }),
+        );
+      } catch {
+        console.error("Failed to enqueue listing/created event on publishDraft", {
+          listingId: published.id,
+          sellerId: ctx.user.id,
+        });
+      }
+
+      return published;
     }),
 
   // Update an existing listing
@@ -611,6 +766,7 @@ export const listingRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       const {
         mediaIds,
+        status: requestedStatus,
         automaticMarkdownStartedAt,
         automaticMarkdownCurrentStep,
         automaticMarkdownLastAppliedAt,
@@ -625,7 +781,7 @@ export const listingRouter = createTRPCRouter({
         ? zipcodes.lookup(updateData.locationZip)
         : undefined;
       const now = new Date();
-      const { existing, updated } = await ctx.db.transaction(async (tx) => {
+      const { existing, updated, justPublished } = await ctx.db.transaction(async (tx) => {
         // Listing checkout locks this same row before reserving inventory. Keeping
         // the quantity guard and update under the lock prevents a seller edit
         // from racing an in-flight reservation.
@@ -655,8 +811,10 @@ export const listingRouter = createTRPCRouter({
           hasOwnKey(updateData, "totalSqFt") &&
           updateData.totalSqFt !== undefined &&
           Math.abs(updateData.totalSqFt - lockedListing.totalSqFt) > 0.0001;
+        const movingToDraft =
+          requestedStatus === "draft" && lockedListing.status !== "draft";
 
-        if (quantityChanged) {
+        if (quantityChanged || movingToDraft) {
           const [activeReservation] = await tx
             .select({ id: orders.id })
             .from(orders)
@@ -674,17 +832,153 @@ export const listingRouter = createTRPCRouter({
           if (activeReservation) {
             throw new TRPCError({
               code: "CONFLICT",
-              message:
-                "Inventory quantity cannot be changed while an order is reserving this listing. Cancel or complete the order first.",
+              message: movingToDraft
+                ? "A listing cannot be moved to draft while an order is reserving its inventory."
+                : "Inventory quantity cannot be changed while an order is reserving this listing. Cancel or complete the order first.",
             });
           }
         }
 
+        const sellingRuleFieldTouched = LISTING_SELLING_RULE_FIELD_KEYS.some(
+          (key) => hasOwnKey(updateData, key),
+        );
+        if (sellingRuleFieldTouched) {
+          const mergedSellingRules = {
+            fullLotOnly:
+              updateData.fullLotOnly ?? lockedListing.fullLotOnly ?? false,
+            partialQuantityMarkupPercent: hasOwnKey(
+              updateData,
+              "partialQuantityMarkupPercent",
+            )
+              ? updateData.partialQuantityMarkupPercent
+              : (lockedListing.partialQuantityMarkupPercent ?? null),
+            automaticMarkdownEnabled:
+              updateData.automaticMarkdownEnabled ??
+              lockedListing.automaticMarkdownEnabled ??
+              false,
+            automaticMarkdownFloorPercent: hasOwnKey(
+              updateData,
+              "automaticMarkdownFloorPercent",
+            )
+              ? updateData.automaticMarkdownFloorPercent
+              : (lockedListing.automaticMarkdownFloorPercent ?? null),
+            automaticMarkdownIntervalDays: hasOwnKey(
+              updateData,
+              "automaticMarkdownIntervalDays",
+            )
+              ? updateData.automaticMarkdownIntervalDays
+              : (lockedListing.automaticMarkdownIntervalDays ?? null),
+            allowSampleRequests:
+              updateData.allowSampleRequests ??
+              lockedListing.allowSampleRequests ??
+              false,
+            territoryMode:
+              updateData.territoryMode ??
+              lockedListing.territoryMode ??
+              "unrestricted",
+            allowedDestinationStates: hasOwnKey(
+              updateData,
+              "allowedDestinationStates",
+            )
+              ? updateData.allowedDestinationStates
+              : (lockedListing.allowedDestinationStates ?? []),
+            freightPaymentMode:
+              updateData.freightPaymentMode ??
+              lockedListing.freightPaymentMode ??
+              "buyer_pays",
+            sellerFreightStates: hasOwnKey(updateData, "sellerFreightStates")
+              ? updateData.sellerFreightStates
+              : (lockedListing.sellerFreightStates ?? []),
+            freightDropCharge: hasOwnKey(updateData, "freightDropCharge")
+              ? updateData.freightDropCharge
+              : (lockedListing.freightDropCharge ?? null),
+          };
+          const parsedRules =
+            listingSellingRulesSchema.safeParse(mergedSellingRules);
+          if (!parsedRules.success) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: formatSellingRuleValidationMessage(
+                parsedRules.error.issues,
+              ),
+              cause: parsedRules.error,
+            });
+          }
+        }
+
+        if (
+          hasOwnKey(updateData, "floorPrice") ||
+          hasOwnKey(updateData, "askPricePerSqFt")
+        ) {
+          const effectiveFloorPrice = hasOwnKey(updateData, "floorPrice")
+            ? updateData.floorPrice
+            : lockedListing.floorPrice;
+          const effectiveAskPrice =
+            updateData.askPricePerSqFt ?? lockedListing.askPricePerSqFt;
+          if (
+            effectiveFloorPrice != null &&
+            effectiveAskPrice != null &&
+            effectiveFloorPrice > effectiveAskPrice
+          ) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "Floor price cannot exceed asking price per sq ft",
+            });
+          }
+        }
+
+        let statusUpdateFields: Partial<typeof listings.$inferInsert> = {};
+        let didPublish = false;
+        if (requestedStatus !== undefined && requestedStatus !== lockedListing.status) {
+          if (requestedStatus === "active") {
+            if (lockedListing.status !== "draft" && lockedListing.status !== "expired") {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Only draft or expired listings can be published",
+              });
+            }
+            const effectiveSqFt = updateData.totalSqFt ?? lockedListing.totalSqFt;
+            if (effectiveSqFt <= 0) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Listing must have available square footage before publishing",
+              });
+            }
+            const nextPhotoCount =
+              mediaIds !== undefined
+                ? mediaIds.length
+                : (
+                    await tx
+                      .select({ count: sql<number>`count(*)::int` })
+                      .from(media)
+                      .where(eq(media.listingId, input.id))
+                  )[0]?.count ?? 0;
+            if (nextPhotoCount <= 0) {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Add at least one photo before publishing.",
+              });
+            }
+            await enforceFreeActiveListingLimitTx(tx, ctx.user, 1);
+            statusUpdateFields = {
+              status: "active",
+              publishedAt: lockedListing.publishedAt ?? now,
+              expiresAt: new Date(now.getTime() + LISTING_EXPIRY_MS),
+            };
+            didPublish = true;
+          } else if (requestedStatus === "draft") {
+            if (lockedListing.status !== "active" && lockedListing.status !== "expired") {
+              throw new TRPCError({
+                code: "BAD_REQUEST",
+                message: "Only active or expired listings can be moved back to draft",
+              });
+            }
+            statusUpdateFields = { status: "draft" };
+          }
+        }
+
         const sellingRuleUpdateTouched =
-          hasOwnKey(updateData, "askPricePerSqFt") ||
-          LISTING_SELLING_RULE_FIELD_KEYS.some((key) =>
-            hasOwnKey(updateData, key),
-          );
+          hasOwnKey(updateData, "askPricePerSqFt") || sellingRuleFieldTouched;
         const taxClassificationChanged =
           hasOwnKey(updateData, "materialType") &&
           updateData.materialType !== undefined &&
@@ -719,6 +1013,7 @@ export const listingRouter = createTRPCRouter({
           .update(listings)
           .set({
             ...updateData,
+            ...statusUpdateFields,
             ...((specificationReviewInvalidated(lockedListing, updateData) || (mediaIds !== undefined && lockedListing.specificationEvidenceId !== null && !mediaIds.includes(lockedListing.specificationEvidenceId))) ? {
               specificationProvenance: sellerSpecificationProvenance({ ...lockedListing, ...updateData }),
               specificationEvidenceId: null,
@@ -785,9 +1080,25 @@ export const listingRouter = createTRPCRouter({
         }
         const [photoCountResult] = await tx.select({ count: sql<number>`count(*)::int` }).from(media).where(eq(media.listingId, input.id));
         const [trustedListing] = await tx.update(listings).set(deriveListingTrustFields({ ...nextListing, photoCount: photoCountResult?.count ?? 0 }, now)).where(eq(listings.id, input.id)).returning();
-        return { existing: lockedListing, updated: trustedListing ?? nextListing };
+        return { existing: lockedListing, updated: trustedListing ?? nextListing, justPublished: didPublish };
       });
       const trustedListing = updated;
+
+      if (justPublished && trustedListing) {
+        try {
+          await inngest.send(
+            buildListingCreatedEvent({
+              listingId: trustedListing.id,
+              sellerId: ctx.user.id,
+            }),
+          );
+        } catch {
+          console.error("Failed to enqueue listing/created event on update publish", {
+            listingId: trustedListing.id,
+            sellerId: ctx.user.id,
+          });
+        }
+      }
 
       // Only call Priority1 for freight class if seller didn't provide one in this update
       // and the listing doesn't already have a seller-provided freight class
@@ -851,10 +1162,18 @@ export const listingRouter = createTRPCRouter({
         .where(eq(media.listingId, input.id));
       const photoCount = photoCountResult?.count ?? 0;
       const confirmedAt = new Date();
+      const extendedExpiresAt = new Date(
+        confirmedAt.getTime() + LISTING_EXPIRY_MS,
+      );
+      const nextExpiresAt =
+        existing.expiresAt && existing.expiresAt > extendedExpiresAt
+          ? existing.expiresAt
+          : extendedExpiresAt;
 
       const [updated] = await ctx.db
         .update(listings)
         .set({
+          expiresAt: nextExpiresAt,
           updatedAt: confirmedAt,
           ...deriveListingTrustFields(
             {
@@ -1008,7 +1327,8 @@ export const listingRouter = createTRPCRouter({
         }
       })();
 
-      return toPublicListing(listing);
+      const [listingWithWarehouse] = await attachPublicWarehouses(ctx.db, [listing]);
+      return toPublicListing(listingWithWarehouse);
     }),
 
   // Get a single listing by slug (public)
@@ -1061,7 +1381,8 @@ export const listingRouter = createTRPCRouter({
         }
       })();
 
-      return toPublicListing(listing);
+      const [listingWithWarehouse] = await attachPublicWarehouses(ctx.db, [listing]);
+      return toPublicListing(listingWithWarehouse);
     }),
 
   getPurchaseConfig: publicReadProcedure
@@ -1073,6 +1394,8 @@ export const listingRouter = createTRPCRouter({
           id: true,
           sellerId: true,
           status: true,
+          expiresAt: true,
+          totalSqFt: true,
           confirmationDueAt: true,
           lastConfirmedAt: true,
           fullLotOnly: true,
@@ -1080,6 +1403,14 @@ export const listingRouter = createTRPCRouter({
           allowSampleRequests: true,
           territoryMode: true,
           allowedDestinationStates: true,
+        },
+        with: {
+          seller: {
+            columns: {
+              active: true,
+              verificationStatus: true,
+            },
+          },
         },
       });
 
@@ -1193,7 +1524,10 @@ export const listingRouter = createTRPCRouter({
       // Certification multi-select (match any selected certification)
       if (input.certifications && input.certifications.length > 0) {
         conditions.push(
-          sql`coalesce(${listings.certifications}, '[]'::jsonb) ?| ${input.certifications}`,
+          sql`coalesce(${listings.certifications}, '[]'::jsonb) ?| array[${sql.join(
+            input.certifications.map((c) => sql`${c}`),
+            sql`, `,
+          )}]::text[]`,
         );
       }
 
@@ -1239,12 +1573,35 @@ export const listingRouter = createTRPCRouter({
           and ${listings.totalPallets} is not null
           and ${listings.sqFtPerBox} is not null
           and ${listings.boxesPerPallet} is not null
-          and exists (
-            select 1
-            from ${users}
-            where ${users.id} = ${listings.sellerId}
-              and nullif(btrim(${users.businessAddress}), '') is not null
-              and nullif(btrim(${users.phone}), '') is not null
+          and (
+            (
+              ${listings.warehouseId} is not null
+              and exists (
+                select 1
+                from ${warehouses}
+                where ${warehouses.id} = ${listings.warehouseId}
+                  and ${warehouses.sellerId} = ${listings.sellerId}
+                  and ${warehouses.active} = true
+                  and nullif(btrim(${warehouses.address}), '') is not null
+                  and lower(btrim(${warehouses.address})) <> 'pending verification'
+                  and nullif(btrim(${warehouses.city}), '') is not null
+                  and nullif(btrim(${warehouses.state}), '') is not null
+                  and nullif(btrim(${warehouses.zip}), '') is not null
+                  and nullif(btrim(${warehouses.contactName}), '') is not null
+                  and length(btrim(coalesce(${warehouses.phone}, ''))) >= 7
+              )
+            )
+            or (
+              ${listings.warehouseId} is null
+              and exists (
+                select 1
+                from ${users}
+                where ${users.id} = ${listings.sellerId}
+                  and nullif(btrim(${users.businessAddress}), '') is not null
+                  and lower(btrim(${users.businessAddress})) <> 'pending verification'
+                  and length(btrim(coalesce(${users.phone}, ''))) >= 7
+              )
+            )
           )
         ) = ${input.freightReady}`);
       }
@@ -1362,8 +1719,9 @@ export const listingRouter = createTRPCRouter({
           .from(boundedCountSource),
       ]);
 
+      const itemsWithWarehouses = await attachPublicWarehouses(ctx.db, items);
       const promotionNow = new Date();
-      const interleaved = items.map((item) => ({
+      const interleaved = itemsWithWarehouses.map((item) => ({
         ...toPublicListingCard(item),
         isPromoted:
           item.promotionTier != null &&
@@ -1489,7 +1847,8 @@ export const listingRouter = createTRPCRouter({
         orderBy: desc(listings.viewsCount),
         limit,
       });
-      const response = items.map(toPublicListingCard);
+      const itemsWithWarehouses = await attachPublicWarehouses(ctx.db, items);
+      const response = itemsWithWarehouses.map(toPublicListingCard);
       await writePublicReadCache(anonymousCacheKey, response, 30);
       return response;
     }),

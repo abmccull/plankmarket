@@ -1,7 +1,6 @@
 "use client";
 
-import Link from "next/link";
-import { useState } from "react";
+import { Suspense, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import { AlertTriangle, Loader2, LogOut, ShieldAlert } from "lucide-react";
 import { Button } from "@/components/ui/button";
@@ -11,23 +10,31 @@ import {
   CardDescription,
   CardFooter,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
 import { createClient } from "@/lib/supabase/client";
+import { useAuthStore } from "@/lib/stores/auth-store";
+import { trpc } from "@/lib/trpc/client";
 
-export default function AccountRecoveryPage() {
+function AccountRecoveryContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
+  const utils = trpc.useUtils();
   const [isSigningOut, setIsSigningOut] = useState(false);
   const reason = searchParams.get("reason");
   const isMfaRecovery = reason === "mfa";
 
   const handleSignOut = async () => {
     setIsSigningOut(true);
-    const supabase = createClient();
-    await supabase.auth.signOut();
-    router.replace("/login");
-    router.refresh();
+    try {
+      const supabase = createClient();
+      await supabase.auth.signOut();
+      useAuthStore.getState().logout();
+      await utils.invalidate().catch(() => {});
+      router.replace("/login");
+      router.refresh();
+    } finally {
+      setIsSigningOut(false);
+    }
   };
 
   return (
@@ -40,11 +47,11 @@ export default function AccountRecoveryPage() {
             <AlertTriangle className="h-5 w-5" aria-hidden="true" />
           )}
         </div>
-        <CardTitle>
+        <h1 className="text-2xl font-semibold leading-none tracking-tight">
           {isMfaRecovery
             ? "Authenticator recovery needs attention"
             : "Account setup needs attention"}
-        </CardTitle>
+        </h1>
         <CardDescription>
           {isMfaRecovery
             ? "We cannot bypass MFA in-app. Sign out, then contact support from your account email if you lost the authenticator tied to this account."
@@ -55,23 +62,23 @@ export default function AccountRecoveryPage() {
         {isMfaRecovery ? (
           <>
             Sign out on this device, then contact{" "}
-            <Link
+            <a
               href="mailto:support@plankmarket.com"
               className="font-medium text-foreground underline underline-offset-4"
             >
               support@plankmarket.com
-            </Link>{" "}
+            </a>{" "}
             if you need your access reviewed.
           </>
         ) : (
           <>
             Sign out and try registration again. If the issue continues, contact{" "}
-            <Link
+            <a
               href="mailto:support@plankmarket.com"
               className="font-medium text-foreground underline underline-offset-4"
             >
               support@plankmarket.com
-            </Link>
+            </a>
             .
           </>
         )}
@@ -93,5 +100,21 @@ export default function AccountRecoveryPage() {
         </Button>
       </CardFooter>
     </Card>
+  );
+}
+
+export default function AccountRecoveryPage() {
+  return (
+    <Suspense
+      fallback={
+        <Card className="w-full max-w-md">
+          <CardContent className="flex items-center justify-center py-12">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </CardContent>
+        </Card>
+      }
+    >
+      <AccountRecoveryContent />
+    </Suspense>
   );
 }

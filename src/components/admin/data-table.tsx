@@ -31,9 +31,19 @@ import {
   TableRow,
 } from "@/components/ui/table";
 
+export interface DataTableServerPagination {
+  page: number;
+  totalPages: number;
+  total: number;
+  limit: number;
+  itemLabel?: string;
+  onPageChange: (page: number) => void;
+}
+
 interface DataTableProps<TData, TValue> {
   columns: ColumnDef<TData, TValue>[];
   data: TData[];
+  serverPagination?: DataTableServerPagination;
 }
 
 export function DataTableColumnHeader({
@@ -82,6 +92,7 @@ export function DataTableColumnHeader({
 export function DataTable<TData, TValue>({
   columns,
   data,
+  serverPagination,
 }: DataTableProps<TData, TValue>) {
   const [sorting, setSorting] = React.useState<SortingState>([]);
   const [columnFilters, setColumnFilters] = React.useState<ColumnFiltersState>(
@@ -98,7 +109,9 @@ export function DataTable<TData, TValue>({
     onSortingChange: setSorting,
     onColumnFiltersChange: setColumnFilters,
     getCoreRowModel: getCoreRowModel(),
-    getPaginationRowModel: getPaginationRowModel(),
+    ...(serverPagination
+      ? { manualPagination: true, pageCount: serverPagination.totalPages }
+      : { getPaginationRowModel: getPaginationRowModel() }),
     getSortedRowModel: getSortedRowModel(),
     getFilteredRowModel: getFilteredRowModel(),
     onColumnVisibilityChange: setColumnVisibility,
@@ -110,6 +123,15 @@ export function DataTable<TData, TValue>({
       rowSelection,
     },
   });
+
+  const serverStart = serverPagination
+    ? serverPagination.total === 0
+      ? 0
+      : (serverPagination.page - 1) * serverPagination.limit + 1
+    : 0;
+  const serverEnd = serverPagination
+    ? Math.min(serverPagination.page * serverPagination.limit, serverPagination.total)
+    : 0;
 
   return (
     <div className="space-y-4">
@@ -197,29 +219,74 @@ export function DataTable<TData, TValue>({
           Scroll horizontally to see more →
         </div>
       </div>
-      <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-end sm:gap-2">
-        <div className="text-sm text-muted-foreground text-center sm:text-left sm:flex-1">
-          {table.getFilteredRowModel().rows.length} row(s) total.
+      {serverPagination ? (
+        <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-between sm:gap-2">
+          <div className="text-sm text-muted-foreground text-center sm:text-left">
+            {serverPagination.total === 0
+              ? `0 ${serverPagination.itemLabel ?? "row(s)"}`
+              : `Showing ${serverStart}–${serverEnd} of ${serverPagination.total} ${serverPagination.itemLabel ?? "row(s)"}`}
+          </div>
+          <div className="flex items-center gap-2 justify-center sm:justify-end">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                serverPagination.onPageChange(
+                  Math.max(1, serverPagination.page - 1),
+                )
+              }
+              disabled={serverPagination.page <= 1}
+            >
+              Previous
+            </Button>
+            <span className="text-sm text-muted-foreground px-1">
+              Page {serverPagination.page} of{" "}
+              {Math.max(1, serverPagination.totalPages)}
+            </span>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() =>
+                serverPagination.onPageChange(
+                  Math.min(
+                    Math.max(1, serverPagination.totalPages),
+                    serverPagination.page + 1,
+                  ),
+                )
+              }
+              disabled={
+                serverPagination.page >= Math.max(1, serverPagination.totalPages)
+              }
+            >
+              Next
+            </Button>
+          </div>
         </div>
-        <div className="flex gap-2 justify-center sm:justify-end">
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => table.previousPage()}
-            disabled={!table.getCanPreviousPage()}
-          >
-            Previous
-          </Button>
-          <Button
-            variant="outline"
-            size="sm"
-            onClick={() => table.nextPage()}
-            disabled={!table.getCanNextPage()}
-          >
-            Next
-          </Button>
+      ) : (
+        <div className="flex flex-col-reverse gap-4 sm:flex-row sm:items-center sm:justify-end sm:gap-2">
+          <div className="text-sm text-muted-foreground text-center sm:text-left sm:flex-1">
+            {table.getFilteredRowModel().rows.length} row(s) total.
+          </div>
+          <div className="flex gap-2 justify-center sm:justify-end">
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => table.previousPage()}
+              disabled={!table.getCanPreviousPage()}
+            >
+              Previous
+            </Button>
+            <Button
+              variant="outline"
+              size="sm"
+              onClick={() => table.nextPage()}
+              disabled={!table.getCanNextPage()}
+            >
+              Next
+            </Button>
+          </div>
         </div>
-      </div>
+      )}
     </div>
   );
 }

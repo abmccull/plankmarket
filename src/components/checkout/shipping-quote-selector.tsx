@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useMemo } from "react";
+import { useEffect, useMemo, useState } from "react";
 import { trpc } from "@/lib/trpc/client";
 import { formatCurrency, formatDate } from "@/lib/utils";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
@@ -53,6 +53,8 @@ export default function ShippingQuoteSelector({
   onSelectQuote,
   onClearQuote,
 }: ShippingQuoteSelectorProps) {
+  const [clockTickMs, setClockTickMs] = useState(() => Date.now());
+
   const queryInput = {
     listingId,
     destinationZip,
@@ -90,13 +92,46 @@ export default function ShippingQuoteSelector({
     staleTime: 30_000,
   });
 
+  // Schedule a single clock re-check right when the earliest bookable quote expires.
+  useEffect(() => {
+    if (!quotes || quotes.length === 0) return;
+    const now = Date.now();
+    let hasNewlyExpiredQuote = false;
+    let nextCutoffMs = Number.POSITIVE_INFINITY;
+    for (const quote of quotes) {
+      const expires = new Date(quote.quoteExpiresAt).getTime();
+      if (Number.isFinite(expires)) {
+        const cutoff = expires - CLIENT_EXPIRY_SKEW_MS;
+        if (cutoff <= now && cutoff > clockTickMs) {
+          hasNewlyExpiredQuote = true;
+        }
+        if (cutoff > now && cutoff < nextCutoffMs) {
+          nextCutoffMs = cutoff;
+        }
+      }
+    }
+    if (hasNewlyExpiredQuote) {
+      const immediateTimer = window.setTimeout(() => {
+        setClockTickMs(Date.now());
+      }, 0);
+      return () => window.clearTimeout(immediateTimer);
+    }
+    if (!Number.isFinite(nextCutoffMs)) return;
+    const delay = Math.max(1_000, Math.min(nextCutoffMs - now + 50, 2_147_483_647));
+    const timer = window.setTimeout(() => {
+      setClockTickMs(Date.now());
+    }, delay);
+    return () => window.clearTimeout(timer);
+  }, [quotes, clockTickMs]);
+
   const selectedStillBookable = useMemo(() => {
     if (!selectedQuote) return true;
     const expires = new Date(selectedQuote.quoteExpiresAt).getTime();
     return (
-      Number.isFinite(expires) && expires > Date.now() + CLIENT_EXPIRY_SKEW_MS
+      Number.isFinite(expires) &&
+      expires > clockTickMs + CLIENT_EXPIRY_SKEW_MS
     );
-  }, [selectedQuote]);
+  }, [selectedQuote, clockTickMs]);
 
   // Clear when selection is already past effective expiry.
   useEffect(() => {
@@ -115,6 +150,7 @@ export default function ShippingQuoteSelector({
       return;
     }
     const timer = window.setTimeout(() => {
+      setClockTickMs(Date.now());
       onClearQuote?.();
     }, msUntilClear);
     return () => window.clearTimeout(timer);
@@ -168,12 +204,12 @@ export default function ShippingQuoteSelector({
 
   const bookableQuotes = useMemo(() => {
     if (!quotes) return quotes;
-    const cutoff = Date.now() + CLIENT_EXPIRY_SKEW_MS;
+    const cutoff = clockTickMs + CLIENT_EXPIRY_SKEW_MS;
     return quotes.filter((quote) => {
       const expires = new Date(quote.quoteExpiresAt).getTime();
       return Number.isFinite(expires) && expires > cutoff;
     });
-  }, [quotes]);
+  }, [quotes, clockTickMs]);
 
   if (destinationZip.length < 5) {
     return null;

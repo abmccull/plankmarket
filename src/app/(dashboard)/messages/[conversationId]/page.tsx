@@ -8,6 +8,7 @@ import { ChatBubble } from "@/components/messaging/chat-bubble";
 import { MessageInput } from "@/components/messaging/message-input";
 import { Button } from "@/components/ui/button";
 import { Card } from "@/components/ui/card";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { Loader2, ArrowLeft, ExternalLink, Shield } from "lucide-react";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { BuyerCrmPanel } from "@/components/crm/buyer-crm-panel";
@@ -32,28 +33,38 @@ export default function ConversationPage() {
   } | null>(null);
 
   // Get conversation details (includes listing, buyer, seller info)
-  const { data: conversationData, isLoading: isLoadingConversation } =
-    trpc.message.getConversation.useQuery(
-      { conversationId },
-      {
-        enabled: !!conversationId,
-      },
-    );
+  const {
+    data: conversationData,
+    isLoading: isLoadingConversation,
+    isError: isConversationError,
+    isFetching: isFetchingConversation,
+    refetch: refetchConversation,
+  } = trpc.message.getConversation.useQuery(
+    { conversationId },
+    {
+      enabled: !!conversationId,
+    },
+  );
 
   // Get messages with visible-tab polling only.
-  const { data: messages, isLoading: isLoadingMessages } =
-    trpc.message.getMessages.useQuery(
-      {
-        conversationId,
-        limit: 100,
-      },
-      {
-        enabled: !!conversationId,
-        refetchInterval: isTabVisible ? 10000 : false,
-        refetchIntervalInBackground: false,
-        refetchOnWindowFocus: true,
-      },
-    );
+  const {
+    data: messages,
+    isLoading: isLoadingMessages,
+    isError: isMessagesError,
+    isFetching: isFetchingMessages,
+    refetch: refetchMessages,
+  } = trpc.message.getMessages.useQuery(
+    {
+      conversationId,
+      limit: 100,
+    },
+    {
+      enabled: !!conversationId,
+      refetchInterval: isTabVisible ? 10000 : false,
+      refetchIntervalInBackground: false,
+      refetchOnWindowFocus: true,
+    },
+  );
 
   // Mark as read mutation
   const utils = trpc.useUtils();
@@ -199,6 +210,21 @@ export default function ConversationPage() {
     );
   }
 
+  if (isConversationError || isMessagesError) {
+    return (
+      <QueryErrorState
+        title="We couldn't load this conversation"
+        description="Your messages are safe. Check your connection and try again."
+        onRetry={() => {
+          void refetchConversation?.();
+          void refetchMessages?.();
+        }}
+        isRetrying={Boolean(isFetchingConversation || isFetchingMessages)}
+        secondaryAction={{ label: "Back to Messages", href: "/messages" }}
+      />
+    );
+  }
+
   if (!conversationData) {
     return (
       <div className="text-center py-12">
@@ -221,9 +247,9 @@ export default function ConversationPage() {
   const otherPartyName = otherParty?.displayName ?? "Unknown";
 
   return (
-    <div className="flex flex-col h-[calc(100dvh-8rem)]">
+    <div className="flex flex-col min-h-[28rem] h-[calc(100dvh-11rem)] max-h-[56rem] gap-3">
       {/* Header */}
-      <Card elevation="flat" className="p-4 mb-4 border">
+      <Card elevation="flat" className="shrink-0 p-4 border">
         <div className="flex items-center justify-between flex-wrap gap-2">
           <div className="flex items-center gap-3 min-w-0 flex-1">
             <Button
@@ -239,27 +265,34 @@ export default function ConversationPage() {
               <h2 className="font-semibold text-lg truncate">
                 {conversationData.listing.title}
               </h2>
-              <p className="text-sm text-muted-foreground truncate">{otherPartyName}</p>
+              <p className="text-sm text-muted-foreground truncate">
+                {otherPartyName}
+              </p>
             </div>
           </div>
-          <Link href={`/listings/${conversationData.listing.id}`}>
-            <Button variant="outline" size="sm">
+          <Button asChild variant="outline" size="sm" className="shrink-0">
+            <Link href={`/listings/${conversationData.listing.id}`}>
               <ExternalLink className="mr-2 h-4 w-4" />
               View Listing
-            </Button>
-          </Link>
+            </Link>
+          </Button>
         </div>
       </Card>
 
       {/* Buyer CRM (seller only) */}
       {!isBuyer && conversationData.buyerId && (
-        <BuyerCrmPanel buyerId={conversationData.buyerId} compact />
+        <div className="shrink-0">
+          <BuyerCrmPanel buyerId={conversationData.buyerId} compact />
+        </div>
       )}
 
       {/* Messages container */}
-      <Card elevation="flat" className="flex-1 flex flex-col border overflow-hidden">
+      <Card
+        elevation="flat"
+        className="flex-1 min-h-0 flex flex-col border overflow-hidden"
+      >
         {/* Messages list */}
-        <div className="flex-1 overflow-y-auto p-4 space-y-1">
+        <div className="flex-1 min-h-0 overflow-y-auto p-4 space-y-1">
           {/* Platform transaction workflow message */}
           <div className="flex items-center gap-2 py-2 mb-2">
             <div className="flex-1 border-t border-muted" />
@@ -299,7 +332,7 @@ export default function ConversationPage() {
         </div>
 
         {/* Message input */}
-        <div className="border-t p-4 bg-background">
+        <div className="shrink-0 border-t p-4 bg-background">
           <MessageInput
             onSendMessage={handleSendMessage}
             placeholder={`Message ${otherPartyName}...`}
@@ -312,3 +345,4 @@ export default function ConversationPage() {
     </div>
   );
 }
+

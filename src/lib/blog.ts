@@ -208,7 +208,6 @@ const processor = unified()
   .use(remarkParse)
   .use(remarkRehype)
   .use(rehypeSlug)
-  .use(rehypeAutolinkHeadings, { behavior: "wrap" })
   .use(rehypeSanitize, {
     ...defaultSchema,
     attributes: {
@@ -221,6 +220,7 @@ const processor = unified()
       h6: [...(defaultSchema.attributes?.h6 ?? []), "id"],
     },
   })
+  .use(rehypeAutolinkHeadings, { behavior: "wrap" })
   .use(rehypeStringify);
 
 export async function renderMarkdown(content: string): Promise<string> {
@@ -237,14 +237,23 @@ export function extractHeadings(
 ): { id: string; text: string; level: number }[] {
   const headingRegex = /^(#{2,3})\s+(.+)$/gm;
   const headings: { id: string; text: string; level: number }[] = [];
+  const seen = new Map<string, number>();
   let match;
   while ((match = headingRegex.exec(content)) !== null) {
     const text = match[2].replace(/\*\*/g, "").trim();
-    const id = text
+    const baseSlug = text
       .toLowerCase()
       .replace(/[^\w\s-]/g, "")
       .replace(/\s+/g, "-");
-    headings.push({ id, text, level: match[1].length });
+    const count = seen.get(baseSlug) ?? 0;
+    seen.set(baseSlug, count + 1);
+    const uniqueSlug = count === 0 ? baseSlug : `${baseSlug}-${count}`;
+    headings.push({
+      id: `user-content-${uniqueSlug}`,
+      text,
+      level: match[1].length,
+    });
   }
   return headings;
 }
+

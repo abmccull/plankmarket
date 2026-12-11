@@ -44,7 +44,25 @@ const OFFER_ID = "44444444-4444-4444-8444-444444444444";
 const NOW = new Date("2026-07-30T18:00:00.000Z");
 const EXPECTED_DEADLINE = new Date("2026-08-01T18:00:00.000Z");
 
+function createListing(overrides: Record<string, unknown> = {}) {
+  return {
+    id: LISTING_ID,
+    title: "White Oak Closeout",
+    status: "active",
+    askPricePerSqFt: 2.5,
+    totalSqFt: 400,
+    floorPrice: null,
+    fullLotOnly: false,
+    partialQuantityMarkupPercent: null,
+    expiresAt: null,
+    ...overrides,
+  };
+}
+
 function createOffer(overrides: Record<string, unknown> = {}) {
+  const listing = createListing(
+    (overrides.listing as Record<string, unknown> | undefined) ?? {},
+  );
   return {
     id: OFFER_ID,
     listingId: LISTING_ID,
@@ -56,12 +74,8 @@ function createOffer(overrides: Record<string, unknown> = {}) {
     offerPricePerSqFt: 2.5,
     quantitySqFt: 400,
     expiresAt: new Date("2026-07-31T18:00:00.000Z"),
-    listing: {
-      id: LISTING_ID,
-      title: "White Oak Closeout",
-      askPricePerSqFt: 2.5,
-    },
     ...overrides,
+    listing,
   };
 }
 
@@ -77,10 +91,18 @@ function createStep() {
 function createTransaction(
   returningValue: unknown[],
   currentOffer: Record<string, unknown> | null = null,
+  lockedListing: Record<string, unknown> | null = createListing(),
 ) {
   let updatedValues: Record<string, unknown> | undefined;
   const insertedValues: Record<string, unknown>[] = [];
   const tx = {
+    select: vi.fn(() => ({
+      from: vi.fn(() => ({
+        where: vi.fn(() => ({
+          for: vi.fn().mockResolvedValue(lockedListing ? [lockedListing] : []),
+        })),
+      })),
+    })),
     update: vi.fn(() => ({
       set: vi.fn((values: Record<string, unknown>) => {
         updatedValues = values;
@@ -125,6 +147,8 @@ describe("agent offer lifecycle", () => {
     mocks.db.query.users.findFirst.mockResolvedValue({
       proStatus: "active",
       proExpiresAt: new Date("2026-12-31T00:00:00.000Z"),
+      active: true,
+      verificationStatus: "verified",
     });
   });
 
@@ -133,7 +157,8 @@ describe("agent offer lifecycle", () => {
   });
 
   it("auto-accepts atomically, sets the checkout deadline, and durably emits offer/accepted", async () => {
-    mocks.db.query.offers.findFirst.mockResolvedValue(createOffer());
+    const offer = createOffer();
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
     mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
       offerAutoEnabled: true,
       offerAcceptAbove: 90,
@@ -142,7 +167,7 @@ describe("agent offer lifecycle", () => {
       offerCounterMessage: null,
       offerRejectMessage: null,
     });
-    const transaction = createTransaction([{ id: OFFER_ID }]);
+    const transaction = createTransaction([{ id: OFFER_ID }], null, offer.listing);
     const step = createStep();
 
     await mocks.handler!({
@@ -190,16 +215,13 @@ describe("agent offer lifecycle", () => {
   });
 
   it("auto-countering starts and schedules a fresh 48-hour response window", async () => {
-    mocks.db.query.offers.findFirst.mockResolvedValue(
-      createOffer({
-        offerPricePerSqFt: 2.7,
-        listing: {
-          id: LISTING_ID,
-          title: "White Oak Closeout",
-          askPricePerSqFt: 3,
-        },
-      }),
-    );
+    const offer = createOffer({
+      offerPricePerSqFt: 2.7,
+      listing: {
+        askPricePerSqFt: 3,
+      },
+    });
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
     mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
       offerAutoEnabled: true,
       offerAcceptAbove: 95,
@@ -208,7 +230,7 @@ describe("agent offer lifecycle", () => {
       offerCounterMessage: "Meet us at 95% of ask.",
       offerRejectMessage: null,
     });
-    const transaction = createTransaction([{ id: OFFER_ID }]);
+    const transaction = createTransaction([{ id: OFFER_ID }], null, offer.listing);
     const step = createStep();
 
     await mocks.handler!({
@@ -242,7 +264,106 @@ describe("agent offer lifecycle", () => {
     );
   });
 
-  it("does not emit events or notifications when a manual action wins the race", async () => {
+  it("never auto-accepts below listing.floorPrice and counters at floorPrice instead", async () => {
+    const offer = createOffer({
+      offerPricePerSqFt: 2.75,
+      listing: {
+        askPricePerSqFt: 3.0,
+        floorPrice: 2.8,
+      },
+    });
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
+    mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
+      offerAutoEnabled: true,
+      offerAcceptAbove: 90, // 90% of $3.00 = $2.70, below $2.80 floorPrice
+      offerCounterAt: 80,
+      offerRejectBelow: 50,
+      offerCounterMessage: null,
+      offerRejectMessage: null,
+    });
+    const transaction = createTransaction([{ id: OFFER_ID }], null, offer.listing);
+    const step = createStep();
+
+    await mocks.handler!({
+      event: { data: { offerId: OFFER_ID } },
+      step,
+    });
+
+    expect(transaction.getUpdatedValues()).toMatchObject({
+      status: "countered",
+      counterPricePerSqFt: 2.8,
+    });
+    expect(step.sendEvent).toHaveBeenCalledWith(
+      "emit-offer-response-deadline",
+      buildOfferResponseDeadlineEvent(OFFER_ID, EXPECTED_DEADLINE),
+    );
+  });
+
+  it("enforces partialQuantityMarkupPercent and rounds counter price to cents", async () => {
+    // Base ask $2.50, 20% partial markup -> $3.00 effective ask on partial lot (400 < 1000)
+    // Offer $2.50 is 83.3% of $3.00 (not 100% of $2.50), so it must counter instead of auto-accept!
+    const offer = createOffer({
+      offerPricePerSqFt: 2.5,
+      quantitySqFt: 400,
+      listing: {
+        askPricePerSqFt: 2.49, // 2.49 * 1.2 = 2.99 effective ask; 95% of 2.99 = 2.8405 -> $2.84
+        totalSqFt: 1000,
+        partialQuantityMarkupPercent: 20,
+      },
+    });
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
+    mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
+      offerAutoEnabled: true,
+      offerAcceptAbove: 95,
+      offerCounterAt: 80,
+      offerRejectBelow: 50,
+      offerCounterMessage: null,
+      offerRejectMessage: null,
+    });
+    const transaction = createTransaction([{ id: OFFER_ID }], null, offer.listing);
+    const step = createStep();
+
+    await mocks.handler!({
+      event: { data: { offerId: OFFER_ID } },
+      step,
+    });
+
+    expect(transaction.getUpdatedValues()).toMatchObject({
+      status: "countered",
+      counterPricePerSqFt: 2.84,
+    });
+  });
+
+  it("skips offers when the listing is no longer active or lacks inventory", async () => {
+    const offer = createOffer({
+      quantitySqFt: 600,
+      listing: {
+        status: "active",
+        totalSqFt: 400,
+      },
+    });
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
+    mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
+      offerAutoEnabled: true,
+      offerAcceptAbove: 90,
+      offerCounterAt: 80,
+      offerRejectBelow: 50,
+      offerCounterMessage: null,
+      offerRejectMessage: null,
+    });
+    const transaction = createTransaction([{ id: OFFER_ID }], null, offer.listing);
+    const step = createStep();
+
+    await mocks.handler!({
+      event: { data: { offerId: OFFER_ID } },
+      step,
+    });
+
+    expect(transaction.getUpdatedValues()).toBeUndefined();
+    expect(step.sendEvent).not.toHaveBeenCalled();
+  });
+
+  it("skips suspended or unverified sellers", async () => {
     mocks.db.query.offers.findFirst.mockResolvedValue(createOffer());
     mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
       offerAutoEnabled: true,
@@ -252,10 +373,42 @@ describe("agent offer lifecycle", () => {
       offerCounterMessage: null,
       offerRejectMessage: null,
     });
-    const transaction = createTransaction([], {
-      status: "countered",
-      expiresAt: EXPECTED_DEADLINE,
+    mocks.db.query.users.findFirst.mockResolvedValue({
+      proStatus: "active",
+      proExpiresAt: new Date("2026-12-31T00:00:00.000Z"),
+      active: false,
+      verificationStatus: "verified",
     });
+    const step = createStep();
+
+    await mocks.handler!({
+      event: { data: { offerId: OFFER_ID } },
+      step,
+    });
+
+    expect(mocks.db.transaction).not.toHaveBeenCalled();
+    expect(step.sendEvent).not.toHaveBeenCalled();
+  });
+
+  it("does not emit events or notifications when a manual action wins the race", async () => {
+    const offer = createOffer();
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
+    mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
+      offerAutoEnabled: true,
+      offerAcceptAbove: 90,
+      offerCounterAt: 80,
+      offerRejectBelow: 50,
+      offerCounterMessage: null,
+      offerRejectMessage: null,
+    });
+    const transaction = createTransaction(
+      [],
+      {
+        status: "countered",
+        expiresAt: EXPECTED_DEADLINE,
+      },
+      offer.listing,
+    );
     const step = createStep();
 
     await mocks.handler!({
@@ -268,7 +421,8 @@ describe("agent offer lifecycle", () => {
   });
 
   it("recovers the accepted event when the database commit outlives the Inngest step checkpoint", async () => {
-    mocks.db.query.offers.findFirst.mockResolvedValue(createOffer());
+    const offer = createOffer();
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
     mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
       offerAutoEnabled: true,
       offerAcceptAbove: 90,
@@ -277,10 +431,14 @@ describe("agent offer lifecycle", () => {
       offerCounterMessage: null,
       offerRejectMessage: null,
     });
-    const transaction = createTransaction([], {
-      status: "accepted",
-      expiresAt: EXPECTED_DEADLINE,
-    });
+    const transaction = createTransaction(
+      [],
+      {
+        status: "accepted",
+        expiresAt: EXPECTED_DEADLINE,
+      },
+      offer.listing,
+    );
     const step = createStep();
 
     await mocks.handler!({
@@ -303,16 +461,13 @@ describe("agent offer lifecycle", () => {
   });
 
   it("recovers counter deadline scheduling after a committed counter loses its step checkpoint", async () => {
-    mocks.db.query.offers.findFirst.mockResolvedValue(
-      createOffer({
-        offerPricePerSqFt: 2.7,
-        listing: {
-          id: LISTING_ID,
-          title: "White Oak Closeout",
-          askPricePerSqFt: 3,
-        },
-      }),
-    );
+    const offer = createOffer({
+      offerPricePerSqFt: 2.7,
+      listing: {
+        askPricePerSqFt: 3,
+      },
+    });
+    mocks.db.query.offers.findFirst.mockResolvedValue(offer);
     mocks.db.query.agentConfigs.findFirst.mockResolvedValue({
       offerAutoEnabled: true,
       offerAcceptAbove: 95,
@@ -321,12 +476,16 @@ describe("agent offer lifecycle", () => {
       offerCounterMessage: null,
       offerRejectMessage: null,
     });
-    const transaction = createTransaction([], {
-      status: "countered",
-      lastActorId: SELLER_ID,
-      currentRound: 2,
-      expiresAt: EXPECTED_DEADLINE,
-    });
+    const transaction = createTransaction(
+      [],
+      {
+        status: "countered",
+        lastActorId: SELLER_ID,
+        currentRound: 2,
+        expiresAt: EXPECTED_DEADLINE,
+      },
+      offer.listing,
+    );
     const step = createStep();
 
     await mocks.handler!({

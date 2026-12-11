@@ -36,14 +36,16 @@ import {
 import { useProStatus } from "@/hooks/use-pro-status";
 import { Logo } from "@/components/brand/logo";
 import { createClient } from "@/lib/supabase/client";
-import { useRouter } from "next/navigation";
+import { usePathname, useRouter } from "next/navigation";
 import { getDashboardPath } from "@/lib/auth/roles";
-import { formatRelativeTime, truncate } from "@/lib/utils";
+import { cn, formatRelativeTime, getErrorMessage, truncate } from "@/lib/utils";
 import { getNotificationHref } from "@/lib/utils/notification-href";
+import { toast } from "sonner";
 
 export function Header() {
   const { user, isAuthenticated, isLoading } = useAuthStore();
   const router = useRouter();
+  const pathname = usePathname();
   const { isPro } = useProStatus();
   const sellHref =
     isAuthenticated && (user?.role === "seller" || user?.role === "admin")
@@ -51,6 +53,9 @@ export function Header() {
       : "/for-sellers";
   const proHref = isPro ? "/settings/subscription" : "/pro";
   const canLoadNotifications = Boolean(isAuthenticated && user);
+
+  const isNavLinkActive = (href: string) =>
+    pathname === href || pathname.startsWith(`${href}/`);
 
   // Notification data - only fetch when authenticated
   const { data: unreadData } = trpc.notification.getUnreadCount.useQuery(
@@ -66,32 +71,35 @@ export function Header() {
     { enabled: canLoadNotifications, retry: false }
   );
   const utils = trpc.useUtils();
+  const invalidateNotifications = () => {
+    utils.notification.getUnreadCount.invalidate();
+    utils.notification.getLatest.invalidate();
+    utils.notification.getMyNotifications.invalidate();
+  };
+
   const markAsReadMutation = trpc.notification.markAsRead.useMutation({
-    onSuccess: () => {
-      utils.notification.getUnreadCount.invalidate();
-      utils.notification.getLatest.invalidate();
-    },
+    onSuccess: invalidateNotifications,
   });
   const markAllAsReadMutation = trpc.notification.markAllAsRead.useMutation({
-    onSuccess: () => {
-      utils.notification.getUnreadCount.invalidate();
-      utils.notification.getLatest.invalidate();
-    },
+    onSuccess: invalidateNotifications,
   });
   const clearReadMutation = trpc.notification.clearRead.useMutation({
-    onSuccess: () => {
-      utils.notification.getUnreadCount.invalidate();
-      utils.notification.getLatest.invalidate();
-    },
+    onSuccess: invalidateNotifications,
   });
 
   const unreadCount = unreadData?.count ?? 0;
+  const isClearingNotifications =
+    clearReadMutation.isPending || markAllAsReadMutation.isPending;
 
   const handleClearAll = async () => {
-    if (unreadCount > 0) {
-      await markAllAsReadMutation.mutateAsync();
+    try {
+      if (unreadCount > 0) {
+        await markAllAsReadMutation.mutateAsync();
+      }
+      await clearReadMutation.mutateAsync();
+    } catch (error) {
+      toast.error(getErrorMessage(error, "Failed to clear notifications"));
     }
-    clearReadMutation.mutate();
   };
 
   const handleLogout = async () => {
@@ -106,7 +114,10 @@ export function Header() {
 
   return (
     <header className="sticky top-0 z-50 w-full border-b border-border bg-background shadow-elevation-xs">
-      <a href="#main-content" className="sr-only focus:not-sr-only focus:absolute focus:top-4 focus:left-4 focus:z-50 focus:px-4 focus:py-2 focus:bg-white focus:text-black focus:rounded focus:shadow-lg focus:outline-2 focus:outline-offset-2">
+      <a
+        href="#main-content"
+        className="sr-only focus:not-sr-only focus:absolute focus:left-4 focus:top-4 focus:z-50 focus:rounded focus:bg-white focus:px-4 focus:py-2 focus:text-black focus:shadow-lg focus:outline-2 focus:outline-offset-2"
+      >
         Skip to main content
       </a>
       <div className="container mx-auto flex h-16 items-center justify-between px-4">
@@ -128,46 +139,47 @@ export function Header() {
           </SheetContent>
         </Sheet>
 
-        {/* Logo */}
-        <Link href="/" aria-label="PlankMarket home">
-          <Logo variant="full" size="sm" className="sm:hidden" />
-          <Logo variant="full" size="md" className="hidden sm:flex" />
+        {/* Single Logo instance avoids duplicate priority image preloads */}
+        <Link href="/" aria-label="PlankMarket home" className="shrink-0">
+          <Logo
+            variant="full"
+            size="md"
+            className="origin-left scale-90 sm:scale-100"
+          />
         </Link>
 
         {/* Navigation */}
-        <nav className="hidden items-center gap-6 lg:flex" aria-label="Primary navigation">
-          <Link
-            href="/listings"
-            className="link-animated text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-          >
-            Browse
-          </Link>
-          <Link
-            href={sellHref}
-            className="link-animated text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-          >
-            Sell Inventory
-          </Link>
-          <Link
-            href="/how-it-works"
-            className="link-animated text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-          >
-            How It Works
-          </Link>
-          <Link
-            href="/pricing"
-            className="link-animated text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-          >
-            Pricing
-          </Link>
-          <Link
-            href="/blog"
-            className="link-animated text-sm font-medium text-muted-foreground hover:text-foreground transition-colors"
-          >
-            Blog
-          </Link>
+        <nav
+          className="hidden items-center gap-6 lg:flex"
+          aria-label="Primary navigation"
+        >
+          {[
+            { href: "/listings", label: "Browse" },
+            { href: sellHref, label: "Sell Inventory" },
+            { href: "/how-it-works", label: "How It Works" },
+            { href: "/pricing", label: "Pricing" },
+            { href: "/blog", label: "Blog" },
+          ].map((link) => {
+            const active = isNavLinkActive(link.href);
+            return (
+              <Link
+                key={link.href}
+                href={link.href}
+                aria-current={active ? "page" : undefined}
+                className={cn(
+                  "link-animated text-sm font-medium transition-colors",
+                  active
+                    ? "text-foreground font-semibold"
+                    : "text-muted-foreground hover:text-foreground"
+                )}
+              >
+                {link.label}
+              </Link>
+            );
+          })}
           <Link
             href={proHref}
+            aria-current={isNavLinkActive(proHref) ? "page" : undefined}
             className="inline-flex items-center gap-1.5 rounded-full bg-gradient-to-b from-amber-400 to-amber-500 px-3 py-1 text-xs font-semibold text-amber-950 shadow-sm transition-all hover:brightness-110"
           >
             <Crown className="h-3 w-3" aria-hidden="true" />
@@ -227,39 +239,52 @@ export function Header() {
                     variant="ghost"
                     size="icon"
                     className="relative text-muted-foreground hover:text-foreground"
-                    aria-label="Notifications"
+                    aria-label={
+                      unreadCount > 0
+                        ? `Notifications (${unreadCount} unread)`
+                        : "Notifications"
+                    }
                   >
-                    <Bell className="h-4 w-4" />
+                    <Bell className="h-4 w-4" aria-hidden="true" />
                     {unreadCount > 0 && (
-                      <span className="absolute -top-0.5 -right-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white">
+                      <span
+                        aria-hidden="true"
+                        className="absolute -right-0.5 -top-0.5 flex h-4 min-w-4 items-center justify-center rounded-full bg-red-500 px-1 text-[10px] font-bold text-white"
+                      >
                         {unreadCount > 99 ? "99+" : unreadCount}
                       </span>
                     )}
                   </Button>
                 </DropdownMenuTrigger>
-                <DropdownMenuContent align="end" className="w-[calc(100vw-2rem)] sm:w-80 max-h-[70vh] overflow-y-auto">
+                <DropdownMenuContent
+                  align="end"
+                  className="max-h-[70vh] w-[calc(100vw-2rem)] overflow-y-auto sm:w-80"
+                >
                   <DropdownMenuLabel className="flex items-center justify-between">
                     <span>Notifications</span>
                     <div className="flex items-center gap-2">
                       {unreadCount > 0 && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.preventDefault();
                             markAllAsReadMutation.mutate();
                           }}
-                          className="text-xs font-normal text-primary hover:underline"
+                          disabled={isClearingNotifications}
+                          className="text-xs font-normal text-primary hover:underline disabled:opacity-50"
                         >
                           Mark all read
                         </button>
                       )}
                       {latestNotifications && latestNotifications.length > 0 && (
                         <button
+                          type="button"
                           onClick={(e) => {
                             e.preventDefault();
-                            handleClearAll();
+                            void handleClearAll();
                           }}
-                          className="text-xs font-normal text-destructive hover:underline"
-                          disabled={clearReadMutation.isPending}
+                          className="text-xs font-normal text-destructive hover:underline disabled:opacity-50"
+                          disabled={isClearingNotifications}
                         >
                           Clear all
                         </button>
@@ -272,33 +297,37 @@ export function Header() {
                       {latestNotifications.map((notification) => (
                         <DropdownMenuItem
                           key={notification.id}
-                          className="flex items-start gap-3 cursor-pointer py-3"
+                          className="flex cursor-pointer items-start gap-3 py-3"
                           onClick={() => {
                             if (!notification.read) {
-                              markAsReadMutation.mutate({ id: notification.id });
+                              markAsReadMutation.mutate({
+                                id: notification.id,
+                              });
                             }
-                            const href = getNotificationHref(notification, user?.role);
+                            const href = getNotificationHref(
+                              notification,
+                              user?.role
+                            );
                             if (href) {
                               router.push(href);
                             }
                           }}
                         >
                           <div className="mt-0.5">
-                            {!notification.read && (
+                            {!notification.read ? (
                               <div className="h-2 w-2 rounded-full bg-primary" />
-                            )}
-                            {notification.read && (
+                            ) : (
                               <div className="h-2 w-2" />
                             )}
                           </div>
-                          <div className="flex-1 min-w-0">
+                          <div className="min-w-0 flex-1">
                             <p className="text-sm font-medium leading-tight">
                               {notification.title}
                             </p>
-                            <p className="text-xs text-muted-foreground mt-0.5 leading-tight">
+                            <p className="mt-0.5 text-xs leading-tight text-muted-foreground">
                               {truncate(notification.message, 80)}
                             </p>
-                            <p className="text-xs text-muted-foreground mt-1">
+                            <p className="mt-1 text-xs text-muted-foreground">
                               {formatRelativeTime(notification.createdAt)}
                             </p>
                           </div>
@@ -309,7 +338,7 @@ export function Header() {
                       ))}
                       <DropdownMenuSeparator />
                       <DropdownMenuItem
-                        className="justify-center text-sm text-primary cursor-pointer"
+                        className="cursor-pointer justify-center text-sm text-primary"
                         onClick={() => router.push("/notifications")}
                       >
                         View all notifications
@@ -331,11 +360,9 @@ export function Header() {
                     aria-label="Open user menu"
                   >
                     <div className="flex h-8 w-8 items-center justify-center rounded-full bg-primary/10">
-                      <User className="h-4 w-4 text-primary" />
+                      <User className="h-4 w-4 text-primary" aria-hidden="true" />
                     </div>
-                    <span className="hidden md:inline text-sm">
-                      {user.name}
-                    </span>
+                    <span className="hidden text-sm md:inline">{user.name}</span>
                   </Button>
                 </DropdownMenuTrigger>
                 <DropdownMenuContent align="end" className="w-56">
@@ -348,20 +375,17 @@ export function Header() {
                     </div>
                   </DropdownMenuLabel>
                   <DropdownMenuSeparator />
-                  <DropdownMenuItem
-                    onClick={() =>
-                      router.push(getDashboardPath(user.role))
-                    }
-                  >
-                    <LayoutDashboard className="mr-2 h-4 w-4" />
-                    Dashboard
-                  </DropdownMenuItem>
-                  {user.role === "admin" && (
-                    <DropdownMenuItem
-                      onClick={() => router.push("/admin")}
-                    >
+                  {user.role === "admin" ? (
+                    <DropdownMenuItem onClick={() => router.push("/admin")}>
                       <Shield className="mr-2 h-4 w-4" />
                       Admin Panel
+                    </DropdownMenuItem>
+                  ) : (
+                    <DropdownMenuItem
+                      onClick={() => router.push(getDashboardPath(user.role))}
+                    >
+                      <LayoutDashboard className="mr-2 h-4 w-4" />
+                      Dashboard
                     </DropdownMenuItem>
                   )}
                   <DropdownMenuItem
@@ -378,16 +402,14 @@ export function Header() {
                     <Bell className="mr-2 h-4 w-4" />
                     Notifications
                     {unreadCount > 0 && (
-                      <span className="ml-auto text-xs bg-primary text-primary-foreground rounded-full px-1.5 py-0.5">
+                      <span className="ml-auto rounded-full bg-primary px-1.5 py-0.5 text-xs text-primary-foreground">
                         {unreadCount}
                       </span>
                     )}
                   </DropdownMenuItem>
                   <DropdownMenuItem
                     onClick={() =>
-                      router.push(
-                        `${getDashboardPath(user.role)}/settings`
-                      )
+                      router.push(`${getDashboardPath(user.role)}/settings`)
                     }
                   >
                     <Settings className="mr-2 h-4 w-4" />
@@ -403,14 +425,17 @@ export function Header() {
             </>
           ) : (
             <div className="flex items-center gap-2">
-              <Link href="/login" className="hidden sm:block">
-                <Button variant="ghost" size="sm" className="text-muted-foreground hover:text-foreground">
-                  Sign in
-                </Button>
-              </Link>
-              <Link href="/register">
-                <Button size="sm">Create Account</Button>
-              </Link>
+              <Button
+                asChild
+                variant="ghost"
+                size="sm"
+                className="hidden text-muted-foreground hover:text-foreground sm:inline-flex"
+              >
+                <Link href="/login">Sign in</Link>
+              </Button>
+              <Button asChild size="sm">
+                <Link href="/register">Create Account</Link>
+              </Button>
             </div>
           )}
         </div>

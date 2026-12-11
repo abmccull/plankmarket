@@ -7,7 +7,7 @@ import { trpc } from "@/lib/trpc/client";
 import { Button } from "@/components/ui/button";
 import { Progress } from "@/components/ui/progress";
 import { cn, getErrorMessage } from "@/lib/utils";
-import { Upload, X, GripVertical, AlertCircle } from "lucide-react";
+import { Upload, X, ArrowUp, ArrowDown, AlertCircle } from "lucide-react";
 import { toast } from "sonner";
 import Image from "next/image";
 
@@ -25,24 +25,36 @@ interface UploadedImage {
 }
 
 export function PhotoUpload({ onImagesChange, initialMediaIds = [] }: PhotoUploadProps) {
-  const initialIds = useRef(initialMediaIds);
-  const hydrated = useRef(initialIds.current.length === 0);
+  const [initialIds] = useState(() => initialMediaIds);
+  const [hasHydrated, setHasHydrated] = useState(() => initialMediaIds.length === 0);
+  const missingMediaNotifiedRef = useRef(false);
   const { data: restoredMedia, isLoading: isRestoring, error: restoreError } = trpc.upload.getOwnedMedia.useQuery(
-    { ids: initialIds.current }, { enabled: initialIds.current.length > 0, refetchOnWindowFocus: false },
+    { ids: initialIds }, { enabled: initialIds.length > 0, refetchOnWindowFocus: false },
   );
   const [uploadedImages, setUploadedImages] = useState<UploadedImage[]>([]);
   const [isUploading, setIsUploading] = useState(false);
   const [uploadProgress, setUploadProgress] = useState(0);
 
+  if (!hasHydrated && restoredMedia) {
+    setHasHydrated(true);
+    setUploadedImages(
+      restoredMedia.map((item, sortOrder) => ({
+        id: item.id,
+        url: item.url,
+        fileName: item.fileName ?? "Photo",
+        sortOrder,
+      })),
+    );
+  }
+
   useEffect(() => {
-    if (hydrated.current || !restoredMedia) return;
-    hydrated.current = true;
-    setUploadedImages(restoredMedia.map((item, sortOrder) => ({ id: item.id, url: item.url, fileName: item.fileName ?? "Photo", sortOrder })));
-    if (restoredMedia.length !== initialIds.current.length) {
+    if (!restoredMedia || missingMediaNotifiedRef.current) return;
+    missingMediaNotifiedRef.current = true;
+    if (restoredMedia.length !== initialIds.length) {
       toast.error("Some saved photos are no longer available. Review the remaining photos before saving.");
       onImagesChange(restoredMedia.map((item) => item.id));
     }
-  }, [restoredMedia, onImagesChange]);
+  }, [initialIds.length, onImagesChange, restoredMedia]);
 
   const { startUpload } = useUploadThing("listingImageUploader", {
     onClientUploadComplete: async (files) => {
@@ -242,7 +254,7 @@ export function PhotoUpload({ onImagesChange, initialMediaIds = [] }: PhotoUploa
                   disabled={index === 0}
                   aria-label="Move image up"
                 >
-                  <GripVertical className="h-4 w-4 rotate-180" />
+                  <ArrowUp className="h-4 w-4" aria-hidden="true" />
                 </Button>
                 <Button
                   type="button"
@@ -253,7 +265,7 @@ export function PhotoUpload({ onImagesChange, initialMediaIds = [] }: PhotoUploa
                   disabled={index === uploadedImages.length - 1}
                   aria-label="Move image down"
                 >
-                  <GripVertical className="h-4 w-4" />
+                  <ArrowDown className="h-4 w-4" aria-hidden="true" />
                 </Button>
                 <Button
                   type="button"

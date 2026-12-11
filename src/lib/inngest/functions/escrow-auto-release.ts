@@ -95,6 +95,9 @@ export async function releaseSellerPayout(
           escrowStatus: orders.escrowStatus,
           stripePaymentIntentId: orders.stripePaymentIntentId,
           stripeTransferId: orders.stripeTransferId,
+          taxLiability: orders.taxLiability,
+          taxStatus: orders.taxStatus,
+          stripeTaxTransactionId: orders.stripeTaxTransactionId,
           selectedQuoteId: orders.selectedQuoteId,
           shippedAt: orders.shippedAt,
           shipmentQuoteId: shipments.quoteId,
@@ -159,6 +162,15 @@ export async function releaseSellerPayout(
         .limit(1);
       if (openDispute) {
         return { released: false, reason: "Order has an open dispute" };
+      }
+
+      if (
+        order.taxLiability === "platform" &&
+        (order.taxStatus !== "committed" || !order.stripeTaxTransactionId)
+      ) {
+        throw new Error(
+          `Order ${order.id} platform tax transaction is not committed (${order.taxStatus ?? "unknown"})`,
+        );
       }
 
       if (

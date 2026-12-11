@@ -340,4 +340,105 @@ describe("preferences active-listing default application", () => {
     expect(conflictUpdates[0]).not.toHaveProperty("profileComplete");
     expect(conflictUpdates[0]).not.toHaveProperty("completedAt");
   });
+
+  it("preserves explicit null, false, and empty arrays in upsert values and conflict updates", async () => {
+    const insertedValues: Array<Record<string, unknown>> = [];
+    const conflictUpdates: Array<Record<string, unknown>> = [];
+    const insert = vi.fn(() => {
+      const builder = {
+        values: vi.fn((values: Record<string, unknown>) => {
+          insertedValues.push(values);
+          return builder;
+        }),
+        onConflictDoUpdate: vi.fn(
+          (config: { set: Record<string, unknown> }) => {
+            conflictUpdates.push(config.set);
+            return builder;
+          },
+        ),
+        returning: vi.fn().mockResolvedValue([{ id: "preferences-1" }]),
+      };
+      return builder;
+    });
+
+    const buyerCaller = createCaller({
+      ...createCallerContext({ insert }),
+      user: {
+        id: "22222222-2222-4222-8222-222222222222",
+        role: "buyer" as const,
+        active: true,
+        verificationStatus: "verified",
+        businessName: "Buyer Co",
+        name: "Buyer User",
+        proStatus: "free",
+        proExpiresAt: null,
+      },
+    } as Parameters<typeof createCaller>[0]);
+
+    await buyerCaller.preferences.upsert({
+      role: "buyer",
+      preferredZip: null,
+      preferredRadiusMiles: null,
+      preferredMaterialTypes: [],
+      priceMaxPerSqFt: null,
+      waterproofRequired: false,
+    });
+
+    expect(insertedValues[0]).toMatchObject({
+      preferredZip: null,
+      preferredRadiusMiles: null,
+      preferredMaterialTypes: [],
+      priceMaxPerSqFt: null,
+      waterproofRequired: false,
+    });
+    expect(conflictUpdates[0]).toMatchObject({
+      preferredZip: null,
+      preferredRadiusMiles: null,
+      preferredMaterialTypes: [],
+      priceMaxPerSqFt: null,
+      waterproofRequired: false,
+    });
+  });
+
+  it("scores avgLotSqFt (not minLotSqFt) for seller profile completion", async () => {
+    const insertedValues: Array<Record<string, unknown>> = [];
+    const insert = vi.fn(() => {
+      const builder = {
+        values: vi.fn((values: Record<string, unknown>) => {
+          insertedValues.push(values);
+          return builder;
+        }),
+        onConflictDoUpdate: vi.fn(() => builder),
+        returning: vi.fn().mockResolvedValue([{ id: "preferences-1" }]),
+      };
+      return builder;
+    });
+    const sellerCaller = createCaller(createCallerContext({ insert }));
+
+    // 5 of 7 core fields (originZip, shipCapable, typicalMaterialTypes, avgLotSqFt, pricingStyle) => ceil(7 * 0.7) = 5 -> complete!
+    await sellerCaller.preferences.upsert({
+      role: "seller",
+      originZip: "30301",
+      shipCapable: true,
+      typicalMaterialTypes: ["hardwood"],
+      avgLotSqFt: 5000,
+      pricingStyle: "negotiable",
+    });
+
+    expect(insertedValues[0]?.profileComplete).toBe(true);
+
+    const statusCaller = createCaller(
+      createCallerContext({
+        query: {
+          userPreferences: {
+            findFirst: vi.fn().mockResolvedValue(null),
+          },
+        },
+      }),
+    );
+
+    const completion = await statusCaller.preferences.getCompletionStatus();
+    expect(completion.missingFields).toContain("avgLotSqFt");
+    expect(completion.missingFields).not.toContain("minLotSqFt");
+  });
 });

@@ -1,17 +1,28 @@
 "use client";
 
+import Link from "next/link";
 import { useParams } from "next/navigation";
 import { trpc } from "@/lib/trpc/client";
+import { Button } from "@/components/ui/button";
 import {
   Card,
   CardContent,
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { Separator } from "@/components/ui/separator";
 import { OrderStatusBadge } from "@/components/dashboard/status-badge";
 import { formatCurrency, formatSqFt, formatDate } from "@/lib/utils";
-import { Loader2, Package, MapPin, Truck, Store, Star } from "lucide-react";
+import {
+  ArrowLeft,
+  Loader2,
+  Package,
+  MapPin,
+  Truck,
+  Store,
+  Star,
+} from "lucide-react";
 import { OrderRecoveryPanel } from "@/components/shipping/order-recovery-panel";
 import TrackingTimeline from "@/components/shipping/tracking-timeline";
 import { LeaveReviewForm } from "@/components/reviews/leave-review-form";
@@ -24,7 +35,13 @@ export default function BuyerOrderDetailPage() {
   const params = useParams();
   const orderId = params.id as string;
 
-  const { data: order, isLoading } = trpc.order.getById.useQuery({
+  const {
+    data: order,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = trpc.order.getById.useQuery({
     id: orderId,
   });
 
@@ -41,24 +58,67 @@ export default function BuyerOrderDetailPage() {
     );
   }
 
-  if (!order) {
+  if (isError) {
     return (
-      <div className="text-center py-12">
-        <h1 className="text-2xl font-bold">Order Not Found</h1>
+      <div className="max-w-4xl space-y-6">
+        <Button variant="ghost" size="sm" asChild className="-ml-2">
+          <Link href="/buyer/orders">
+            <ArrowLeft className="mr-1.5 h-4 w-4" />
+            Back to My Orders
+          </Link>
+        </Button>
+        <QueryErrorState
+          title="We couldn't load this order"
+          description="Check your connection and try loading your order details again."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+          secondaryAction={{ label: "Back to My Orders", href: "/buyer/orders" }}
+        />
       </div>
     );
   }
 
+  if (!order) {
+    return (
+      <div className="text-center py-12 space-y-4">
+        <h1 className="text-2xl font-bold">Order Not Found</h1>
+        <Button variant="outline" asChild>
+          <Link href="/buyer/orders">
+            <ArrowLeft className="mr-1.5 h-4 w-4" />
+            Back to My Orders
+          </Link>
+        </Button>
+      </div>
+    );
+  }
+
+  const buyerReview = orderReviews?.buyerToSeller;
+  const hasSubRatings = Boolean(
+    buyerReview &&
+      (buyerReview.communicationRating != null ||
+        buyerReview.accuracyRating != null ||
+        buyerReview.shippingRating != null),
+  );
+
   return (
     <div className="max-w-4xl space-y-6">
-      <div className="flex items-center justify-between">
-        <div>
-          <h1 className="text-2xl font-bold">Order {order.orderNumber}</h1>
-          <p className="text-muted-foreground text-sm">
-            Placed on {formatDate(order.createdAt)}
-          </p>
+      <div className="space-y-3">
+        <Button variant="ghost" size="sm" asChild className="-ml-2">
+          <Link href="/buyer/orders">
+            <ArrowLeft className="mr-1.5 h-4 w-4" />
+            Back to My Orders
+          </Link>
+        </Button>
+
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <h1 className="text-2xl font-bold">Order {order.orderNumber}</h1>
+            <p className="text-muted-foreground text-sm">
+              Placed on {formatDate(order.createdAt)}
+            </p>
+          </div>
+          <OrderStatusBadge status={order.status as OrderStatus} />
         </div>
-        <OrderStatusBadge status={order.status as OrderStatus} />
       </div>
 
       <div className="grid md:grid-cols-2 gap-6">
@@ -71,11 +131,14 @@ export default function BuyerOrderDetailPage() {
             </CardTitle>
           </CardHeader>
           <CardContent className="space-y-3 text-sm">
-            <div className="flex justify-between">
-              <span className="text-muted-foreground">Listing</span>
-              <span className="font-medium text-right max-w-[200px] truncate">
+            <div className="flex justify-between gap-3">
+              <span className="text-muted-foreground shrink-0">Listing</span>
+              <Link
+                href={`/listings/${order.listingId}`}
+                className="font-medium text-right max-w-[220px] truncate text-primary hover:underline underline-offset-4"
+              >
                 {order.listing.title}
-              </span>
+              </Link>
             </div>
             <div className="flex justify-between">
               <span className="text-muted-foreground">Quantity</span>
@@ -111,7 +174,8 @@ export default function BuyerOrderDetailPage() {
                 total remains the persisted order total shown below.
               </p>
             )}
-            {order.shippingPrice &&
+            {order.shippingPrice != null &&
+              order.shippingPrice > 0 &&
               (order.sellerFreightContribution > 0 ? (
                 <>
                   <div className="flex justify-between">
@@ -216,7 +280,7 @@ export default function BuyerOrderDetailPage() {
       </div>
 
       {/* Shipment Tracking (Priority1 orders) */}
-      <OrderRecoveryPanel orderId={orderId} />
+      <OrderRecoveryPanel orderId={orderId} orderStatus={order.status} />
       {order.selectedQuoteId && <TrackingTimeline orderId={orderId} />}
 
       <TransactionTimeline order={order} audience="buyer" />
@@ -232,36 +296,32 @@ export default function BuyerOrderDetailPage() {
           </CardHeader>
           <CardContent className="space-y-6">
             {/* Buyer's review of seller */}
-            {orderReviews?.buyerToSeller ? (
+            {buyerReview ? (
               <div>
                 <p className="text-sm font-medium mb-2">Your Review</p>
                 <ReviewCard
                   reviewerName="You"
-                  date={new Date(orderReviews.buyerToSeller.createdAt)}
-                  rating={orderReviews.buyerToSeller.rating}
-                  title={orderReviews.buyerToSeller.title ?? undefined}
-                  comment={orderReviews.buyerToSeller.comment ?? ""}
+                  date={new Date(buyerReview.createdAt)}
+                  rating={buyerReview.rating}
+                  title={buyerReview.title ?? undefined}
+                  comment={buyerReview.comment ?? ""}
                   subRatings={
-                    orderReviews.buyerToSeller.communicationRating
+                    hasSubRatings
                       ? {
                           communication:
-                            orderReviews.buyerToSeller.communicationRating ??
-                            undefined,
-                          accuracy:
-                            orderReviews.buyerToSeller.accuracyRating ??
-                            undefined,
-                          shipping:
-                            orderReviews.buyerToSeller.shippingRating ??
-                            undefined,
+                            buyerReview.communicationRating ?? undefined,
+                          accuracy: buyerReview.accuracyRating ?? undefined,
+                          shipping: buyerReview.shippingRating ?? undefined,
                         }
                       : undefined
                   }
                   sellerResponse={
-                    orderReviews.buyerToSeller.sellerResponse
+                    buyerReview.sellerResponse
                       ? {
-                          message: orderReviews.buyerToSeller.sellerResponse,
+                          message: buyerReview.sellerResponse,
                           date: new Date(
-                            orderReviews.buyerToSeller.sellerRespondedAt!
+                            buyerReview.sellerRespondedAt ??
+                              buyerReview.createdAt,
                           ),
                         }
                       : undefined
@@ -302,3 +362,4 @@ export default function BuyerOrderDetailPage() {
     </div>
   );
 }
+

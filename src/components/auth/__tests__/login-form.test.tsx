@@ -254,6 +254,7 @@ describe("LoginPage", () => {
 
     await waitFor(() => {
       expect(toast.error).toHaveBeenCalled();
+      expect(screen.getByRole("alert")).toBeInTheDocument();
     });
 
     expect(mockPush).not.toHaveBeenCalled();
@@ -294,6 +295,22 @@ describe("LoginPage", () => {
     );
   });
 
+  it("toggles password visibility via the inline show/hide control", async () => {
+    const user = userEvent.setup();
+    render(<LoginPage />);
+
+    const passwordInput = screen.getByLabelText(/^password$/i);
+    const toggleBtn = screen.getByRole("button", { name: /show password/i });
+    expect(passwordInput).toHaveAttribute("type", "password");
+
+    await user.click(toggleBtn);
+    expect(passwordInput).toHaveAttribute("type", "text");
+    expect(screen.getByRole("button", { name: /hide password/i })).toHaveAttribute(
+      "aria-pressed",
+      "true",
+    );
+  });
+
   it("supports keyboard-first navigation through the login form", async () => {
     const user = userEvent.setup();
     render(<LoginPage />);
@@ -305,7 +322,10 @@ describe("LoginPage", () => {
     expect(screen.getByRole("link", { name: /forgot password/i })).toHaveFocus();
 
     await user.tab();
-    expect(screen.getByLabelText(/password/i)).toHaveFocus();
+    expect(screen.getByLabelText(/^password$/i)).toHaveFocus();
+
+    await user.tab();
+    expect(screen.getByRole("button", { name: /show password/i })).toHaveFocus();
 
     await user.tab();
     expect(screen.getByRole("button", { name: /sign in/i })).toHaveFocus();

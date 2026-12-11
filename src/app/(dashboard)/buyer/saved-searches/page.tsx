@@ -6,6 +6,7 @@ import { trpc } from "@/lib/trpc/client";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import {
   Loader2,
   Search,
@@ -35,9 +36,15 @@ const FREQUENCY_LABELS: Record<string, string> = {
 
 export default function SavedSearchesPage() {
   const router = useRouter();
+  const utils = trpc.useUtils();
   const { isPro } = useProStatus();
-  const { data: searches, isLoading, refetch } =
-    trpc.search.getMySavedSearches.useQuery();
+  const {
+    data: searches,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = trpc.search.getMySavedSearches.useQuery();
   const deleteSearch = trpc.search.deleteSavedSearch.useMutation();
 
   const [editingSearch, setEditingSearch] = useState<SavedSearch | null>(null);
@@ -51,7 +58,7 @@ export default function SavedSearchesPage() {
       await deleteSearch.mutateAsync({ id });
       toast.success("Search deleted");
       setConfirmDeleteId(null);
-      refetch();
+      await utils.search.getMySavedSearches.invalidate();
     } catch {
       toast.error("Failed to delete");
     }
@@ -64,7 +71,7 @@ export default function SavedSearchesPage() {
 
   return (
     <div className="space-y-6">
-      <div className="flex items-start justify-between gap-4">
+      <div className="flex flex-wrap items-start justify-between gap-4">
         <div>
           <h1 className="text-3xl font-bold">Saved Searches</h1>
           <p className="text-muted-foreground mt-1">
@@ -72,7 +79,7 @@ export default function SavedSearchesPage() {
           </p>
         </div>
         {!isPro && (
-          <div className="shrink-0 text-right">
+          <div className="shrink-0 text-left sm:text-right">
             <p className="text-sm font-medium text-muted-foreground">
               {searchCount}/{FREE_LIMITS.savedSearches} saved searches
             </p>
@@ -92,20 +99,28 @@ export default function SavedSearchesPage() {
         <div className="flex items-center justify-center py-12">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
-      ) : searches?.length === 0 ? (
+      ) : isError ? (
+        <QueryErrorState
+          title="We couldn't load your saved searches"
+          description="Check your connection and try loading your saved searches again."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+          secondaryAction={{ label: "Browse listings", href: "/listings" }}
+        />
+      ) : !searches || searches.length === 0 ? (
         <div className="text-center py-12 border rounded-lg bg-muted/20">
           <Search className="mx-auto h-12 w-12 text-muted-foreground mb-4" />
           <h3 className="text-lg font-semibold">No saved searches</h3>
           <p className="text-muted-foreground mt-1">
             Save a search from the Browse Listings page to get alerts.
           </p>
-          <Link href="/listings" className="mt-4 inline-block">
-            <Button>Browse Listings</Button>
-          </Link>
+          <Button asChild className="mt-4">
+            <Link href="/listings">Browse Listings</Link>
+          </Button>
         </div>
       ) : (
         <div className="space-y-3">
-          {searches?.map((search) => {
+          {searches.map((search) => {
             const badges = getFilterBadges(search.filters);
             const channels = (search.alertChannels as string[]) || ["email"];
             const frequency = (search.alertFrequency as string) || "instant";
@@ -120,18 +135,19 @@ export default function SavedSearchesPage() {
                   <div className="flex items-start justify-between gap-3">
                     <button
                       type="button"
-                      className="flex-1 text-left"
+                      className="flex-1 min-w-0 text-left"
                       onClick={() => handleCardClick(search)}
                     >
                       <div className="flex items-center gap-2">
-                        <h3 className="font-semibold text-base">
+                        <h3 className="font-semibold text-base truncate">
                           {search.name}
                         </h3>
-                        <ChevronRight className="h-4 w-4 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
+                        <ChevronRight className="h-4 w-4 shrink-0 text-muted-foreground opacity-0 group-hover:opacity-100 transition-opacity" />
                       </div>
                     </button>
                     <div className="flex items-center gap-1 shrink-0">
                       <Button
+                        type="button"
                         variant="ghost"
                         size="icon"
                         className="h-8 w-8"
@@ -139,24 +155,35 @@ export default function SavedSearchesPage() {
                           e.stopPropagation();
                           setEditingSearch(search);
                         }}
-                        title="Edit"
+                        title="Edit saved search"
+                        aria-label={`Edit saved search ${search.name}`}
                       >
                         <Pencil className="h-4 w-4" />
                       </Button>
                       {confirmDeleteId === search.id ? (
-                        <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
+                        <div
+                          className="flex items-center gap-1"
+                          onClick={(e) => e.stopPropagation()}
+                        >
                           <Button
+                            type="button"
                             variant="destructive"
                             size="sm"
                             className="h-8 text-xs"
+                            disabled={deleteSearch.isPending}
                             onClick={() => handleDelete(search.id)}
                           >
+                            {deleteSearch.isPending && (
+                              <Loader2 className="mr-1 h-3 w-3 animate-spin" />
+                            )}
                             Delete
                           </Button>
                           <Button
+                            type="button"
                             variant="ghost"
                             size="sm"
                             className="h-8 text-xs"
+                            disabled={deleteSearch.isPending}
                             onClick={() => setConfirmDeleteId(null)}
                           >
                             Cancel
@@ -164,6 +191,7 @@ export default function SavedSearchesPage() {
                         </div>
                       ) : (
                         <Button
+                          type="button"
                           variant="ghost"
                           size="icon"
                           className="h-8 w-8"
@@ -171,7 +199,8 @@ export default function SavedSearchesPage() {
                             e.stopPropagation();
                             setConfirmDeleteId(search.id);
                           }}
-                          title="Delete"
+                          title="Delete saved search"
+                          aria-label={`Delete saved search ${search.name}`}
                         >
                           <Trash2 className="h-4 w-4 text-destructive" />
                         </Button>
@@ -205,15 +234,13 @@ export default function SavedSearchesPage() {
 
                     {/* Alert status */}
                     {search.alertEnabled ? (
-                      <div className="flex items-center gap-3 mt-3 text-xs text-muted-foreground">
-                        <span className="flex items-center gap-1">
-                          {channels.includes("email") && (
-                            <>
-                              <Mail className="h-3.5 w-3.5" />
-                              Email
-                            </>
-                          )}
-                        </span>
+                      <div className="flex flex-wrap items-center gap-x-3 gap-y-1 mt-3 text-xs text-muted-foreground">
+                        {channels.includes("email") && (
+                          <span className="flex items-center gap-1">
+                            <Mail className="h-3.5 w-3.5" />
+                            Email
+                          </span>
+                        )}
                         {channels.includes("in_app") && (
                           <span className="flex items-center gap-1">
                             <Bell className="h-3.5 w-3.5" />
@@ -248,7 +275,7 @@ export default function SavedSearchesPage() {
             if (!open) setEditingSearch(null);
           }}
           onSaved={() => {
-            refetch();
+            void utils.search.getMySavedSearches.invalidate();
             setEditingSearch(null);
           }}
         />
@@ -256,3 +283,4 @@ export default function SavedSearchesPage() {
     </div>
   );
 }
+

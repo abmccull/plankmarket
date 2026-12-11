@@ -13,7 +13,7 @@ import {
   promotionCredits,
   agentConfigs,
 } from "@/server/db/schema";
-import { eq, and, sql, or, lte, isNull } from "drizzle-orm";
+import { eq, and, sql, or, lt, lte, isNull } from "drizzle-orm";
 import { env } from "@/env";
 import { inngest } from "@/lib/inngest/client";
 import {
@@ -23,7 +23,7 @@ import {
 import { releaseReservedInventory } from "@/server/services/inventory-reservation";
 import { stripe } from "@/lib/stripe";
 import { isStripeChargeRefunded } from "@/server/services/stripe-charge-state";
-import { PRO_MONTHLY_CREDIT } from "@/lib/pro";
+import { PRO_MONTHLY_CREDIT, PRO_PAST_DUE_GRACE_MS } from "@/lib/pro";
 import {
   reconcileOrderRefundLifecycleFromStripe,
   reconcileOrderRefundFromStripe,
@@ -63,11 +63,103 @@ function getStripeCustomerId(
   return typeof customer === "string" ? customer : customer.id;
 }
 
-function subscriptionEventIsCurrent(eventCreatedAt: Date) {
+function subscriptionEventIsCurrent(
+  eventCreatedAt: Date,
+  options?: { allowEqual?: boolean },
+) {
   return or(
     isNull(users.stripeSubscriptionEventCreatedAt),
-    lte(users.stripeSubscriptionEventCreatedAt, eventCreatedAt),
+    options?.allowEqual
+      ? lte(users.stripeSubscriptionEventCreatedAt, eventCreatedAt)
+      : lt(users.stripeSubscriptionEventCreatedAt, eventCreatedAt),
   );
+}
+
+async function resolveSubscriptionUserId(
+  subscription: Stripe.Subscription,
+): Promise<string | null> {
+  if (subscription.metadata?.userId) {
+    return subscription.metadata.userId;
+  }
+  const customerId = getStripeCustomerId(subscription.customer);
+  if (!customerId) return null;
+  const user = await db.query.users.findFirst({
+    where: eq(users.stripeCustomerId, customerId),
+    columns: { id: true },
+  });
+  return user?.id ?? null;
+}
+
+function getSubscriptionPeriodEndDate(
+  subscription: Stripe.Subscription,
+): Date | null {
+  const periodEnd =
+    subscription.items?.data?.[0]?.current_period_end ??
+    (subscription as unknown as { current_period_end?: number })
+      .current_period_end;
+  if (!periodEnd || !Number.isFinite(periodEnd)) return null;
+  return new Date(periodEnd * 1000);
+}
+
+async function restorePromotionCreditOnFailure(
+  paymentIntent: Stripe.PaymentIntent,
+): Promise<void> {
+  const now = new Date();
+  const creditAppliedDollars = Number(
+    paymentIntent.metadata?.creditApplied ?? 0,
+  );
+  const safeCreditDollars =
+    Number.isFinite(creditAppliedDollars) && creditAppliedDollars > 0
+      ? Math.round(creditAppliedDollars * 100) / 100
+      : 0;
+
+  await db.transaction(async (tx) => {
+    const promotionMatch = paymentIntent.metadata?.promotionId
+      ? or(
+          eq(listingPromotions.stripePaymentIntentId, paymentIntent.id),
+          and(
+            eq(listingPromotions.id, paymentIntent.metadata.promotionId),
+            isNull(listingPromotions.stripePaymentIntentId),
+          ),
+        )
+      : eq(listingPromotions.stripePaymentIntentId, paymentIntent.id);
+
+    const [failedPromotion] = await tx
+      .update(listingPromotions)
+      .set({
+        stripePaymentIntentId: paymentIntent.id,
+        paymentStatus: "failed",
+        isActive: false,
+        cancelledAt: now,
+      })
+      .where(
+        and(
+          promotionMatch,
+          eq(listingPromotions.paymentStatus, "pending"),
+          isNull(listingPromotions.cancelledAt),
+        ),
+      )
+      .returning({
+        id: listingPromotions.id,
+        sellerId: listingPromotions.sellerId,
+      });
+
+    if (failedPromotion && safeCreditDollars > 0) {
+      await tx
+        .insert(promotionCredits)
+        .values({
+          userId: failedPromotion.sellerId,
+          amount: safeCreditDollars,
+          usedAmount: 0,
+          source: "refund",
+          stripeInvoiceId: `promotion-credit-restore:${failedPromotion.id}`,
+          expiresAt: new Date(now.getTime() + 90 * 24 * 60 * 60 * 1000),
+        })
+        .onConflictDoNothing({
+          target: promotionCredits.stripeInvoiceId,
+        });
+    }
+  });
 }
 
 const webhookSecret = env.STRIPE_WEBHOOK_SECRET;
@@ -225,18 +317,110 @@ export async function processStripeWebhookEvent(eventId: string) {
         const paymentIntent = event.data.object as Stripe.PaymentIntent;
 
         if (paymentIntent.metadata.type === "promotion") {
-          // Promotion payment succeeded — activate the promotion
-          const { listingId, tier, durationDays } = paymentIntent.metadata;
-          if (listingId) {
-            const now = new Date();
+          const now = new Date();
+          const promotionMatch = paymentIntent.metadata.promotionId
+            ? or(
+                eq(listingPromotions.stripePaymentIntentId, paymentIntent.id),
+                and(
+                  eq(listingPromotions.id, paymentIntent.metadata.promotionId),
+                  isNull(listingPromotions.stripePaymentIntentId),
+                ),
+              )
+            : eq(listingPromotions.stripePaymentIntentId, paymentIntent.id);
+          const outcome = await db.transaction(async (tx) => {
+            const [promotion] = await tx
+              .select({
+                id: listingPromotions.id,
+                listingId: listingPromotions.listingId,
+                sellerId: listingPromotions.sellerId,
+                tier: listingPromotions.tier,
+                durationDays: listingPromotions.durationDays,
+                pricePaid: listingPromotions.pricePaid,
+                paymentStatus: listingPromotions.paymentStatus,
+                cancelledAt: listingPromotions.cancelledAt,
+              })
+              .from(listingPromotions)
+              .where(promotionMatch)
+              .for("update");
+
+            if (
+              !promotion ||
+              promotion.paymentStatus !== "pending" ||
+              promotion.cancelledAt
+            ) {
+              return { kind: "ignored" as const };
+            }
+
+            const creditAppliedDollars = Number(
+              paymentIntent.metadata.creditApplied ?? 0,
+            );
+            const expectedCashCents = Math.max(
+              0,
+              Math.round(Number(promotion.pricePaid) * 100) -
+                Math.round(
+                  (Number.isFinite(creditAppliedDollars) &&
+                  creditAppliedDollars > 0
+                    ? creditAppliedDollars
+                    : 0) * 100,
+                ),
+            );
+            const receivedCents =
+              paymentIntent.amount_received || paymentIntent.amount;
+            if (
+              paymentIntent.currency.toLowerCase() !== "usd" ||
+              receivedCents !== expectedCashCents
+            ) {
+              await tx
+                .update(listingPromotions)
+                .set({
+                  stripePaymentIntentId: paymentIntent.id,
+                  paymentStatus: "reconciliation_required",
+                  isActive: false,
+                  refundLastError: `Expected ${expectedCashCents} usd, received ${receivedCents} ${paymentIntent.currency}`,
+                })
+                .where(eq(listingPromotions.id, promotion.id));
+              return {
+                kind: "mismatch" as const,
+                promotionId: promotion.id,
+                expectedCashCents,
+                receivedCents,
+              };
+            }
+
+            const [listing] = await tx
+              .select({ id: listings.id, status: listings.status })
+              .from(listings)
+              .where(eq(listings.id, promotion.listingId))
+              .for("update");
+
+            if (!listing || listing.status !== "active") {
+              await tx
+                .update(listingPromotions)
+                .set({
+                  stripePaymentIntentId: paymentIntent.id,
+                  paymentStatus: "reconciliation_required",
+                  isActive: false,
+                  refundAmountCents: receivedCents,
+                  refundRequestedAt: now,
+                  refundLastError:
+                    "Listing was no longer active when promotion payment succeeded.",
+                })
+                .where(eq(listingPromotions.id, promotion.id));
+              return {
+                kind: "inactive_listing" as const,
+                promotionId: promotion.id,
+                receivedCents,
+              };
+            }
+
             const expiresAt = new Date(
-              now.getTime() +
-                parseInt(durationDays, 10) * 24 * 60 * 60 * 1000
+              now.getTime() + promotion.durationDays * 24 * 60 * 60 * 1000,
             );
 
-            await db
+            await tx
               .update(listingPromotions)
               .set({
+                stripePaymentIntentId: paymentIntent.id,
                 paymentStatus: "succeeded",
                 isActive: true,
                 startsAt: now,
@@ -244,22 +428,54 @@ export async function processStripeWebhookEvent(eventId: string) {
               })
               .where(
                 and(
-                  eq(
-                    listingPromotions.stripePaymentIntentId,
-                    paymentIntent.id
-                  )
-                )
+                  eq(listingPromotions.id, promotion.id),
+                  eq(listingPromotions.paymentStatus, "pending"),
+                  isNull(listingPromotions.cancelledAt),
+                ),
               );
 
-            // Denormalize onto listings row
-            await db
+            await tx
               .update(listings)
               .set({
-                promotionTier: tier as "spotlight" | "featured" | "premium",
+                promotionTier: promotion.tier,
                 promotionExpiresAt: expiresAt,
                 updatedAt: now,
               })
-              .where(eq(listings.id, listingId));
+              .where(
+                and(
+                  eq(listings.id, promotion.listingId),
+                  eq(listings.status, "active"),
+                ),
+              );
+
+            return { kind: "activated" as const };
+          });
+
+          if (outcome.kind === "mismatch") {
+            await openReconciliationCase(db, {
+              caseKey: `promotion-payment-mismatch:${outcome.promotionId}`,
+              type: "payment_mismatch",
+              source: "stripe",
+              severity: "critical",
+              title: "Promotion payment amount or currency mismatch",
+              summary: `Expected ${outcome.expectedCashCents} usd for promotion ${outcome.promotionId}, got ${outcome.receivedCents} ${paymentIntent.currency}.`,
+              externalReference: paymentIntent.id,
+              amountCents: outcome.receivedCents,
+              currency: paymentIntent.currency,
+            });
+          } else if (outcome.kind === "inactive_listing") {
+            await openReconciliationCase(db, {
+              caseKey: `promotion-inactive-listing:${outcome.promotionId}`,
+              type: "promotion_refund",
+              source: "stripe",
+              severity: "high",
+              title: "Promotion payment captured for inactive listing",
+              summary:
+                "Promotion payment succeeded after the listing became inactive and requires refund reconciliation.",
+              externalReference: paymentIntent.id,
+              amountCents: outcome.receivedCents,
+              currency: paymentIntent.currency,
+            });
           }
         } else {
           const orderId = paymentIntent.metadata.orderId;
@@ -663,16 +879,8 @@ export async function processStripeWebhookEvent(eventId: string) {
         const paymentIntent = event.data.object as Stripe.PaymentIntent;
 
         if (paymentIntent.metadata.type === "promotion") {
-          // Promotion payment failed
-          await db
-            .update(listingPromotions)
-            .set({ paymentStatus: "failed" })
-            .where(
-              eq(
-                listingPromotions.stripePaymentIntentId,
-                paymentIntent.id
-              )
-            );
+          // Promotion payment failed — restore any reserved promotion credits
+          await restorePromotionCreditOnFailure(paymentIntent);
         } else {
           const orderId = paymentIntent.metadata.orderId;
           if (orderId) {
@@ -826,7 +1034,18 @@ export async function processStripeWebhookEvent(eventId: string) {
           });
 
           if (order) {
-            const refundData = charge.refunds?.data ?? [];
+            let refundData = charge.refunds?.data ?? [];
+            if (
+              refundData.length === 0 &&
+              charge.id &&
+              typeof stripe.refunds?.list === "function"
+            ) {
+              const listedRefunds = await stripe.refunds.list({
+                charge: charge.id,
+                limit: 100,
+              });
+              refundData = listedRefunds?.data ?? [];
+            }
             // Embedded Stripe lists are not a safe chronological contract for
             // financial attribution. Select the newest successful refund by
             // its provider timestamp so partial-refund tax reversals bind to
@@ -1127,18 +1346,21 @@ export async function processStripeWebhookEvent(eventId: string) {
               })
               .where(eq(disputes.id, existingDispute.id));
 
+            const hasReversedTransfer =
+              Number(order.transferReversedAmount) > 0;
             const requiresTransferReconciliation =
               dispute.status === "won" &&
-              (!order.stripeTransferId ||
-                Number(order.transferReversedAmount) > 0);
+              (!order.stripeTransferId || hasReversedTransfer);
             const reconciliationMessage = requiresTransferReconciliation
               ? `Stripe dispute ${dispute.id} was won, but the seller transfer is absent or was reversed. A make-up transfer requires manual financial reconciliation.`
               : null;
             const restoredEscrowStatus =
               dispute.status === "won"
-                ? requiresTransferReconciliation
-                  ? "held"
-                  : "released"
+                ? hasReversedTransfer
+                  ? "disputed"
+                  : requiresTransferReconciliation
+                    ? "held"
+                    : "released"
                 : dispute.status === "lost"
                   ? "refunded"
                   : "disputed";
@@ -1156,6 +1378,15 @@ export async function processStripeWebhookEvent(eventId: string) {
                     return "partially_refunded";
                   })()
                 : "reconciliation_required";
+            const isUnshippedOrder = ["pending", "confirmed", "processing"].includes(
+              order.status,
+            );
+            const nextOrderStatus =
+              dispute.status === "lost"
+                ? isUnshippedOrder
+                  ? "cancelled"
+                  : "refunded"
+                : order.status;
             const chargebackAuditNote = `[Stripe chargeback ${dispute.status}: ${dispute.id}; amount $${(
               dispute.amount / 100
             ).toFixed(2)}; refunds ${
@@ -1166,8 +1397,15 @@ export async function processStripeWebhookEvent(eventId: string) {
             await tx
               .update(orders)
               .set({
+                status: nextOrderStatus,
                 paymentStatus: restoredPaymentStatus,
                 escrowStatus: restoredEscrowStatus,
+                ...(dispute.status === "lost" && isUnshippedOrder
+                  ? { cancelledAt: now }
+                  : {}),
+                ...(dispute.status === "lost" && !isUnshippedOrder
+                  ? { refundedAt: now }
+                  : {}),
                 transferFailedAt: requiresTransferReconciliation
                   ? now
                   : order.transferFailedAt,
@@ -1180,12 +1418,21 @@ export async function processStripeWebhookEvent(eventId: string) {
               })
               .where(eq(orders.id, order.id));
 
+            if (dispute.status === "lost" && isUnshippedOrder) {
+              await releaseReservedInventory({
+                db: tx,
+                orderId: order.id,
+                reason: "charge.dispute.closed_lost",
+              });
+            }
+
             return {
               kind: "closed" as const,
               order,
               disputeId: existingDispute.id,
               chargebackCaseKey,
               requiresTransferReconciliation,
+              hasReversedTransfer,
               reconciliationMessage,
             };
           });
@@ -1236,7 +1483,13 @@ export async function processStripeWebhookEvent(eventId: string) {
                 ),
               },
             });
+            // Only requeue automated payout when no seller transfer has been
+            // created/reversed yet. If a transfer was already reversed,
+            // escrowAutoRelease refuses payout (amount_reversed > 0), so keep
+            // the reconciliation case open for manual make-up transfer.
             if (
+              !closedState.hasReversedTransfer &&
+              !closedState.order.stripeTransferId &&
               closedState.order.shippedAt &&
               ["shipped", "delivered"].includes(closedState.order.status)
             ) {
@@ -1416,15 +1669,7 @@ export async function processStripeWebhookEvent(eventId: string) {
         const paymentIntent = event.data.object as Stripe.PaymentIntent;
 
         if (paymentIntent.metadata.type === "promotion") {
-          await db
-            .update(listingPromotions)
-            .set({ paymentStatus: "failed" })
-            .where(
-              eq(
-                listingPromotions.stripePaymentIntentId,
-                paymentIntent.id
-              )
-            );
+          await restorePromotionCreditOnFailure(paymentIntent);
         } else {
           const orderId = paymentIntent.metadata.orderId;
           if (orderId) {
@@ -1526,11 +1771,26 @@ export async function processStripeWebhookEvent(eventId: string) {
       case "customer.subscription.created": {
         const subscription = event.data
           .object as Stripe.Subscription;
-        const userId = subscription.metadata.userId;
+        const userId = await resolveSubscriptionUserId(subscription);
 
         if (userId) {
           const eventCreatedAt = new Date(event.created * 1000);
           const proStatus = mapStripeSubscriptionStatus(subscription.status);
+          let proExpiresAt: Date | null = null;
+          if (
+            subscription.status === "canceled" ||
+            subscription.cancel_at_period_end
+          ) {
+            const periodEnd = getSubscriptionPeriodEndDate(subscription);
+            if (periodEnd && periodEnd > new Date()) {
+              proExpiresAt = periodEnd;
+            }
+          } else if (subscription.status === "past_due") {
+            proExpiresAt = new Date(
+              eventCreatedAt.getTime() + PRO_PAST_DUE_GRACE_MS,
+            );
+          }
+
           const [updated] = await db
             .update(users)
             .set({
@@ -1541,6 +1801,7 @@ export async function processStripeWebhookEvent(eventId: string) {
                 proStatus === "active" || proStatus === "trialing"
                   ? new Date()
                   : null,
+              proExpiresAt,
               stripeSubscriptionEventCreatedAt: eventCreatedAt,
               updatedAt: new Date(),
             })
@@ -1572,7 +1833,7 @@ export async function processStripeWebhookEvent(eventId: string) {
       case "customer.subscription.updated": {
         const subscription = event.data
           .object as Stripe.Subscription;
-        const userId = subscription.metadata.userId;
+        const userId = await resolveSubscriptionUserId(subscription);
 
         if (userId) {
           const proStatus = mapStripeSubscriptionStatus(subscription.status);
@@ -1587,18 +1848,24 @@ export async function processStripeWebhookEvent(eventId: string) {
             updatedAt: new Date(),
           };
 
-          // If canceled, record when the subscription will actually end
-          if (subscription.status === "canceled") {
-            const cancelPeriodEnd =
-              subscription.items.data[0]?.current_period_end;
-            if (cancelPeriodEnd) {
-              const expiresDate = new Date(cancelPeriodEnd * 1000);
-              // Only set grace period if expiry is in the future
-              if (expiresDate > new Date()) {
-                updateFields.proExpiresAt = expiresDate;
-              }
-              // If already past, leave proExpiresAt null (immediate termination)
+          // If canceled or scheduled to cancel at period end, record when Pro access ends
+          if (
+            subscription.status === "canceled" ||
+            subscription.cancel_at_period_end
+          ) {
+            const expiresDate = getSubscriptionPeriodEndDate(subscription);
+            if (expiresDate && expiresDate > new Date()) {
+              updateFields.proExpiresAt = expiresDate;
             }
+          } else if (subscription.status === "past_due") {
+            const pastDueGraceExpiresAt = new Date(
+              eventCreatedAt.getTime() + PRO_PAST_DUE_GRACE_MS,
+            );
+            updateFields.proExpiresAt = sql`CASE
+              WHEN ${users.proStatus} = 'past_due' AND ${users.proExpiresAt} IS NOT NULL
+                THEN LEAST(${users.proExpiresAt}, ${pastDueGraceExpiresAt}::timestamptz)
+              ELSE ${pastDueGraceExpiresAt}::timestamptz
+            END`;
           }
 
           const [updated] = await db
@@ -1615,10 +1882,10 @@ export async function processStripeWebhookEvent(eventId: string) {
           // Notify on payment issues
           if (updated && subscription.status === "past_due") {
             await inngest.send({
-                id: `subscription-payment-failed:${event.id}`,
-                name: "subscription/payment-failed",
-                data: { userId },
-              });
+              id: `subscription-payment-failed:${event.id}`,
+              name: "subscription/payment-failed",
+              data: { userId },
+            });
           }
         }
         break;
@@ -1627,7 +1894,7 @@ export async function processStripeWebhookEvent(eventId: string) {
       case "customer.subscription.deleted": {
         const subscription = event.data
           .object as Stripe.Subscription;
-        const userId = subscription.metadata.userId;
+        const userId = await resolveSubscriptionUserId(subscription);
 
         if (userId) {
           const eventCreatedAt = new Date(event.created * 1000);
@@ -1644,7 +1911,10 @@ export async function processStripeWebhookEvent(eventId: string) {
             .where(
               and(
                 eq(users.id, userId),
-                subscriptionEventIsCurrent(eventCreatedAt),
+                eq(users.stripeSubscriptionId, subscription.id),
+                subscriptionEventIsCurrent(eventCreatedAt, {
+                  allowEqual: true,
+                }),
               ),
             )
             .returning({ id: users.id });
@@ -1663,12 +1933,12 @@ export async function processStripeWebhookEvent(eventId: string) {
       case "invoice.payment_succeeded": {
         const invoice = event.data.object as Stripe.Invoice;
 
-        // Only process subscription renewals (parent.type = subscription_details)
+        // Only process paid subscription invoices (skip $0 trial/proration/void invoices)
         const isSubscriptionInvoice =
           invoice.parent?.type === "subscription_details" &&
           invoice.parent.subscription_details?.subscription;
 
-        if (isSubscriptionInvoice) {
+        if (isSubscriptionInvoice && (invoice.amount_paid ?? 0) > 0) {
           const customerId =
             typeof invoice.customer === "string"
               ? invoice.customer
@@ -1724,10 +1994,15 @@ export async function processStripeWebhookEvent(eventId: string) {
         const invoice = event.data.object as Stripe.Invoice;
 
         // Only process subscription invoices (skip one-off invoices)
-        const isSubscriptionInvoice =
-          invoice.parent?.type === "subscription_details" &&
-          invoice.parent.subscription_details?.subscription;
-        if (!isSubscriptionInvoice) break;
+        const rawSubscription =
+          invoice.parent?.type === "subscription_details"
+            ? invoice.parent.subscription_details?.subscription
+            : null;
+        const subscriptionId =
+          typeof rawSubscription === "string"
+            ? rawSubscription
+            : rawSubscription?.id ?? null;
+        if (!subscriptionId) break;
 
         const customerId =
           typeof invoice.customer === "string"
@@ -1742,16 +2017,25 @@ export async function processStripeWebhookEvent(eventId: string) {
 
           if (user) {
             const eventCreatedAt = new Date(event.created * 1000);
+            const pastDueGraceExpiresAt = new Date(
+              eventCreatedAt.getTime() + PRO_PAST_DUE_GRACE_MS,
+            );
             const [updated] = await db
               .update(users)
               .set({
                 proStatus: "past_due",
+                proExpiresAt: sql`CASE
+                  WHEN ${users.proStatus} = 'past_due' AND ${users.proExpiresAt} IS NOT NULL
+                    THEN LEAST(${users.proExpiresAt}, ${pastDueGraceExpiresAt}::timestamptz)
+                  ELSE ${pastDueGraceExpiresAt}::timestamptz
+                END`,
                 stripeSubscriptionEventCreatedAt: eventCreatedAt,
                 updatedAt: new Date(),
               })
               .where(
                 and(
                   eq(users.id, user.id),
+                  eq(users.stripeSubscriptionId, subscriptionId),
                   subscriptionEventIsCurrent(eventCreatedAt),
                 ),
               )

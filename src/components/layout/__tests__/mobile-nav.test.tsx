@@ -110,7 +110,53 @@ describe("MobileNav", () => {
 
     expect(screen.getByRole("link", { name: /my orders/i })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /watchlist/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /messages/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /preferences/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /my requests/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /browse listings/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /offers/i })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     expect(screen.queryByRole("link", { name: /my listings/i })).not.toBeInTheDocument();
     expect(screen.queryByRole("link", { name: /sign in/i })).not.toBeInTheDocument();
   });
+
+  it("renders restored seller workspace routes with specific active matching", () => {
+    mockUsePathname.mockReturnValue("/seller/listings/new");
+    mockUseAuthStore.mockReturnValue({
+      user: {
+        id: "seller-1",
+        email: "seller@example.com",
+        name: "Seller User",
+        role: "seller",
+        businessName: "Seller Co",
+        avatarUrl: null,
+        verified: true,
+        verificationStatus: "verified",
+        stripeOnboardingComplete: true,
+        zipCode: "80202",
+      },
+      isAuthenticated: true,
+      isLoading: false,
+      setUser: vi.fn(),
+      setLoading: vi.fn(),
+      logout: vi.fn(),
+    });
+
+    render(<MobileNav />);
+
+    expect(screen.getByRole("link", { name: /request board/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /inventory feeds/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /follow-ups/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /create listing/i })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+    expect(screen.getByRole("link", { name: /my listings/i })).not.toHaveAttribute(
+      "aria-current",
+      "page",
+    );
+  });
 });
+

@@ -82,8 +82,14 @@ export default function AboutPage() {
   return (
     <>
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 h-72 w-72 rounded-full bg-accent/10 blur-3xl" />
-        <div className="absolute bottom-10 right-10 h-96 w-96 rounded-full bg-accent/10 blur-3xl" />
+        <div
+          aria-hidden="true"
+          className="absolute top-20 left-10 h-72 w-72 rounded-full bg-accent/10 blur-3xl"
+        />
+        <div
+          aria-hidden="true"
+          className="absolute bottom-10 right-10 h-96 w-96 rounded-full bg-accent/10 blur-3xl"
+        />
 
         <div className="container relative z-10 mx-auto px-4">
           <div className="mx-auto max-w-3xl text-center">
@@ -374,7 +380,7 @@ export default function AboutPage() {
           <div className="mb-12 text-center">
             <h2 className="font-display text-3xl">Our Values</h2>
           </div>
-          <div className="mx-auto grid max-w-4xl grid-cols-2 gap-4 md:grid-cols-5">
+          <div className="mx-auto grid max-w-4xl grid-cols-1 gap-4 sm:grid-cols-2 md:grid-cols-5">
             {[
               {
                 icon: Eye,
@@ -402,11 +408,14 @@ export default function AboutPage() {
                 title: "Support",
                 description: "Order-linked support and dispute records",
               },
-            ].map((item) => (
-              <Card key={item.title} className="card-hover-lift text-center">
+            ].map((item, idx) => (
+              <Card
+                key={item.title}
+                className={`card-hover-lift text-center ${idx === 4 ? "sm:col-span-2 md:col-span-1" : ""}`}
+              >
                 <CardHeader className="items-center">
                   <div className="mb-1 flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-primary/20 to-secondary/20">
-                    <item.icon className="h-5 w-5 text-primary" />
+                    <item.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                   </div>
                   <CardTitle className="text-sm font-semibold">
                     {item.title}
@@ -424,7 +433,7 @@ export default function AboutPage() {
       <section className="py-20">
         <div className="container mx-auto px-4">
           <div className="relative overflow-hidden rounded-3xl bg-gradient-to-br from-primary to-secondary p-12 text-white">
-            <div className="absolute right-0 top-0 h-64 w-64 rounded-full bg-accent/20 blur-3xl" />
+            <div aria-hidden="true" className="absolute right-0 top-0 h-64 w-64 rounded-full bg-accent/20 blur-3xl" />
             <div className="relative z-10 text-center">
               <h2 className="mb-4 font-display text-3xl">Join the Marketplace</h2>
               <p className="mx-auto mb-8 max-w-xl text-white/80">
@@ -433,20 +442,19 @@ export default function AboutPage() {
                 can make the flooring industry more sustainable.
               </p>
               <div className="flex flex-col items-center justify-center gap-4 sm:flex-row">
-                <Link href="/register?role=seller">
-                  <Button size="xl" variant="gold">
-                    Start Selling <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/register?role=buyer">
-                  <Button
-                    size="xl"
-                    variant="secondary"
-                    className="border-2 border-white/70 bg-white/10 text-white hover:bg-white/20"
-                  >
-                    Browse Listings
-                  </Button>
-                </Link>
+                <Button asChild size="xl" variant="gold">
+                  <Link href="/register?role=seller">
+                    Start Selling <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="xl"
+                  variant="secondary"
+                  className="border-2 border-white/70 bg-white/10 text-white hover:bg-white/20"
+                >
+                  <Link href="/listings">Browse Listings</Link>
+                </Button>
               </div>
             </div>
           </div>

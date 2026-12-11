@@ -246,6 +246,54 @@ describe("attemptPendingPromotionRefund", () => {
       }),
     );
   });
+
+  it("refunds only the pro-rata cash portion for partial-credit promotions", async () => {
+    mocks.state.promotion = pendingPromotion({
+      pricePaid: 100,
+      startsAt: new Date("2026-01-01T00:00:00.000Z"),
+      expiresAt: new Date("2026-01-11T00:00:00.000Z"),
+      cancelledAt: new Date("2026-01-06T00:00:00.000Z"),
+      refundAmountCents: 5000,
+    });
+    mocks.paymentIntentsRetrieve.mockResolvedValue({
+      id: "pi_promotion_1",
+      metadata: {
+        type: "promotion",
+        listingId: "listing-1",
+        sellerId: "seller-1",
+        creditApplied: "40",
+      },
+      currency: "usd",
+      status: "succeeded",
+      amount_received: 6000,
+    });
+    mocks.refundsCreate.mockResolvedValue({
+      id: "re_promotion_partial_credit",
+      payment_intent: "pi_promotion_1",
+      amount: 3000,
+      status: "succeeded",
+    });
+
+    const result = await attemptPendingPromotionRefund(
+      "promotion-1",
+      new Date("2026-01-15T12:00:00.000Z"),
+    );
+
+    expect(mocks.refundsCreate).toHaveBeenCalledWith(
+      expect.objectContaining({
+        payment_intent: "pi_promotion_1",
+        amount: 3000,
+      }),
+      { idempotencyKey: "promotion-expiry-refund:promotion-1" },
+    );
+    expect(result).toEqual(
+      expect.objectContaining({
+        refundStatus: "refunded",
+        refundAmountCents: 3000,
+        stripeRefundId: "re_promotion_partial_credit",
+      }),
+    );
+  });
 });
 
 describe("prepareCancelledPromotionRefund", () => {

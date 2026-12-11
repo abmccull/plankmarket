@@ -302,16 +302,38 @@ export default function NewBuyerRequestPage() {
       toast.error("Please select at least one material type.");
       return;
     }
-    if (!form.minTotalSqFt) {
-      toast.error("Minimum square footage is required.");
+    if (!form.minTotalSqFt || Number(form.minTotalSqFt) <= 0) {
+      toast.error("Minimum square footage must be greater than 0.");
       return;
     }
-    if (!form.priceMaxPerSqFt) {
-      toast.error("Maximum price per sqft is required.");
+    if (
+      form.maxTotalSqFt &&
+      Number(form.maxTotalSqFt) < Number(form.minTotalSqFt)
+    ) {
+      toast.error(
+        "Maximum square footage must be greater than or equal to minimum square footage.",
+      );
+      return;
+    }
+    if (!form.priceMaxPerSqFt || Number(form.priceMaxPerSqFt) <= 0) {
+      toast.error("Maximum price per sq ft must be greater than 0.");
+      return;
+    }
+    if (
+      form.priceMinPerSqFt &&
+      Number(form.priceMinPerSqFt) > Number(form.priceMaxPerSqFt)
+    ) {
+      toast.error(
+        "Minimum price per sq ft cannot exceed maximum price per sq ft.",
+      );
       return;
     }
     if (!form.destinationZip || !/^\d{5}$/.test(form.destinationZip)) {
       toast.error("Please enter a valid 5-digit destination ZIP code.");
+      return;
+    }
+    if (!form.pickupOk && !form.shippingOk) {
+      toast.error("Select at least one fulfillment option (pickup or shipping).");
       return;
     }
 
@@ -801,7 +823,7 @@ export default function NewBuyerRequestPage() {
                       className="object-cover"
                       loading="lazy"
                     />
-                    <div className="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
+                    <div className="absolute inset-0 bg-black/40 opacity-100 sm:opacity-0 sm:group-hover:opacity-100 sm:focus-within:opacity-100 transition-opacity flex items-center justify-center">
                       <Button
                         type="button"
                         size="icon"
@@ -822,11 +844,9 @@ export default function NewBuyerRequestPage() {
 
         {/* Submit */}
         <div className="flex justify-end gap-3 pb-6">
-          <Link href="/buyer/requests">
-            <Button type="button" variant="outline">
-              Cancel
-            </Button>
-          </Link>
+          <Button type="button" variant="outline" asChild>
+            <Link href="/buyer/requests">Cancel</Link>
+          </Button>
           <Button type="submit" disabled={createMutation.isPending}>
             {createMutation.isPending && (
               <Loader2

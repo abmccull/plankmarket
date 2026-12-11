@@ -99,12 +99,13 @@ const productionRequired = (schema) =>
 
 /**
  * Pre-launch relaxes only RESEND_API_KEY + disabled STRIPE_TAX_MODE to warnings.
- * Default is relaxed (unset/true). Set PLANKMARKET_PRELAUNCH=false before launch
- * (repo variable and/or Vercel env) so those checks fail closed again.
+ * Default is relaxed (unset/true) per owner pre-launch approval. Set
+ * PLANKMARKET_PRELAUNCH=false (repo variable and Vercel env) before launch so
+ * those checks fail closed again.
  */
 function isPrelaunchMode(env) {
   const raw = process.env.PLANKMARKET_PRELAUNCH ?? env.PLANKMARKET_PRELAUNCH;
-  if (raw === undefined || raw === "") {
+  if (raw === undefined || String(raw).trim() === "") {
     return true;
   }
   return !["false", "0", "no", "off"].includes(String(raw).trim().toLowerCase());
@@ -244,12 +245,18 @@ try {
       conditionalIssues.push(taxDisabledMessage);
     }
   }
-  if (env.STRIPE_TAX_BUYER_FEE_TREATMENT === "taxable" && !env.STRIPE_TAX_BUYER_FEE_TAX_CODE) {
-    conditionalIssues.push("STRIPE_TAX_BUYER_FEE_TAX_CODE: required when the buyer fee is taxable");
-  }
 
   // Use parsed data with defaults applied for conditional checks
   const validatedEnv = parsed.success ? parsed.data : env;
+
+  if (
+    requestedMode === "production" &&
+    validatedEnv.PRIORITY1_DRY_RUN === "true"
+  ) {
+    conditionalIssues.push(
+      "PRIORITY1_DRY_RUN: must be false in production (dry run disables real freight booking and blocks seller payouts)",
+    );
+  }
 
   // Pre-launch: missing Resend is a warning so deploys can proceed; email no-ops at runtime.
   if (prelaunch && requestedMode === "production") {
@@ -390,7 +397,7 @@ try {
       console.warn(`  - ${issue}`);
     }
     console.warn(
-      "Remove PLANKMARKET_PRELAUNCH or set it to false before launch so these checks fail closed again.",
+      "Set PLANKMARKET_PRELAUNCH=false before launch so these checks fail closed again.",
     );
   }
 

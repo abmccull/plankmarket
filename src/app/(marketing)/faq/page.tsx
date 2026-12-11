@@ -3,12 +3,18 @@ import Link from "next/link";
 import { Button } from "@/components/ui/button";
 import { Badge } from "@/components/ui/badge";
 import { ArrowRight } from "lucide-react";
+import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
 
 export const metadata: Metadata = {
-  title: "FAQ | PlankMarket",
+  title: "FAQ",
   description:
     "Answers to common buyer and seller questions about PlankMarket, verification, fees, freight, and payouts.",
+  alternates: {
+    canonical: "/faq",
+  },
 };
+
+export const revalidate = 3600;
 
 const BUYER_FAQS = [
   {
@@ -19,7 +25,7 @@ const BUYER_FAQS = [
   {
     question: "How are buyer fees calculated?",
     answer:
-      "Buyers pay a 5% platform fee on the inventory subtotal only. Shipping is quoted separately at checkout, and the displayed freight charge may include carrier charges plus PlankMarket shipping service margin, so there is no additional buyer fee on shipping.",
+      `Buyers pay a ${PUBLIC_COMMERCIAL_COPY.buyerMarketplaceFeeLabel} on the inventory subtotal only. Shipping is quoted separately at checkout, and the displayed freight charge may include carrier charges plus PlankMarket shipping service margin, so there is no additional buyer fee on shipping.`,
   },
   {
     question: "How is shipping handled?",
@@ -52,7 +58,7 @@ const SELLER_FAQS = [
   {
     question: "How are seller fees calculated?",
     answer:
-      "Sellers pay a 5% platform fee on inventory subtotal and a 2.9% + $0.30 Stripe processing fee on inventory subtotal only.",
+      `Sellers pay a ${PUBLIC_COMMERCIAL_COPY.sellerMarketplaceFeeLabel} on inventory subtotal and a ${PUBLIC_COMMERCIAL_COPY.sellerProcessingLabel} Stripe processing fee on inventory subtotal only.`,
   },
   {
     question: "Who covers shipping-related processing costs?",
@@ -62,7 +68,7 @@ const SELLER_FAQS = [
   {
     question: "When do payouts happen?",
     answer:
-      "Stripe processes a platform charge at checkout. After live carrier pickup is confirmed and the configured delay passes, PlankMarket initiates a separate Stripe Connect transfer if payment, shipment, refund, and dispute checks still pass. The transfer is withheld when live pickup evidence is missing, the shipment is a dry-run, the charge is refunded or disputed, or a marketplace dispute is open. Bank availability depends on Stripe and the connected account's payout schedule. PlankMarket is not a regulated escrow service. The 48-hour post-delivery claim window is separate from payout timing. The seller dashboard shows transfer status and history.",
+      `${PUBLIC_COMMERCIAL_COPY.paymentHoldModel} ${PUBLIC_COMMERCIAL_COPY.sellerTransferWithhold} Bank availability depends on Stripe and the connected account's payout schedule. ${PUBLIC_COMMERCIAL_COPY.notRegulatedEscrow} The 48-hour post-delivery claim window is separate from payout timing. The seller dashboard shows transfer status and history.`,
   },
 ];
 
@@ -110,8 +116,27 @@ function FaqSection({
 }
 
 export default function FaqPage() {
+  const faqJsonLd = {
+    "@context": "https://schema.org",
+    "@type": "FAQPage",
+    mainEntity: [...BUYER_FAQS, ...SELLER_FAQS].map((item) => ({
+      "@type": "Question",
+      name: item.question,
+      acceptedAnswer: {
+        "@type": "Answer",
+        text: item.answer,
+      },
+    })),
+  };
+
   return (
     <div className="py-16 sm:py-20 bg-muted/20">
+      <script
+        type="application/ld+json"
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(faqJsonLd).replace(/</g, "\\u003c"),
+        }}
+      />
       <div className="container mx-auto px-4 max-w-5xl space-y-12">
         <div className="text-center max-w-3xl mx-auto">
           <Badge variant="outline" className="mb-4">
@@ -136,15 +161,15 @@ export default function FaqPage() {
             Contact our team and we will help you get unstuck quickly.
           </p>
           <div className="mt-6 flex flex-wrap items-center justify-center gap-3">
-            <Link href="/contact">
-              <Button>Contact Support</Button>
-            </Link>
-            <Link href="/listings">
-              <Button variant="outline">
+            <Button asChild>
+              <Link href="/contact">Contact Support</Link>
+            </Button>
+            <Button asChild variant="outline">
+              <Link href="/listings">
                 Browse Listings
-                <ArrowRight className="ml-2 h-4 w-4" />
-              </Button>
-            </Link>
+                <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+              </Link>
+            </Button>
           </div>
         </div>
       </div>

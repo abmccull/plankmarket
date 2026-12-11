@@ -11,6 +11,8 @@ import { isTrustedUploadThingFileUrl } from "@/server/security/uploadthing";
 
 export const dynamic = "force-dynamic";
 
+const UUID_RE = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
 async function getViewer() {
   const supabase = await createClient();
   const {
@@ -20,7 +22,7 @@ async function getViewer() {
     return null;
   }
 
-  return db.query.users.findFirst({
+  const viewer = await db.query.users.findFirst({
     where: eq(users.authId, authUser.id),
     columns: {
       id: true,
@@ -28,18 +30,34 @@ async function getViewer() {
       active: true,
     },
   });
+  if (!viewer) {
+    return null;
+  }
+  return { viewer, supabase };
 }
 
 export async function GET(
   _request: Request,
   context: { params: Promise<{ mediaId: string }> },
 ) {
-  const viewer = await getViewer();
-  if (!viewer?.active) {
+  const session = await getViewer();
+  if (!session?.viewer?.active) {
     return Response.json({ error: "Unauthorized" }, { status: 401 });
+  }
+  const { viewer, supabase } = session;
+
+  if (viewer.role === "admin") {
+    const assurance = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
+    if (assurance.error || assurance.data?.currentLevel !== "aal2") {
+      return Response.json({ error: "Forbidden" }, { status: 403 });
+    }
   }
 
   const { mediaId } = await context.params;
+  if (!UUID_RE.test(mediaId)) {
+    return Response.json({ error: "Invalid evidence id" }, { status: 400 });
+  }
+
   const evidenceRecord = await db.query.disputeEvidence.findFirst({
     where: eq(disputeEvidence.mediaId, mediaId),
     columns: { id: true },

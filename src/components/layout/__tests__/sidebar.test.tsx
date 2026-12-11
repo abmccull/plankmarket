@@ -92,7 +92,17 @@ describe("Sidebar", () => {
     render(<Sidebar />);
 
     expect(screen.getByText(/seller dashboard/i)).toBeInTheDocument();
+    expect(screen.getByText("Overview")).toBeInTheDocument();
+    expect(screen.getByText("Inventory")).toBeInTheDocument();
+    expect(screen.getByText("Deals & Orders")).toBeInTheDocument();
+    expect(screen.getByText("Growth & Pro")).toBeInTheDocument();
+    expect(screen.getByText("Account")).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /my listings/i })).toBeInTheDocument();
+    expect(screen.getByRole("link", { name: /messages/i })).toHaveAttribute(
+      "aria-current",
+      "page",
+    );
     expect(screen.queryByRole("link", { name: /watchlist/i })).not.toBeInTheDocument();
   });
 });
+

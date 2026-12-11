@@ -1,4 +1,4 @@
-import { createHmac, timingSafeEqual } from "crypto";
+import { createHash, createHmac, timingSafeEqual } from "crypto";
 
 export const VERIFICATION_WEBHOOK_MAX_BODY_BYTES = 16 * 1024;
 export const VERIFICATION_WEBHOOK_MAX_SKEW_SECONDS = 5 * 60;
@@ -63,4 +63,16 @@ export function verifyVerificationWebhookSignature(params: {
 
 export function verificationWebhookReplayKey(deliveryId: string): string {
   return `webhook:verification:${deliveryId}`;
+}
+
+export function verificationWebhookPayloadReplayKey(
+  timestamp: string,
+  body: WebhookBody,
+): string {
+  const digest = createHash("sha256")
+    .update(timestamp)
+    .update(".")
+    .update(body)
+    .digest("hex");
+  return `webhook:verification:payload:${digest}`;
 }

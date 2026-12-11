@@ -7,81 +7,18 @@ import { useAuthStore } from "@/lib/stores/auth-store";
 import { trpc } from "@/lib/trpc/client";
 import { UnreadBadge } from "@/components/messaging/unread-badge";
 import { Badge } from "@/components/ui/badge";
+import { LayoutDashboard, Shield } from "lucide-react";
 import {
-  LayoutDashboard,
-  Package,
-  ShoppingCart,
-  Heart,
-  Search,
-  Settings,
-  Plus,
-  BarChart3,
-  CreditCard,
-  List,
-  MessageSquare,
-  Handshake,
-  ClipboardList,
-  Clock,
-  FileText,
-  FileSpreadsheet,
-  PackageOpen,
-  SlidersHorizontal,
-  TrendingUp,
-  Bot,
-  Users,
-  Shield,
-  Database,
-} from "lucide-react";
-
-interface SidebarItem {
-  title: string;
-  href: string;
-  icon: React.ComponentType<{ className?: string }>;
-  badge?: string;
-}
+  buyerNavSections,
+  flattenNavSections,
+  isNavItemActive,
+  sellerNavSections,
+} from "@/lib/navigation";
 
 interface SidebarShellStateProps {
   title: string;
   description: string;
 }
-
-const sellerItems: SidebarItem[] = [
-  { title: "Dashboard", href: "/seller", icon: LayoutDashboard },
-  { title: "Warehouses", href: "/seller/warehouses", icon: Package },
-  { title: "My Listings", href: "/seller/listings", icon: List },
-  { title: "Create Listing", href: "/seller/listings/new", icon: Plus },
-  { title: "Bulk Upload", href: "/seller/listings/bulk-upload", icon: FileSpreadsheet, badge: "Pro" },
-  { title: "Inventory Feeds", href: "/seller/inventory", icon: Database },
-  { title: "Request Board", href: "/seller/request-board", icon: ClipboardList },
-  { title: "Buyer CRM", href: "/seller/crm", icon: Users, badge: "Pro" },
-  { title: "Follow-ups", href: "/seller/followups", icon: Clock, badge: "Pro" },
-  { title: "Preferences", href: "/preferences", icon: SlidersHorizontal },
-  { title: "Offers", href: "/offers", icon: Handshake },
-  { title: "Messages", href: "/messages", icon: MessageSquare },
-  { title: "Orders", href: "/seller/orders", icon: Package },
-  { title: "Samples", href: "/seller/samples", icon: PackageOpen },
-  { title: "Analytics", href: "/seller/analytics", icon: BarChart3 },
-  { title: "Market Intel", href: "/seller/market", icon: TrendingUp, badge: "Pro" },
-  { title: "Payments", href: "/seller/payments", icon: CreditCard },
-  { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-  { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-  { title: "Settings", href: "/seller/settings", icon: Settings },
-];
-
-const buyerItems: SidebarItem[] = [
-  { title: "Dashboard", href: "/buyer", icon: LayoutDashboard },
-  { title: "My Orders", href: "/buyer/orders", icon: ShoppingCart },
-  { title: "Offers", href: "/offers", icon: Handshake },
-  { title: "Messages", href: "/messages", icon: MessageSquare },
-  { title: "Samples", href: "/buyer/samples", icon: PackageOpen },
-  { title: "Watchlist", href: "/buyer/watchlist", icon: Heart },
-  { title: "Saved Searches", href: "/buyer/saved-searches", icon: Search },
-  { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-  { title: "My Requests", href: "/buyer/requests", icon: FileText },
-  { title: "Preferences", href: "/preferences", icon: SlidersHorizontal },
-  { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-  { title: "Settings", href: "/buyer/settings", icon: Settings },
-];
 
 function SidebarShellState({ title, description }: SidebarShellStateProps) {
   return (
@@ -151,25 +88,30 @@ export function Sidebar() {
     );
   }
 
-  // Shared routes like /preferences, /messages, and /offers stay aligned to the
-  // authenticated role. Admins can still inspect buyer or seller contexts.
+  // Shared routes like /preferences, /messages, /offers, and /settings/* stay aligned
+  // to the authenticated role. Admins can still inspect buyer or seller contexts.
   const isAdminUser = user.role === "admin";
   const isOnSellerRoute = pathname.startsWith("/seller");
   const isOnBuyerRoute = pathname.startsWith("/buyer");
   const isSellerContext = isAdminUser ? isOnSellerRoute || !isOnBuyerRoute : user.role === "seller";
-  const items = isSellerContext ? sellerItems : buyerItems;
+  const sections = isSellerContext ? sellerNavSections : buyerNavSections;
+  const allItems = flattenNavSections(sections);
+  const isAdminActive = pathname === "/admin" || pathname.startsWith("/admin/");
 
   const unreadCount = unreadData?.count || 0;
 
   return (
-    <aside className="hidden lg:flex w-64 flex-col border-r bg-sidebar min-h-[calc(100vh-4rem)]">
-      <div className="flex flex-col gap-1 p-4">
-        <div className="mb-4 rounded-lg bg-gradient-to-br from-primary/10 to-secondary/10 p-3">
+    <aside
+      aria-label="Dashboard navigation"
+      className="hidden min-h-[calc(100vh-4rem)] w-64 shrink-0 flex-col border-r bg-sidebar lg:flex"
+    >
+      <nav className="flex flex-col gap-1 p-4" aria-label="Workspace sections">
+        <div className="mb-3 rounded-lg bg-gradient-to-br from-primary/10 to-secondary/10 p-3">
           <div className="flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-lg bg-gradient-to-br from-primary to-secondary text-white">
-              <LayoutDashboard className="h-5 w-5" />
+              <LayoutDashboard className="h-5 w-5" aria-hidden="true" />
             </div>
-            <div>
+            <div className="min-w-0">
               <p className="text-sm font-semibold text-foreground">
                 {isAdminUser
                   ? "Admin Dashboard"
@@ -177,7 +119,7 @@ export function Sidebar() {
                     ? "Seller Dashboard"
                     : "Buyer Dashboard"}
               </p>
-              <p className="text-xs text-muted-foreground">
+              <p className="truncate text-xs text-muted-foreground">
                 {user?.businessName || user?.name}
               </p>
             </div>
@@ -186,53 +128,62 @@ export function Sidebar() {
         {isAdminUser && (
           <Link
             href="/admin"
+            aria-current={isAdminActive ? "page" : undefined}
             className={cn(
-              "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-              pathname.startsWith("/admin")
+              "mb-1 flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+              isAdminActive
                 ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                : "text-sidebar-foreground hover:bg-sidebar-accent/50"
+                : "text-sidebar-foreground hover:bg-sidebar-accent/15 hover:text-sidebar-foreground"
             )}
           >
-            <Shield className="h-4 w-4" />
+            <Shield className="h-4 w-4 shrink-0" aria-hidden="true" />
             Admin Panel
           </Link>
         )}
-        {items.map((item) => {
-          const isActive =
-            pathname === item.href ||
-            (item.href !== "/seller" &&
-              item.href !== "/buyer" &&
-              pathname.startsWith(`${item.href}/`) &&
-              !items.some((other) => other.href !== item.href &&
-                other.href.startsWith(`${item.href}/`) &&
-                (pathname === other.href || pathname.startsWith(`${other.href}/`))));
-          const isMessagesItem = item.href === "/messages";
-          return (
-            <Link
-              key={item.href}
-              href={item.href}
-              aria-current={isActive ? "page" : undefined}
-              className={cn(
-                "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
-                isActive
-                  ? "bg-sidebar-accent text-sidebar-accent-foreground"
-                  : "text-sidebar-foreground hover:bg-sidebar-accent/50"
-              )}
-            >
-              <item.icon className="h-4 w-4" />
-              {item.title}
-              {item.badge && (
-                <Badge variant="outline" className="ml-auto border-amber-300 bg-amber-50 text-[10px] font-semibold uppercase tracking-wide text-amber-800">
-                  {item.badge}
-                </Badge>
-              )}
-              {isMessagesItem && unreadCount > 0 && (
-                <UnreadBadge count={unreadCount} className="ml-auto" />
-              )}
-            </Link>
-          );
-        })}
-      </div>
+        {sections.map((section, sectionIndex) => (
+          <div
+            key={section.label}
+            className={cn(sectionIndex > 0 && "mt-3 border-t border-sidebar-border/60 pt-3")}
+          >
+            <p className="mb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+              {section.label}
+            </p>
+            <div className="flex flex-col gap-0.5">
+              {section.items.map((item) => {
+                const isActive = isNavItemActive(pathname, item.href, allItems);
+                const isMessagesItem = item.href === "/messages";
+                return (
+                  <Link
+                    key={item.href}
+                    href={item.href}
+                    aria-current={isActive ? "page" : undefined}
+                    className={cn(
+                      "flex items-center gap-3 rounded-lg px-3 py-2 text-sm font-medium transition-colors",
+                      isActive
+                        ? "bg-sidebar-accent text-sidebar-accent-foreground"
+                        : "text-sidebar-foreground hover:bg-sidebar-accent/15 hover:text-sidebar-foreground"
+                    )}
+                  >
+                    <item.icon className="h-4 w-4 shrink-0" aria-hidden="true" />
+                    <span className="truncate">{item.title}</span>
+                    {item.badge && (
+                      <Badge
+                        variant="outline"
+                        className="ml-auto border-amber-300 bg-amber-50 text-[10px] font-semibold uppercase tracking-wide text-amber-800"
+                      >
+                        {item.badge}
+                      </Badge>
+                    )}
+                    {isMessagesItem && unreadCount > 0 && (
+                      <UnreadBadge count={unreadCount} className="ml-auto" />
+                    )}
+                  </Link>
+                );
+              })}
+            </div>
+          </div>
+        ))}
+      </nav>
     </aside>
   );
 }

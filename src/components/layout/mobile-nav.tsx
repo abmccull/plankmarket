@@ -12,36 +12,18 @@ import { Badge } from "@/components/ui/badge";
 import { Logo } from "@/components/brand/logo";
 import { createClient } from "@/lib/supabase/client";
 import { cn } from "@/lib/utils";
+import { LayoutDashboard, LogOut, User } from "lucide-react";
 import {
-  Search,
-  Package,
-  Heart,
-  LayoutDashboard,
-  List,
-  Plus,
-  FileSpreadsheet,
-  BarChart3,
-  CreditCard,
-  Settings,
-  ShoppingCart,
-  LogOut,
-  User,
-  Shield,
-  Users,
-  TrendingUp,
-  Bot,
-  Crown,
-  PackageOpen,
-  BookOpen,
-  Calculator,
-} from "lucide-react";
-
-interface NavItem {
-  title: string;
-  href: string;
-  icon: React.ComponentType<{ className?: string }>;
-  badge?: string;
-}
+  adminPanelNavItem,
+  browseListingsNavItem,
+  buyerNavSections,
+  flattenNavSections,
+  isNavItemActive,
+  publicMobileNavItems,
+  sellerNavSections,
+  type NavItem,
+  type NavSection,
+} from "@/lib/navigation";
 
 const protectedNavPrefixes = [
   "/admin",
@@ -79,7 +61,7 @@ function ProtectedNavShell({ title, description }: ProtectedNavShellProps) {
       >
         <div className="flex items-start gap-3">
           <div className="flex h-10 w-10 items-center justify-center rounded-full bg-primary/10 text-primary">
-            <LayoutDashboard className="h-5 w-5" />
+            <LayoutDashboard className="h-5 w-5" aria-hidden="true" />
           </div>
           <div className="min-w-0">
             <p className="text-sm font-semibold text-foreground">{title}</p>
@@ -135,28 +117,11 @@ export function MobileNav() {
     );
   }
 
-  // Define navigation items based on user role
-  const getNavItems = (): NavItem[] => {
+  const getNavSections = (): NavSection[] => {
     if (!isAuthenticated || !user) {
-      return [
-        { title: "Browse", href: "/listings", icon: Search },
-        { title: "Sell Inventory", href: "/for-sellers", icon: Package },
-        { title: "How It Works", href: "/how-it-works", icon: LayoutDashboard },
-        { title: "Pricing", href: "/pricing", icon: CreditCard },
-        {
-          title: "Inventory Calculator",
-          href: "/tools/carrying-cost-calculator",
-          icon: Calculator,
-        },
-        { title: "Blog", href: "/blog", icon: BookOpen },
-        { title: "Pro", href: "/pro", icon: Crown, badge: "Pro" },
-        { title: "Create Buyer Account", href: "/register?role=buyer", icon: ShoppingCart },
-        { title: "Sign In", href: "/login", icon: User },
-      ];
+      return [{ label: "", items: publicMobileNavItems }];
     }
 
-    // Use user role to determine nav items, not just pathname.
-    // Shared routes like /preferences, /messages, /offers don't have a role prefix.
     const isAdminUser = user.role === "admin";
     const isOnAdminRoute = pathname.startsWith("/admin");
     const isOnSellerRoute = pathname.startsWith("/seller");
@@ -164,98 +129,57 @@ export function MobileNav() {
     const isSeller = user.role === "seller";
 
     if (isAdminUser && isOnAdminRoute) {
-      return [{ title: "Browse Listings", href: "/listings", icon: Search }, ...adminItems];
-    }
-
-    // Admin on seller or buyer routes: show context-appropriate items + Admin Panel link
-    // Default to seller items on shared routes (/messages, /preferences, etc.)
-    if (isAdminUser) {
-      const adminPanelItem: NavItem = { title: "Admin Panel", href: "/admin", icon: Shield };
-      if (isOnSellerRoute || !isOnBuyerRoute) {
-        return [
-          adminPanelItem,
-          { title: "Dashboard", href: "/seller", icon: LayoutDashboard },
-          { title: "Warehouses", href: "/seller/warehouses", icon: Package },
-          { title: "My Listings", href: "/seller/listings", icon: List },
-          { title: "Create Listing", href: "/seller/listings/new", icon: Plus },
-          { title: "Bulk Upload", href: "/seller/listings/bulk-upload", icon: FileSpreadsheet, badge: "Pro" },
-          { title: "Buyer CRM", href: "/seller/crm", icon: Users, badge: "Pro" },
-          { title: "Market Intel", href: "/seller/market", icon: TrendingUp, badge: "Pro" },
-          { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-          { title: "Orders", href: "/seller/orders", icon: Package },
-          { title: "Samples", href: "/seller/samples", icon: PackageOpen },
-          { title: "Analytics", href: "/seller/analytics", icon: BarChart3 },
-          { title: "Payments", href: "/seller/payments", icon: CreditCard },
-          { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-          { title: "Settings", href: "/seller/settings", icon: Settings },
-        ];
-      }
       return [
-        adminPanelItem,
-        { title: "Browse Listings", href: "/listings", icon: Search },
-        { title: "Dashboard", href: "/buyer", icon: LayoutDashboard },
-        { title: "My Orders", href: "/buyer/orders", icon: ShoppingCart },
-        { title: "Samples", href: "/buyer/samples", icon: PackageOpen },
-        { title: "Watchlist", href: "/buyer/watchlist", icon: Heart },
-        { title: "Saved Searches", href: "/buyer/saved-searches", icon: Search },
-        { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-        { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-        { title: "Settings", href: "/buyer/settings", icon: Settings },
+        {
+          label: "Marketplace",
+          items: [browseListingsNavItem],
+        },
+        {
+          label: "Admin",
+          items: adminItems as NavItem[],
+        },
       ];
     }
 
-    if (isSeller) {
-      return [
-        { title: "Dashboard", href: "/seller", icon: LayoutDashboard },
-          { title: "Warehouses", href: "/seller/warehouses", icon: Package },
-        { title: "My Listings", href: "/seller/listings", icon: List },
-        { title: "Create Listing", href: "/seller/listings/new", icon: Plus },
-        { title: "Bulk Upload", href: "/seller/listings/bulk-upload", icon: FileSpreadsheet, badge: "Pro" },
-        { title: "Buyer CRM", href: "/seller/crm", icon: Users, badge: "Pro" },
-        { title: "Market Intel", href: "/seller/market", icon: TrendingUp, badge: "Pro" },
-        { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-        { title: "Orders", href: "/seller/orders", icon: Package },
-        { title: "Samples", href: "/seller/samples", icon: PackageOpen },
-        { title: "Analytics", href: "/seller/analytics", icon: BarChart3 },
-        { title: "Payments", href: "/seller/payments", icon: CreditCard },
-        { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-        { title: "Settings", href: "/seller/settings", icon: Settings },
-      ];
-    }
+    const workspaceSections = isAdminUser
+      ? isOnSellerRoute || !isOnBuyerRoute
+        ? sellerNavSections
+        : buyerNavSections
+      : isSeller
+        ? sellerNavSections
+        : buyerNavSections;
+
+    const topItems: NavItem[] = isAdminUser
+      ? [adminPanelNavItem, browseListingsNavItem]
+      : [browseListingsNavItem];
 
     return [
-      { title: "Browse Listings", href: "/listings", icon: Search },
-      { title: "Dashboard", href: "/buyer", icon: LayoutDashboard },
-      { title: "My Orders", href: "/buyer/orders", icon: ShoppingCart },
-      { title: "Samples", href: "/buyer/samples", icon: PackageOpen },
-      { title: "Watchlist", href: "/buyer/watchlist", icon: Heart },
-      { title: "Saved Searches", href: "/buyer/saved-searches", icon: Search },
-      { title: "AI Agent", href: "/settings/agent", icon: Bot, badge: "Pro" },
-      { title: "Subscription", href: "/settings/subscription", icon: CreditCard },
-      { title: "Settings", href: "/buyer/settings", icon: Settings },
+      { label: "Marketplace", items: topItems },
+      ...workspaceSections,
     ];
   };
 
-  const navItems = getNavItems();
+  const navSections = getNavSections();
+  const allNavItems = flattenNavSections(navSections);
 
   return (
-    <nav className="flex flex-col h-full" aria-label="Mobile navigation">
+    <nav className="flex h-full flex-col" aria-label="Mobile navigation">
       <div className="mb-4">
         <Logo variant="full" size="sm" />
       </div>
 
       {/* User Info Section */}
       {isAuthenticated && user && (
-        <div className="pb-4 mb-4 border-b">
-          <div className="flex items-center gap-3 mb-2">
+        <div className="mb-4 border-b pb-4">
+          <div className="mb-2 flex items-center gap-3">
             <div className="flex h-10 w-10 items-center justify-center rounded-full bg-gradient-to-br from-primary/10 to-secondary/10">
-              <User className="h-5 w-5 text-primary" />
+              <User className="h-5 w-5 text-primary" aria-hidden="true" />
             </div>
-            <div className="flex-1 min-w-0">
-              <p className="text-sm font-semibold text-foreground truncate">
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-semibold text-foreground">
                 {user.businessName || user.name}
               </p>
-              <p className="text-xs text-muted-foreground truncate">
+              <p className="truncate text-xs text-muted-foreground">
                 {user.email}
               </p>
             </div>
@@ -266,51 +190,69 @@ export function MobileNav() {
         </div>
       )}
 
-      {/* Navigation Items */}
+      {/* Navigation Sections */}
       <div className="flex-1 overflow-y-auto">
-        <div className="flex flex-col gap-1">
-          {navItems.map((item) => {
-            const isActive =
-              pathname === item.href ||
-              (item.href !== "/seller" &&
-                item.href !== "/buyer" &&
-                item.href !== "/admin" &&
-                pathname.startsWith(item.href));
+        <div className="flex flex-col gap-3">
+          {navSections.map((section, idx) => (
+            <div
+              key={section.label || idx}
+              className={cn(idx > 0 && section.label && "border-t pt-3")}
+            >
+              {section.label && (
+                <p className="mb-1 px-3 text-[11px] font-semibold uppercase tracking-wider text-muted-foreground">
+                  {section.label}
+                </p>
+              )}
+              <div className="flex flex-col gap-1">
+                {section.items.map((item) => {
+                  const isActive = isNavItemActive(
+                    pathname,
+                    item.href,
+                    allNavItems,
+                  );
 
-            return (
-              <SheetClose asChild key={item.href}>
-                <Link
-                  href={item.href}
-                  className={cn(
-                    "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
-                    isActive
-                      ? "bg-secondary text-secondary-foreground"
-                      : "text-foreground hover:bg-accent hover:text-accent-foreground"
-                  )}
-                  >
-                    <item.icon className="h-5 w-5" />
-                    {item.title}
-                    {item.badge && (
-                      <Badge variant="outline" className="ml-auto border-amber-300 bg-amber-50 text-[10px] font-semibold uppercase tracking-wide text-amber-800">
-                        {item.badge}
-                      </Badge>
-                    )}
-                  </Link>
-                </SheetClose>
-              );
-          })}
+                  return (
+                    <SheetClose asChild key={item.href}>
+                      <Link
+                        href={item.href}
+                        aria-current={isActive ? "page" : undefined}
+                        className={cn(
+                          "flex items-center gap-3 rounded-lg px-3 py-2.5 text-sm font-medium transition-colors",
+                          isActive
+                            ? "bg-secondary text-secondary-foreground"
+                            : "text-foreground hover:bg-accent hover:text-accent-foreground"
+                        )}
+                      >
+                        <item.icon className="h-5 w-5 shrink-0" aria-hidden="true" />
+                        <span className="truncate">{item.title}</span>
+                        {item.badge && (
+                          <Badge
+                            variant="outline"
+                            className="ml-auto border-amber-300 bg-amber-50 text-[10px] font-semibold uppercase tracking-wide text-amber-800"
+                          >
+                            {item.badge}
+                          </Badge>
+                        )}
+                      </Link>
+                    </SheetClose>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
         </div>
       </div>
 
       {/* Logout Button */}
       {isAuthenticated && (
-        <div className="pt-4 mt-4 border-t">
+        <div className="mt-4 border-t pt-4">
           <Button
+            type="button"
             variant="outline"
             className="w-full justify-start"
             onClick={handleLogout}
           >
-            <LogOut className="mr-2 h-4 w-4" />
+            <LogOut className="mr-2 h-4 w-4" aria-hidden="true" />
             Sign out
           </Button>
         </div>

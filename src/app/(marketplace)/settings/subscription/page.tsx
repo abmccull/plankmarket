@@ -3,7 +3,6 @@
 import { useState } from "react";
 import Link from "next/link";
 import { trpc } from "@/lib/trpc/client";
-import { useProStatus } from "@/hooks/use-pro-status";
 import { Button } from "@/components/ui/button";
 import {
   Card,
@@ -15,9 +14,13 @@ import {
 import { Badge } from "@/components/ui/badge";
 import { ProBadge } from "@/components/pro-badge";
 import { Skeleton } from "@/components/ui/skeleton";
+import { Sidebar } from "@/components/layout/sidebar";
+import { VerificationGate } from "@/components/dashboard/verification-gate";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { toast } from "sonner";
 import { CreditCard, ExternalLink, Loader2 } from "lucide-react";
 import { formatCurrency, formatDate, getErrorMessage } from "@/lib/utils";
+import { isPro as isProUser } from "@/lib/pro";
 
 function StatusBadge({ status }: { status: string }) {
   switch (status) {
@@ -34,20 +37,24 @@ function StatusBadge({ status }: { status: string }) {
   }
 }
 
-export default function SubscriptionSettingsPage() {
-  const { isPro, proStatus, proExpiresAt, availableCredit, isLoading } =
-    useProStatus();
+function SubscriptionSettingsContent() {
   const [isRedirecting, setIsRedirecting] = useState(false);
 
-  const { data: statusData } = trpc.subscription.getStatus.useQuery(
-    undefined,
-    { staleTime: 5 * 60 * 1000 }
-  );
+  const {
+    data: statusData,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = trpc.subscription.getStatus.useQuery();
 
   const createPortal = trpc.subscription.createPortalSession.useMutation({
     onSuccess: (data) => {
       if (data.url) {
         window.location.href = data.url;
+      } else {
+        setIsRedirecting(false);
+        toast.error("Unable to open the billing portal. Please try again.");
       }
     },
     onError: (error) => {
@@ -63,18 +70,44 @@ export default function SubscriptionSettingsPage() {
 
   if (isLoading) {
     return (
-      <div className="max-w-2xl mx-auto space-y-6 px-4 py-8">
+      <div className="mx-auto max-w-2xl space-y-6">
         <Skeleton className="h-8 w-48" />
         <Skeleton className="h-64 w-full rounded-xl" />
       </div>
     );
   }
 
+  if (isError) {
+    return (
+      <div className="mx-auto max-w-2xl space-y-6">
+        <div>
+          <h1 className="text-2xl font-bold">Subscription</h1>
+          <p className="mt-1 text-muted-foreground">
+            Manage your PlankMarket subscription and billing.
+          </p>
+        </div>
+        <QueryErrorState
+          title="We couldn't load your subscription status"
+          description="Your plan details couldn't be retrieved right now. Try again in a moment."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+        />
+      </div>
+    );
+  }
+
+  const proStatus = statusData?.proStatus ?? "free";
+  const proExpiresAt = statusData?.proExpiresAt
+    ? new Date(statusData.proExpiresAt)
+    : null;
+  const isPro = isProUser({ proStatus, proExpiresAt });
+  const availableCredit = statusData?.availableCredit ?? 0;
+
   return (
-    <div className="max-w-2xl mx-auto space-y-6 px-4 py-8">
+    <div className="mx-auto max-w-2xl space-y-6">
       <div>
         <h1 className="text-2xl font-bold">Subscription</h1>
-        <p className="text-muted-foreground mt-1">
+        <p className="mt-1 text-muted-foreground">
           Manage your PlankMarket subscription and billing.
         </p>
       </div>
@@ -136,9 +169,10 @@ export default function SubscriptionSettingsPage() {
           <div className="pt-2">
             {isPro ? (
               <Button
+                type="button"
                 variant="outline"
                 onClick={handleManage}
-                disabled={isRedirecting}
+                disabled={isRedirecting || createPortal.isPending}
               >
                 {isRedirecting ? (
                   <>
@@ -167,6 +201,19 @@ export default function SubscriptionSettingsPage() {
           </div>
         </CardContent>
       </Card>
+    </div>
+  );
+}
+
+export default function SubscriptionSettingsPage() {
+  return (
+    <div className="flex flex-1">
+      <Sidebar />
+      <div className="min-w-0 flex-1 p-6 lg:p-8">
+        <VerificationGate>
+          <SubscriptionSettingsContent />
+        </VerificationGate>
+      </div>
     </div>
   );
 }

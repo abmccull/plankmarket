@@ -49,7 +49,9 @@ const { createTRPCContext } = await import("@/server/trpc");
 
 function contextOptions() {
   return {
-    req: new Request("https://plankmarket.com/api/trpc"),
+    req: new Request("https://plankmarket.com/api/trpc", {
+      headers: { cookie: "sb-test-auth-token=1" },
+    }),
     resHeaders: new Headers(),
     info: {
       calls: [],

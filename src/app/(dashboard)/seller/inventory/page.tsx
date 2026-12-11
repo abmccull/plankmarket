@@ -26,8 +26,28 @@ import {
   CardHeader,
   CardTitle,
 } from "@/components/ui/card";
+import {
+  AlertDialog,
+  AlertDialogAction,
+  AlertDialogCancel,
+  AlertDialogContent,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogTitle,
+} from "@/components/ui/alert-dialog";
+import {
+  Dialog,
+  DialogContent,
+  DialogDescription,
+  DialogFooter,
+  DialogHeader,
+  DialogTitle,
+} from "@/components/ui/dialog";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
+import { Textarea } from "@/components/ui/textarea";
 import { trpc } from "@/lib/trpc/client";
 import { getErrorMessage } from "@/lib/utils";
 
@@ -35,6 +55,10 @@ type RevealedCredential = {
   sourceName: string;
   apiKey: string;
 };
+
+type SourceConfirmAction =
+  | { type: "rotate"; sourceId: string; sourceName: string }
+  | { type: "revoke"; sourceId: string; sourceName: string };
 
 const reasonLabels: Record<string, string> = {
   unbound_item: "Needs a listing",
@@ -52,7 +76,7 @@ function dateLabel(value: Date | string | null) {
 
 export default function SellerInventoryIntegrationsPage() {
   const utils = trpc.useUtils();
-  const { data, isLoading } =
+  const { data, isLoading, isError, isFetching, refetch } =
     trpc.inventoryIntegration.sellerOverview.useQuery();
   const [name, setName] = useState("");
   const [externalSourceId, setExternalSourceId] = useState("");
@@ -61,6 +85,13 @@ export default function SellerInventoryIntegrationsPage() {
   const [listingSelections, setListingSelections] = useState<
     Record<string, string>
   >({});
+  const [confirmAction, setConfirmAction] =
+    useState<SourceConfirmAction | null>(null);
+  const [dismissTarget, setDismissTarget] = useState<{
+    id: string;
+    externalItemId: string;
+  } | null>(null);
+  const [dismissReason, setDismissReason] = useState("");
 
   const refresh = () => utils.inventoryIntegration.sellerOverview.invalidate();
   const createSource = trpc.inventoryIntegration.createSource.useMutation({
@@ -85,6 +116,7 @@ export default function SellerInventoryIntegrationsPage() {
         sourceName: source?.name ?? "Inventory source",
         apiKey: result.apiKey,
       });
+      setConfirmAction(null);
       await refresh();
       toast.success("Credential rotated. The previous key no longer works.");
     },
@@ -93,6 +125,7 @@ export default function SellerInventoryIntegrationsPage() {
   const setSourceStatus =
     trpc.inventoryIntegration.setSourceStatus.useMutation({
       onSuccess: async () => {
+        setConfirmAction(null);
         await refresh();
         toast.success("Inventory source updated");
       },
@@ -108,7 +141,11 @@ export default function SellerInventoryIntegrationsPage() {
   const applyReconciliation =
     trpc.inventoryIntegration.applyReconciliation.useMutation({
       onSuccess: async () => {
-        await refresh();
+        await Promise.all([
+          refresh(),
+          utils.listing.getMyListings.invalidate(),
+          utils.listing.getById.invalidate(),
+        ]);
         toast.success("Feed quantity applied");
       },
       onError: (error) => toast.error(getErrorMessage(error)),
@@ -116,6 +153,8 @@ export default function SellerInventoryIntegrationsPage() {
   const dismissReconciliation =
     trpc.inventoryIntegration.dismissReconciliation.useMutation({
       onSuccess: async () => {
+        setDismissTarget(null);
+        setDismissReason("");
         await refresh();
         toast.success("Mismatch dismissed with an audit record");
       },
@@ -147,6 +186,34 @@ export default function SellerInventoryIntegrationsPage() {
       </div>
     );
   }
+
+  if (isError || !data) {
+    return (
+      <div className="space-y-6">
+        <div>
+          <div className="flex items-center gap-2">
+            <Database className="h-7 w-7 text-primary" />
+            <h1 className="text-3xl font-bold">Inventory connections</h1>
+          </div>
+          <p className="mt-1 max-w-3xl text-muted-foreground">
+            Keep marketplace quantities aligned with your ERP or warehouse
+            system.
+          </p>
+        </div>
+        <QueryErrorState
+          title="We couldn't load your inventory integrations"
+          description="Your feed status and reconciliation queue could not be retrieved. Check your connection and try again."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+          secondaryAction={{ label: "View listings", href: "/seller/listings" }}
+        />
+      </div>
+    );
+  }
+
+  const isConfirmPending =
+    (confirmAction?.type === "rotate" && rotateKey.isPending) ||
+    (confirmAction?.type === "revoke" && setSourceStatus.isPending);
 
   return (
     <div className="space-y-6">
@@ -198,11 +265,11 @@ export default function SellerInventoryIntegrationsPage() {
 
       <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-5">
         {[
-          ["Sources", data?.totals.sources ?? 0],
-          ["Connected items", data?.totals.connectedItems ?? 0],
-          ["Needs mapping", data?.totals.unboundItems ?? 0],
-          ["Open mismatches", data?.totals.openMismatches ?? 0],
-          ["Stale sources", data?.totals.staleSources ?? 0],
+          ["Sources", data.totals.sources],
+          ["Connected items", data.totals.connectedItems],
+          ["Needs mapping", data.totals.unboundItems],
+          ["Open mismatches", data.totals.openMismatches],
+          ["Stale sources", data.totals.staleSources],
         ].map(([label, value]) => (
           <Card key={label}>
             <CardContent className="p-5">
@@ -286,7 +353,7 @@ export default function SellerInventoryIntegrationsPage() {
             immediately invalidates its credential.
           </p>
         </div>
-        {data?.sources.length ? (
+        {data.sources.length ? (
           <div className="grid gap-4 xl:grid-cols-2">
             {data.sources.map((source) => (
               <Card key={source.id}>
@@ -358,6 +425,7 @@ export default function SellerInventoryIntegrationsPage() {
                   <div className="flex flex-wrap gap-2">
                     {source.status === "active" && (
                       <Button
+                        type="button"
                         variant="outline"
                         size="sm"
                         disabled={setSourceStatus.isPending}
@@ -374,6 +442,7 @@ export default function SellerInventoryIntegrationsPage() {
                     )}
                     {source.status === "paused" && (
                       <Button
+                        type="button"
                         variant="outline"
                         size="sm"
                         disabled={setSourceStatus.isPending}
@@ -392,40 +461,35 @@ export default function SellerInventoryIntegrationsPage() {
                       <>
                         {source.authMode === "bearer" && (
                           <Button
+                            type="button"
                             variant="outline"
                             size="sm"
                             disabled={rotateKey.isPending}
-                            onClick={() => {
-                              if (
-                                window.confirm(
-                                  "Rotate this credential now? The current key will stop working immediately.",
-                                )
-                              ) {
-                                rotateKey.mutate({ sourceId: source.id });
-                              }
-                            }}
+                            onClick={() =>
+                              setConfirmAction({
+                                type: "rotate",
+                                sourceId: source.id,
+                                sourceName: source.name,
+                              })
+                            }
                           >
                             <RefreshCw className="h-4 w-4" />
                             Rotate key
                           </Button>
                         )}
                         <Button
+                          type="button"
                           variant="ghost"
                           size="sm"
                           className="text-destructive"
                           disabled={setSourceStatus.isPending}
-                          onClick={() => {
-                            if (
-                              window.confirm(
-                                "Permanently revoke this source? It cannot be resumed.",
-                              )
-                            ) {
-                              setSourceStatus.mutate({
-                                sourceId: source.id,
-                                status: "revoked",
-                              });
-                            }
-                          }}
+                          onClick={() =>
+                            setConfirmAction({
+                              type: "revoke",
+                              sourceId: source.id,
+                              sourceName: source.name,
+                            })
+                          }
                         >
                           <Unplug className="h-4 w-4" />
                           Revoke
@@ -524,10 +588,10 @@ export default function SellerInventoryIntegrationsPage() {
                             [reconciliation.sourceItemId]: event.target.value,
                           }))
                         }
-                        className="h-9 min-w-72 rounded-md border border-input bg-background px-3 text-sm"
+                        className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm sm:w-auto sm:min-w-72"
                       >
                         <option value="">Choose a listing…</option>
-                        {data?.listings.map((listing) => (
+                        {data.listings.map((listing) => (
                           <option key={listing.id} value={listing.id}>
                             {listing.title} · {listing.totalSqFt.toLocaleString()}{" "}
                             sq ft
@@ -535,6 +599,7 @@ export default function SellerInventoryIntegrationsPage() {
                         ))}
                       </select>
                       <Button
+                        type="button"
                         variant="outline"
                         size="sm"
                         disabled={!selectedListing || bindItem.isPending}
@@ -552,6 +617,7 @@ export default function SellerInventoryIntegrationsPage() {
                   )}
                   <div className="mt-4 flex flex-wrap gap-2">
                     <Button
+                      type="button"
                       size="sm"
                       disabled={
                         !reconciliation.listingId ||
@@ -567,23 +633,16 @@ export default function SellerInventoryIntegrationsPage() {
                       Apply feed quantity
                     </Button>
                     <Button
+                      type="button"
                       variant="ghost"
                       size="sm"
                       disabled={dismissReconciliation.isPending}
                       onClick={() => {
-                        const reason = window.prompt(
-                          "Why should this feed observation be dismissed? This note is retained in the audit history.",
-                        );
-                        if (reason && reason.trim().length >= 10) {
-                          dismissReconciliation.mutate({
-                            reconciliationId: reconciliation.id,
-                            reason,
-                          });
-                        } else if (reason !== null) {
-                          toast.error(
-                            "Please provide at least 10 characters of context.",
-                          );
-                        }
+                        setDismissTarget({
+                          id: reconciliation.id,
+                          externalItemId: reconciliation.externalItemId,
+                        });
+                        setDismissReason("");
                       }}
                     >
                       Dismiss with note
@@ -602,7 +661,7 @@ export default function SellerInventoryIntegrationsPage() {
             <CardTitle>Recent ingest runs</CardTitle>
           </CardHeader>
           <CardContent className="space-y-2">
-            {data?.batches.length ? (
+            {data.batches.length ? (
               data.batches.map((batch) => (
                 <div
                   key={batch.id}
@@ -683,6 +742,133 @@ export default function SellerInventoryIntegrationsPage() {
           </CardContent>
         </Card>
       </div>
+
+      {/* Rotate / Revoke confirmation dialog */}
+      <AlertDialog
+        open={confirmAction !== null}
+        onOpenChange={(open) => {
+          if (!open && !isConfirmPending) setConfirmAction(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {confirmAction?.type === "rotate"
+                ? `Rotate key for ${confirmAction.sourceName}?`
+                : `Permanently revoke ${confirmAction?.sourceName ?? "this source"}?`}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {confirmAction?.type === "rotate"
+                ? "The current bearer credential will stop working immediately. Make sure you are ready to update your connector with the new key."
+                : "Revoking this inventory source is permanent and cannot be resumed. Any requests using its credential will be rejected immediately."}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isConfirmPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={isConfirmPending}
+              className={
+                confirmAction?.type === "revoke"
+                  ? "bg-destructive text-destructive-foreground hover:bg-destructive/90"
+                  : undefined
+              }
+              onClick={(e) => {
+                e.preventDefault();
+                if (!confirmAction) return;
+                if (confirmAction.type === "rotate") {
+                  rotateKey.mutate({ sourceId: confirmAction.sourceId });
+                } else {
+                  setSourceStatus.mutate({
+                    sourceId: confirmAction.sourceId,
+                    status: "revoked",
+                  });
+                }
+              }}
+            >
+              {isConfirmPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              {confirmAction?.type === "rotate" ? "Rotate key" : "Revoke source"}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      {/* Dismiss reconciliation dialog */}
+      <Dialog
+        open={dismissTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !dismissReconciliation.isPending) {
+            setDismissTarget(null);
+            setDismissReason("");
+          }
+        }}
+      >
+        <DialogContent>
+          <DialogHeader>
+            <DialogTitle>Dismiss feed mismatch</DialogTitle>
+            <DialogDescription>
+              Explain why the observation for{" "}
+              <span className="font-medium text-foreground">
+                {dismissTarget?.externalItemId}
+              </span>{" "}
+              should be dismissed. This note is retained in the audit history.
+            </DialogDescription>
+          </DialogHeader>
+          <div className="space-y-2 py-2">
+            <Label htmlFor="dismiss-reconciliation-reason">
+              Audit reason (at least 10 characters)
+            </Label>
+            <Textarea
+              id="dismiss-reconciliation-reason"
+              placeholder="e.g., Physical count verified at warehouse; ERP adjustment pending nightly sync."
+              value={dismissReason}
+              onChange={(e) => setDismissReason(e.target.value)}
+              rows={3}
+              maxLength={500}
+            />
+            <p className="text-xs text-muted-foreground">
+              {dismissReason.trim().length}/10 minimum characters
+            </p>
+          </div>
+          <DialogFooter>
+            <Button
+              type="button"
+              variant="outline"
+              disabled={dismissReconciliation.isPending}
+              onClick={() => {
+                setDismissTarget(null);
+                setDismissReason("");
+              }}
+            >
+              Cancel
+            </Button>
+            <Button
+              type="button"
+              disabled={
+                dismissReconciliation.isPending ||
+                dismissReason.trim().length < 10 ||
+                !dismissTarget
+              }
+              onClick={() => {
+                if (!dismissTarget) return;
+                dismissReconciliation.mutate({
+                  reconciliationId: dismissTarget.id,
+                  reason: dismissReason.trim(),
+                });
+              }}
+            >
+              {dismissReconciliation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
+              Dismiss mismatch
+            </Button>
+          </DialogFooter>
+        </DialogContent>
+      </Dialog>
     </div>
   );
 }
+

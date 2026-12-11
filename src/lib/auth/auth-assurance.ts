@@ -20,6 +20,11 @@ const PRIVATE_ROUTE_PREFIXES = [
   "/notifications",
   "/preferences",
   "/settings",
+  "/pro/success",
+] as const;
+
+const PRIVATE_ROUTE_PATTERNS = [
+  /^\/listings\/[^/]+\/checkout(?:\/.*)?$/,
 ] as const;
 
 const HIGH_ASSURANCE_ROUTE_PREFIXES = [
@@ -33,6 +38,9 @@ const SELLER_FINANCIAL_PROCEDURES = new Set([
   "payment.createConnectAccount",
   "payment.createAccountSession",
   "payment.createLoginLink",
+  "inventoryIntegration.createSource",
+  "inventoryIntegration.rotateKey",
+  "inventoryIntegration.setSourceStatus",
 ]);
 
 const RECENT_AUTH_PROCEDURES = new Set([
@@ -46,11 +54,21 @@ const RECENT_AUTH_PROCEDURES = new Set([
   "admin.updateSetting",
   "admin.updateSettings",
   "admin.setListingTaxCode",
+  "admin.repollShipment",
+  "admin.flagListing",
+  "admin.unflagListing",
+  "admin.reviewContentViolation",
+  "listing.reviewSpecifications",
+  "reconciliation.updateStatus",
+  "reconciliation.assign",
   "dispute.resolve",
   "promotion.adminCancel",
   "payment.createConnectAccount",
   "payment.createAccountSession",
   "payment.createLoginLink",
+  "inventoryIntegration.createSource",
+  "inventoryIntegration.rotateKey",
+  "inventoryIntegration.setSourceStatus",
 ]);
 
 export const RECENT_AUTH_MAX_AGE_SECONDS = 15 * 60;
@@ -130,8 +148,10 @@ export function summarizeAuthAssurance(params: {
 }
 
 export function isPrivateAppPath(pathname: string): boolean {
-  return PRIVATE_ROUTE_PREFIXES.some((routePrefix) =>
-    isPathWithin(pathname, routePrefix),
+  return (
+    PRIVATE_ROUTE_PREFIXES.some((routePrefix) =>
+      isPathWithin(pathname, routePrefix),
+    ) || PRIVATE_ROUTE_PATTERNS.some((pattern) => pattern.test(pathname))
   );
 }
 
@@ -141,12 +161,17 @@ export function isHighAssuranceRoute(pathname: string): boolean {
   );
 }
 
+const ADMIN_AAL1_ALLOWLIST = new Set([
+  "auth.getProfile",
+  "auth.getSession",
+]);
+
 export function getProcedureAssuranceRequirement(params: {
   path: string;
   role: AppRole | null;
 }) {
   const requiresAal2 =
-    params.role === "admin" ||
+    (params.role === "admin" && !ADMIN_AAL1_ALLOWLIST.has(params.path)) ||
     SELLER_FINANCIAL_PROCEDURES.has(params.path);
 
   return {

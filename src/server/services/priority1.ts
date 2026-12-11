@@ -368,6 +368,7 @@ export interface DispatchRequest {
   pickupWindow: P1PickupWindow;
   deliveryWindow: P1PickupWindow;
   shipmentIdentifiers: ShipmentIdentifier[];
+  accessorialServices?: AccessorialService[];
   shipmentEmergencyContact?: { name: string; phoneNumber: string };
   pickupNote?: string | null;
   deliveryNote?: string | null;

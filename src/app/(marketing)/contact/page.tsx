@@ -41,8 +41,8 @@ export default function ContactPage() {
     <>
       {/* Hero Section */}
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
 
         <div className="container mx-auto px-4 relative z-10">
           <div className="mx-auto max-w-3xl text-center">
@@ -74,14 +74,14 @@ export default function ContactPage() {
                 title: "General Support",
                 email: "support@plankmarket.com",
                 description:
-                  "Questions about your account, listings, orders, or general platform support.",
+                  "Questions about your account, verification, listings, orders, or general platform support.",
               },
               {
                 icon: Briefcase,
                 title: "Business Inquiries",
                 email: "partnerships@plankmarket.com",
                 description:
-                  "Partnership opportunities, volume seller arrangements, or business development.",
+                  "Partnership opportunities, volume seller onboarding, or business development.",
               },
               {
                 icon: Settings,
@@ -94,7 +94,7 @@ export default function ContactPage() {
               <Card key={item.title} className="card-hover-lift text-center">
                 <CardHeader className="items-center">
                   <div className="w-14 h-14 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2">
-                    <item.icon className="h-7 w-7 text-primary" />
+                    <item.icon className="h-7 w-7 text-primary" aria-hidden="true" />
                   </div>
                   <CardTitle className="font-display">{item.title}</CardTitle>
                   <CardDescription>{item.description}</CardDescription>
@@ -109,6 +109,27 @@ export default function ContactPage() {
                 </CardContent>
               </Card>
             ))}
+          </div>
+
+          <div className="mt-8 max-w-4xl mx-auto flex flex-wrap items-center justify-center gap-x-8 gap-y-2 text-sm text-muted-foreground">
+            <span>
+              Privacy requests:{" "}
+              <a
+                href="mailto:privacy@plankmarket.com"
+                className="text-primary hover:underline font-medium"
+              >
+                privacy@plankmarket.com
+              </a>
+            </span>
+            <span>
+              Legal notices:{" "}
+              <a
+                href="mailto:legal@plankmarket.com"
+                className="text-primary hover:underline font-medium"
+              >
+                legal@plankmarket.com
+              </a>
+            </span>
           </div>
         </div>
       </section>
@@ -125,39 +146,39 @@ export default function ContactPage() {
           <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4 max-w-4xl mx-auto">
             {[
               {
-                icon: Shield,
-                title: "Seller Verification",
-                description: "Questions about the verification process or documents",
-                href: "/seller-guide",
+                icon: AlertCircle,
+                title: "Frequently Asked Questions",
+                description: "Quick answers on fees, freight, verification, and payouts",
+                href: "/faq",
               },
               {
                 icon: CreditCard,
                 title: "Payments & Billing",
-                description: "Payment issues, payouts, and transaction details",
+                description: "Fee schedule, seller transfers, and transaction details",
                 href: "/pricing",
               },
               {
-                icon: AlertCircle,
+                icon: Shield,
                 title: "How It Works",
-                description: "Learn about the buying and selling process",
+                description: "Step-by-step buying, selling, and freight milestones",
                 href: "/how-it-works",
               },
               {
                 icon: MessageSquare,
-                title: "Platform Messaging",
-                description: "Use in-dashboard messaging for account-specific help",
-                href: "/register",
+                title: "Buyer–Seller Messaging",
+                description: "Signed-in dashboard messaging is for listing & order questions with trading partners (email support@plankmarket.com for account help)",
+                href: "/messages",
               },
               {
                 icon: Newspaper,
-                title: "Privacy Policy",
-                description: "How we handle and protect your data",
+                title: "Privacy & Terms",
+                description: "How we protect your data and platform legal policies",
                 href: "/privacy",
               },
               {
                 icon: Lightbulb,
                 title: "Seller Guide",
-                description: "Detailed information for sellers on PlankMarket",
+                description: "Verification, listing prep, palletizing, and freight guidelines",
                 href: "/seller-guide",
               },
             ].map((item) => (
@@ -165,7 +186,7 @@ export default function ContactPage() {
                 <Card className="card-hover-lift h-full">
                   <CardHeader className="flex-row items-start gap-3">
                     <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary/10 to-secondary/10 flex items-center justify-center shrink-0">
-                      <item.icon className="h-5 w-5 text-primary" />
+                      <item.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                     </div>
                     <div>
                       <CardTitle className="text-sm font-semibold">{item.title}</CardTitle>
@@ -186,7 +207,7 @@ export default function ContactPage() {
             <Card className="card-hover-lift">
               <CardHeader>
                 <div className="w-12 h-12 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2">
-                  <Clock className="h-6 w-6 text-primary" />
+                  <Clock className="h-6 w-6 text-primary" aria-hidden="true" />
                 </div>
                 <CardTitle className="font-display">Office Hours</CardTitle>
               </CardHeader>
@@ -210,7 +231,7 @@ export default function ContactPage() {
             <Card className="card-hover-lift">
               <CardHeader>
                 <div className="w-12 h-12 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2">
-                  <Lightbulb className="h-6 w-6 text-primary" />
+                  <Lightbulb className="h-6 w-6 text-primary" aria-hidden="true" />
                 </div>
                 <CardTitle className="font-display">Feedback & Suggestions</CardTitle>
               </CardHeader>
@@ -239,7 +260,7 @@ export default function ContactPage() {
       <section className="py-20">
         <div className="container mx-auto px-4">
           <div className="rounded-3xl bg-gradient-to-br from-primary to-secondary p-12 text-white relative overflow-hidden">
-            <div className="absolute top-0 right-0 w-64 h-64 bg-accent/20 rounded-full blur-3xl" />
+            <div aria-hidden="true" className="absolute top-0 right-0 w-64 h-64 bg-accent/20 rounded-full blur-3xl" />
             <div className="text-center relative z-10">
               <h2 className="font-display text-3xl mb-4">
                 Ready to Get Started?
@@ -247,14 +268,11 @@ export default function ContactPage() {
               <p className="text-white/80 mb-8 max-w-xl mx-auto">
                 Join PlankMarket and connect with flooring professionals across the United States. Create your account today.
               </p>
-              <Link href="/register">
-                <Button
-                  size="xl"
-                  variant="gold"
-                >
-                  Create Free Account <ArrowRight className="ml-2 h-4 w-4" />
-                </Button>
-              </Link>
+              <Button asChild size="xl" variant="gold">
+                <Link href="/register">
+                  Create Free Account <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                </Link>
+              </Button>
             </div>
           </div>
         </div>

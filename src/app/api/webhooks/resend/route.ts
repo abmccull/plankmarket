@@ -25,7 +25,43 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const payload = await request.text();
+  const MAX_RESEND_WEBHOOK_BODY_BYTES = 256 * 1024;
+  const declaredLength = Number(request.headers.get("content-length"));
+  if (
+    Number.isFinite(declaredLength) &&
+    declaredLength > MAX_RESEND_WEBHOOK_BODY_BYTES
+  ) {
+    return NextResponse.json({ error: "Payload too large" }, { status: 413 });
+  }
+
+  let payload: string;
+  if (!request.body) {
+    payload = await request.text();
+    if (Buffer.byteLength(payload, "utf8") > MAX_RESEND_WEBHOOK_BODY_BYTES) {
+      return NextResponse.json({ error: "Payload too large" }, { status: 413 });
+    }
+  } else {
+    const reader = request.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      totalBytes += value.byteLength;
+      if (totalBytes > MAX_RESEND_WEBHOOK_BODY_BYTES) {
+        await reader.cancel();
+        return NextResponse.json({ error: "Payload too large" }, { status: 413 });
+      }
+      chunks.push(value);
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    payload = new TextDecoder("utf-8").decode(merged);
+  }
   let event;
   try {
     event = resend.webhooks.verify({

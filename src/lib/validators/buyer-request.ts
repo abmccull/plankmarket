@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { noContactInfo } from "@/lib/content-filter/zod";
 
 const materialTypes = [
   "hardwood",
@@ -59,7 +60,11 @@ export const createBuyerRequestSchema = z.object({
   pickupRadiusMiles: z.number().int().min(10).max(500).optional(),
   shippingOk: z.boolean().default(true),
   specs: buyerRequestSpecsSchema.optional(),
-  notes: z.string().max(1000).optional(),
+  notes: z
+    .string()
+    .max(1000)
+    .superRefine(noContactInfo("request notes"))
+    .optional(),
   urgency: z
     .enum(["asap", "2_weeks", "4_weeks", "flexible"])
     .default("flexible"),
@@ -74,15 +79,23 @@ export const createBuyerRequestSchema = z.object({
 
 export const updateBuyerRequestSchema = z.object({
   id: z.string().uuid(),
-  notes: z.string().max(1000).optional(),
+  notes: z
+    .string()
+    .max(1000)
+    .superRefine(noContactInfo("request notes"))
+    .optional(),
   urgency: z.enum(["asap", "2_weeks", "4_weeks", "flexible"]).optional(),
-  status: z.enum(["closed"]).optional(),
+  status: z.enum(["open", "closed"]).optional(),
 });
 
 export const createResponseSchema = z.object({
   requestId: z.string().uuid(),
   listingId: z.string().uuid("Select an active listing"),
-  message: z.string().min(1).max(2000),
+  message: z
+    .string()
+    .min(1)
+    .max(2000)
+    .superRefine(noContactInfo("response message")),
 });
 
 export const buyerRequestFilterSchema = z.object({

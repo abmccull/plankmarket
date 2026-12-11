@@ -8,6 +8,7 @@ import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
 import { Textarea } from "@/components/ui/textarea";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { Loader2 } from "lucide-react";
 import { toast } from "sonner";
 
@@ -23,21 +24,71 @@ const EMPTY_FORM = {
   consentToShareAddress: true,
 };
 
+type SampleFormState = typeof EMPTY_FORM;
+
 export default function NewSampleRequestPage() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const listingId = searchParams.get("listingId");
-  const [form, setForm] = useState(EMPTY_FORM);
+  const [overrides, setOverrides] = useState<Partial<SampleFormState>>({});
 
   const utils = trpc.useUtils();
-  const { data: listing } = trpc.listing.getById.useQuery(
+  const listingQuery = trpc.listing.getById.useQuery(
     { id: listingId ?? "" },
     { enabled: !!listingId },
   );
-  const { data: purchaseConfig } = trpc.listing.getPurchaseConfig.useQuery(
+  const purchaseConfigQuery = trpc.listing.getPurchaseConfig.useQuery(
     { listingId: listingId ?? "" },
     { enabled: !!listingId },
   );
+  const addressesQuery = trpc.shippingAddress.list.useQuery(undefined, {
+    enabled: !!listingId,
+  });
+
+  const listing = listingQuery.data;
+  const purchaseConfig = purchaseConfigQuery.data;
+  const savedAddresses = useMemo(
+    () => addressesQuery.data ?? [],
+    [addressesQuery.data],
+  );
+
+  const defaultAddr = useMemo(
+    () => savedAddresses.find((addr) => addr.isDefault) ?? savedAddresses[0],
+    [savedAddresses],
+  );
+
+  const form: SampleFormState = useMemo(
+    () => ({
+      ...EMPTY_FORM,
+      ...(defaultAddr
+        ? {
+            shippingName: defaultAddr.name,
+            shippingAddress1: defaultAddr.address,
+            shippingCity: defaultAddr.city,
+            shippingState: defaultAddr.state.toUpperCase(),
+            shippingZip: defaultAddr.zip,
+            shippingPhone: defaultAddr.phone ?? "",
+          }
+        : {}),
+      ...overrides,
+    }),
+    [defaultAddr, overrides],
+  );
+
+  const applySavedAddress = (addressId: string) => {
+    const selected = savedAddresses.find((a) => a.id === addressId);
+    if (!selected) return;
+    setOverrides((current) => ({
+      ...current,
+      shippingName: selected.name,
+      shippingAddress1: selected.address,
+      shippingAddress2: "",
+      shippingCity: selected.city,
+      shippingState: selected.state.toUpperCase(),
+      shippingZip: selected.zip,
+      shippingPhone: selected.phone ?? "",
+    }));
+  };
 
   const createSampleRequest = trpc.sampleRequest.create.useMutation({
     onSuccess: async () => {
@@ -59,8 +110,8 @@ export default function NewSampleRequestPage() {
     purchaseConfig?.allowSampleRequests,
   ]);
 
-  const updateField = (field: keyof typeof form, value: string | boolean) => {
-    setForm((current) => ({ ...current, [field]: value }));
+  const updateField = (field: keyof SampleFormState, value: string | boolean) => {
+    setOverrides((current) => ({ ...current, [field]: value }));
   };
 
   const handleSubmit = async (event: React.FormEvent<HTMLFormElement>) => {
@@ -93,10 +144,19 @@ export default function NewSampleRequestPage() {
       router.push("/buyer/samples");
     } catch (error) {
       toast.error(
-        error instanceof Error ? error.message : "Failed to create sample request",
+        error instanceof Error
+          ? error.message
+          : "Failed to create sample request",
       );
     }
   };
+
+  const isLoadingListing =
+    Boolean(listingId) &&
+    (listingQuery.isLoading || purchaseConfigQuery.isLoading);
+  const hasListingError =
+    Boolean(listingId) &&
+    (listingQuery.isError || purchaseConfigQuery.isError);
 
   return (
     <div className="space-y-6">
@@ -109,12 +169,16 @@ export default function NewSampleRequestPage() {
         </p>
       </div>
 
-      <div className="grid gap-3 md:grid-cols-3" aria-label="Sample request steps">
+      <div
+        className="grid gap-3 md:grid-cols-3"
+        aria-label="Sample request steps"
+      >
         {[
           {
             step: "1",
             title: "Send your request",
-            description: "Tell the seller what you need and where it would ship.",
+            description:
+              "Tell the seller what you need and where it would ship.",
           },
           {
             step: "2",
@@ -150,12 +214,54 @@ export default function NewSampleRequestPage() {
         <CardContent>
           {!listingId ? (
             <p className="text-sm text-destructive">A listing ID is required.</p>
-          ) : purchaseConfig && !purchaseConfig.allowSampleRequests ? (
+          ) : isLoadingListing ? (
+            <div className="flex items-center justify-center py-10">
+              <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
+            </div>
+          ) : hasListingError ? (
+            <QueryErrorState
+              title="We couldn't load this listing"
+              description="Check your connection and try loading sample eligibility again."
+              onRetry={() => {
+                void listingQuery.refetch();
+                void purchaseConfigQuery.refetch();
+              }}
+              isRetrying={
+                listingQuery.isFetching || purchaseConfigQuery.isFetching
+              }
+            />
+          ) : !purchaseConfig?.allowSampleRequests ? (
             <p className="text-sm text-muted-foreground">
               This listing is not currently accepting sample requests.
             </p>
           ) : (
             <form className="space-y-4" onSubmit={handleSubmit}>
+              {savedAddresses.length > 0 && (
+                <div className="space-y-1.5 rounded-lg border bg-muted/20 p-3">
+                  <Label htmlFor="savedAddressSelect">
+                    Use a saved shipping address
+                  </Label>
+                  <select
+                    id="savedAddressSelect"
+                    defaultValue={
+                      savedAddresses.find((a) => a.isDefault)?.id ??
+                      savedAddresses[0]?.id ??
+                      ""
+                    }
+                    onChange={(event) => applySavedAddress(event.target.value)}
+                    className="h-9 w-full rounded-md border border-input bg-background px-3 text-sm"
+                  >
+                    {savedAddresses.map((addr) => (
+                      <option key={addr.id} value={addr.id}>
+                        {addr.label} — {addr.address}, {addr.city}, {addr.state}{" "}
+                        {addr.zip}
+                        {addr.isDefault ? " (Default)" : ""}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
+
               <div className="grid gap-4 md:grid-cols-2">
                 <div className="space-y-2">
                   <Label htmlFor="shippingName">Recipient Name</Label>

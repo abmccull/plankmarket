@@ -1,7 +1,7 @@
 "use client";
 
 import { useMemo, useState } from "react";
-import { AlertTriangle, FileCheck2, Loader2, Paperclip } from "lucide-react";
+import { AlertTriangle, FileCheck2, Loader2, Paperclip, X } from "lucide-react";
 import { toast } from "sonner";
 import { trpc } from "@/lib/trpc/client";
 import { useUploadThing } from "@/lib/uploadthing";
@@ -104,6 +104,16 @@ export function BuyerClaimCard({ orderId }: { orderId: string }) {
     return deadline ? formatDate(deadline) : null;
   }, [claimState.data?.reportingDeadlineAt]);
 
+  function resetForm() {
+    setReasonCode("");
+    setDescription("");
+    setDamageVisibleAtDelivery(false);
+    setBolDamageNoted(false);
+    setBolNotes("");
+    setPhotos([]);
+    setDocuments([]);
+  }
+
   async function submitClaim() {
     if (!reasonCode) {
       toast.error("Choose the issue that best describes the claim.");
@@ -172,7 +182,12 @@ export function BuyerClaimCard({ orderId }: { orderId: string }) {
               : "Supporting order document",
         })),
       });
-      await utils.dispute.getOrderClaimState.invalidate({ orderId });
+      await Promise.all([
+        utils.dispute.getOrderClaimState.invalidate({ orderId }),
+        utils.order.getById.invalidate({ id: orderId }),
+        utils.shipping.getRecovery.invalidate({ orderId }),
+      ]);
+      resetForm();
       toast.success("Your claim and evidence were submitted.");
       setDialogOpen(false);
     } catch (error) {
@@ -273,7 +288,7 @@ export function BuyerClaimCard({ orderId }: { orderId: string }) {
                 )}
               </div>
               {state.canCreate && state.eligible && (
-                <Button onClick={() => setDialogOpen(true)}>
+                <Button type="button" onClick={() => setDialogOpen(true)}>
                   Report an order issue
                 </Button>
               )}
@@ -382,10 +397,38 @@ export function BuyerClaimCard({ orderId }: { orderId: string }) {
                 type="file"
                 accept="image/png,image/jpeg,image/webp,image/heic"
                 multiple
-                onChange={(event) =>
-                  setPhotos(Array.from(event.target.files ?? []))
-                }
+                onChange={(event) => {
+                  const selected = Array.from(event.target.files ?? []);
+                  if (selected.length > 0) {
+                    setPhotos((prev) => [...prev, ...selected]);
+                  }
+                  event.target.value = "";
+                }}
               />
+              {photos.length > 0 && (
+                <ul className="space-y-1.5 pt-1" aria-label="Selected issue photos">
+                  {photos.map((file, idx) => (
+                    <li
+                      key={`${file.name}-${file.size}-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="truncate">{file.name}</span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-5 w-5 shrink-0"
+                        onClick={() =>
+                          setPhotos((prev) => prev.filter((_, i) => i !== idx))
+                        }
+                        aria-label={`Remove ${file.name}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p className="text-xs text-muted-foreground">
                 Clear photos of packaging, labels, affected boards or cartons,
                 and the full shipment. Up to 8 MB each.
@@ -401,10 +444,43 @@ export function BuyerClaimCard({ orderId }: { orderId: string }) {
                 type="file"
                 accept="image/png,image/jpeg,image/webp,application/pdf"
                 multiple
-                onChange={(event) =>
-                  setDocuments(Array.from(event.target.files ?? []))
-                }
+                onChange={(event) => {
+                  const selected = Array.from(event.target.files ?? []);
+                  if (selected.length > 0) {
+                    setDocuments((prev) => [...prev, ...selected]);
+                  }
+                  event.target.value = "";
+                }}
               />
+              {documents.length > 0 && (
+                <ul
+                  className="space-y-1.5 pt-1"
+                  aria-label="Selected supporting documents"
+                >
+                  {documents.map((file, idx) => (
+                    <li
+                      key={`${file.name}-${file.size}-${idx}`}
+                      className="flex items-center justify-between gap-2 rounded-md border bg-muted/30 px-2.5 py-1.5 text-xs"
+                    >
+                      <span className="truncate">{file.name}</span>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="icon"
+                        className="h-5 w-5 shrink-0"
+                        onClick={() =>
+                          setDocuments((prev) =>
+                            prev.filter((_, i) => i !== idx),
+                          )
+                        }
+                        aria-label={`Remove ${file.name}`}
+                      >
+                        <X className="h-3 w-3" />
+                      </Button>
+                    </li>
+                  ))}
+                </ul>
+              )}
               <p className="text-xs text-muted-foreground">
                 PDF or image. A delivery receipt is required when visible freight
                 damage was reported.

@@ -41,7 +41,8 @@
     "0036_private_verification_documents.sql",
     "0037_listing_import_identity.sql",
     "0038_seller_warehouses.sql",
-    "0039_product_specification_evidence.sql"
+    "0039_product_specification_evidence.sql",
+    "0040_audit_hardening.sql"
   ],
   "forwardMigrations": [
     "0014_auth_data_hardening.sql",
@@ -69,6 +70,7 @@
     "0036_private_verification_documents.sql",
     "0037_listing_import_identity.sql",
     "0038_seller_warehouses.sql",
-    "0039_product_specification_evidence.sql"
+    "0039_product_specification_evidence.sql",
+    "0040_audit_hardening.sql"
   ]
 }

@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect, useRef, useState } from "react";
+import { Suspense, useEffect, useRef, useState } from "react";
 import { useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { trpc } from "@/lib/trpc/client";
@@ -11,7 +11,13 @@ import { formatCurrency, formatDate } from "@/lib/utils";
 import { celebrateMilestone } from "@/lib/utils/celebrate";
 import { checkoutReceiptState } from "@/lib/checkout-receipt";
 
-export default function CheckoutSuccessPage() {
+function formatStatusLabel(value: string): string {
+  const spaced = value.replaceAll("_", " ").trim();
+  if (!spaced) return value;
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function CheckoutSuccessContent() {
   const searchParams = useSearchParams();
   const orderId = searchParams.get("orderId");
   const validId = !!orderId && /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(orderId);
@@ -59,8 +65,8 @@ export default function CheckoutSuccessPage() {
         <dl className="space-y-3 text-sm">
           {[
             ["Order date", formatDate(order.createdAt)],
-            ["Order status", order.status],
-            ["Payment status", order.paymentStatus.replaceAll("_", " ")],
+            ["Order status", formatStatusLabel(order.status)],
+            ["Payment status", formatStatusLabel(order.paymentStatus)],
             ["Inventory subtotal", formatCurrency(order.subtotal)],
             ["Buyer fee", formatCurrency(order.buyerFee)],
             ["Buyer shipping", formatCurrency(order.buyerFreightCharge)],
@@ -76,3 +82,18 @@ export default function CheckoutSuccessPage() {
     </div>
   </div>;
 }
+
+export default function CheckoutSuccessPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex min-h-[400px] items-center justify-center">
+          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        </div>
+      }
+    >
+      <CheckoutSuccessContent />
+    </Suspense>
+  );
+}
+

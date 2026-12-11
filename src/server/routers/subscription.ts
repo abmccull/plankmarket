@@ -5,12 +5,26 @@ import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import { env } from "@/env";
 import { stripe } from "@/lib/stripe";
+import { isPro } from "@/lib/pro";
 
-/** Stripe Price IDs for Pro subscription (not secrets — publishable IDs). */
-const STRIPE_PRO_PRICES = {
+/** Default Stripe Price IDs for Pro subscription (dev fallback when env vars are unset). */
+const DEFAULT_STRIPE_PRO_PRICES = {
   monthly: "price_1T98IpRFBoUcNSX5RayPGieP",
   annual: "price_1T98IqRFBoUcNSX5nVfBQCBW",
 } as const;
+
+export function getStripeProPriceId(interval: "monthly" | "annual"): string {
+  if (interval === "monthly") {
+    return (
+      process.env.STRIPE_PRO_MONTHLY_PRICE_ID?.trim() ||
+      DEFAULT_STRIPE_PRO_PRICES.monthly
+    );
+  }
+  return (
+    process.env.STRIPE_PRO_ANNUAL_PRICE_ID?.trim() ||
+    DEFAULT_STRIPE_PRO_PRICES.annual
+  );
+}
 
 export const subscriptionRouter = createTRPCRouter({
   /**
@@ -56,25 +70,42 @@ export const subscriptionRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      // Block if already subscribed
-      if (ctx.user.proStatus === "active") {
+      // Block duplicate subscriptions for active, trialing, past_due, or grace-period users
+      const currentProStatus = ctx.user.proStatus;
+      if (
+        currentProStatus === "active" ||
+        currentProStatus === "trialing" ||
+        currentProStatus === "past_due" ||
+        isPro({
+          proStatus: currentProStatus,
+          proExpiresAt: ctx.user.proExpiresAt ?? null,
+        })
+      ) {
         throw new TRPCError({
           code: "BAD_REQUEST",
-          message: "Already subscribed",
+          message:
+            currentProStatus === "past_due"
+              ? "Your Pro subscription has a past-due invoice. Please update your payment method in the billing portal."
+              : "Already subscribed",
         });
       }
 
-      // Resolve the correct price ID
-      const priceId = STRIPE_PRO_PRICES[input.interval];
+      // Resolve the configured price ID from environment (falling back to dev defaults)
+      const priceId = getStripeProPriceId(input.interval);
 
-      // Ensure user has a Stripe customer ID (atomic to prevent duplicates)
+      // Ensure user has a Stripe customer ID (atomic + idempotent to prevent duplicates)
       let stripeCustomerId = ctx.user.stripeCustomerId;
 
       if (!stripeCustomerId) {
-        const customer = await stripe.customers.create({
-          email: ctx.user.email,
-          metadata: { userId: ctx.user.id },
-        });
+        const customer = await stripe.customers.create(
+          {
+            email: ctx.user.email,
+            metadata: { userId: ctx.user.id },
+          },
+          {
+            idempotencyKey: `pro-customer:${ctx.user.id}`,
+          },
+        );
 
         // Atomically set customer ID only if still null (prevents race condition)
         const [updated] = await ctx.db
@@ -105,17 +136,23 @@ export const subscriptionRouter = createTRPCRouter({
         }
       }
 
-      // Create checkout session
-      const session = await stripe.checkout.sessions.create({
-        mode: "subscription",
-        customer: stripeCustomerId,
-        line_items: [{ price: priceId, quantity: 1 }],
-        success_url: `${env.NEXT_PUBLIC_APP_URL}/pro/success?session_id={CHECKOUT_SESSION_ID}`,
-        cancel_url: `${env.NEXT_PUBLIC_APP_URL}/pro`,
-        subscription_data: {
-          metadata: { userId: ctx.user.id },
+      // Create checkout session with deterministic bucketed idempotency key
+      const checkoutBucket = Math.floor(Date.now() / 60_000);
+      const session = await stripe.checkout.sessions.create(
+        {
+          mode: "subscription",
+          customer: stripeCustomerId,
+          line_items: [{ price: priceId, quantity: 1 }],
+          success_url: `${env.NEXT_PUBLIC_APP_URL}/pro/success?session_id={CHECKOUT_SESSION_ID}`,
+          cancel_url: `${env.NEXT_PUBLIC_APP_URL}/pro`,
+          subscription_data: {
+            metadata: { userId: ctx.user.id },
+          },
         },
-      });
+        {
+          idempotencyKey: `pro-checkout:${ctx.user.id}:${input.interval}:${checkoutBucket}`,
+        },
+      );
 
       return { url: session.url };
     }),

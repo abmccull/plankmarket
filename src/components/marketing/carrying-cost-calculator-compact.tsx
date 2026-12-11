@@ -8,6 +8,7 @@ import { Label } from "@/components/ui/label";
 import { Slider } from "@/components/ui/slider";
 import { ArrowRight } from "lucide-react";
 import { formatCurrency } from "@/lib/utils";
+import { calculateCarryingCosts } from "@/components/marketing/carrying-cost-calculator";
 
 function parseNum(val: string): number {
   const n = parseFloat(val.replace(/[^0-9.]/g, ""));
@@ -22,21 +23,24 @@ export function CarryingCostCalculatorCompact() {
   const value = parseNum(inventoryValue);
   const discountPct = parseNum(discount);
 
-  // Simplified calculation using defaults for compact version
-  const warehouseCost = 0; // No sqft input in compact
-  const insuranceRate = 0.5;
-  const capitalRate = 12;
-  const depreciationRate = 4;
-
-  const monthlyInsurance = value * (insuranceRate / 100);
-  const monthlyDepreciation = value * (depreciationRate / 100);
-  const monthlyCapitalCost = value * (capitalRate / 100 / 12);
-  const totalMonthly = warehouseCost + monthlyInsurance + monthlyDepreciation + monthlyCapitalCost;
-
-  const cumulativeCost = totalMonthly * months;
-  const sellTodayRecovery = value * (1 - discountPct / 100);
+  const results = calculateCarryingCosts({
+    inventoryValue,
+    sqft: "",
+    warehouseCostPerSqFt: "0.75",
+    insuranceRate: "0.5",
+    capitalRate: "12",
+    depreciationRate: "4",
+    inventoryType: "slow-moving",
+    months,
+    liquidationDiscount: discount,
+    monthlySellThrough: "",
+  });
 
   const hasValue = value > 0;
+  const fullToolParams = new URLSearchParams();
+  if (hasValue) fullToolParams.set("value", String(value));
+  fullToolParams.set("months", String(months));
+  if (discountPct >= 0) fullToolParams.set("discount", String(discountPct));
 
   return (
     <Card className="border-destructive/20 bg-card">
@@ -102,20 +106,20 @@ export function CarryingCostCalculatorCompact() {
               <p className="text-sm text-muted-foreground">
                 Holding {months} {months === 1 ? "month" : "months"} costs you{" "}
                 <strong className="text-destructive tabular-nums">
-                  {formatCurrency(cumulativeCost)}
+                  {formatCurrency(results.cumulativeCost)}
                 </strong>{" "}
-                in carrying costs alone. Sell today and recover{" "}
+                in compounded carrying costs and depreciation. Sell today and recover{" "}
                 <strong className="text-secondary tabular-nums">
-                  {formatCurrency(sellTodayRecovery)}
+                  {formatCurrency(results.sellTodayRecovery)}
                 </strong>.
               </p>
             </div>
             <Link
-              href="/tools/carrying-cost-calculator"
+              href={`/tools/carrying-cost-calculator?${fullToolParams.toString()}`}
               className="shrink-0 inline-flex items-center text-sm font-semibold text-primary hover:text-primary/80 transition-colors"
             >
               See full breakdown
-              <ArrowRight className="ml-1 h-4 w-4" />
+              <ArrowRight className="ml-1 h-4 w-4" aria-hidden="true" />
             </Link>
           </div>
         ) : (
@@ -127,3 +131,4 @@ export function CarryingCostCalculatorCompact() {
     </Card>
   );
 }
+

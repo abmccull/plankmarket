@@ -55,6 +55,7 @@ import {
   calculateRefundAllocationSnapshot,
   calculateTargetTransferReversalCents,
   canIssuePartialOrderRefund,
+  ManualFreightAllocationRequiredError,
   processOrderRefund,
   reconcileOrderRefundLifecycleFromStripe,
   reconcileOrderRefundFromStripe,
@@ -845,7 +846,7 @@ describe("direct partial refund transfer recovery", () => {
 });
 
 describe("seller-funded freight allocation policy", () => {
-  it("derives an exact deterministic seller-funded refund allocation snapshot", () => {
+  it("derives an exact deterministic seller-funded refund allocation snapshot including tax bucket", () => {
     expect(
       calculateRefundAllocationSnapshot({
         subtotalCents: 8_000,
@@ -864,6 +865,7 @@ describe("seller-funded freight allocation policy", () => {
         subtotal: 2_000,
         buyerFee: 125,
         buyerFreightCharge: 375,
+        taxAmount: 0,
       },
       sellerAllocation: {
         subtotalRecovery: 2_000,
@@ -871,6 +873,37 @@ describe("seller-funded freight allocation policy", () => {
         sellerStripeFeeRelief: 25,
         sellerFreightRelief: 250,
         netPayoutReductionCents: 1_625,
+      },
+    });
+
+    // Explicit platform-liable tax bucket is allocated across buyerChargeAllocation
+    expect(
+      calculateRefundAllocationSnapshot({
+        subtotalCents: 8_000,
+        buyerFeeCents: 500,
+        buyerFreightChargeCents: 1_500,
+        taxAmountCents: 1_000,
+        sellerFeeCents: 400,
+        sellerStripeFeeCents: 100,
+        sellerFreightContributionCents: 0,
+        totalChargeCents: 11_000,
+        sellerPayoutCents: 7_500,
+        cumulativeRefundCents: 5_500,
+      }),
+    ).toEqual({
+      cumulativeRefundCents: 5_500,
+      buyerChargeAllocation: {
+        subtotal: 4_000,
+        buyerFee: 250,
+        buyerFreightCharge: 750,
+        taxAmount: 500,
+      },
+      sellerAllocation: {
+        subtotalRecovery: 4_000,
+        sellerFeeRelief: 200,
+        sellerStripeFeeRelief: 50,
+        sellerFreightRelief: 0,
+        netPayoutReductionCents: 3_750,
       },
     });
   });
@@ -897,9 +930,8 @@ describe("seller-funded freight allocation policy", () => {
     ["after payout", "tr_order", undefined],
     ["after orphan payout recovery", null, "tr_orphan"],
   ])(
-    "supports a direct seller-funded partial refund %s only when payout evidence exists",
+    "blocks automatic direct partial refunds %s on seller-funded freight orders (H-3)",
     async (_label, stripeTransferId, orphanTransferId) => {
-      const hasPayoutEvidence = Boolean(stripeTransferId || orphanTransferId);
       if (orphanTransferId) {
         providerMocks.findTransfer.mockResolvedValue(
           matchingTransfer(sellerFundedOrder.id, orphanTransferId, 6_500),
@@ -910,10 +942,6 @@ describe("seller-funded freight allocation policy", () => {
           matchingTransfer(sellerFundedOrder.id, stripeTransferId, 6_500),
         );
       }
-      providerMocks.createReversal.mockResolvedValue({
-        id: "trr_seller_partial",
-        amount: 1_625,
-      });
       const { db } = createMockDatabase({
         ...sellerFundedOrder,
         stripeTransferId,
@@ -927,31 +955,18 @@ describe("seller-funded freight allocation policy", () => {
         reason: "partial adjustment",
       });
 
-      if (!hasPayoutEvidence) {
+      if (!stripeTransferId && !orphanTransferId) {
         await expect(expectation).rejects.toThrow(
           "Partial refunds are not supported before seller payout",
         );
-        expect(providerMocks.createRefund).not.toHaveBeenCalled();
-        expect(providerMocks.createReversal).not.toHaveBeenCalled();
-        return;
+      } else {
+        await expect(expectation).rejects.toBeInstanceOf(
+          ManualFreightAllocationRequiredError,
+        );
       }
 
-      await expect(expectation).resolves.toEqual({
-        refundId: "re_order",
-        amountRefunded: 25,
-        transferReversalId: "trr_seller_partial",
-        state: "succeeded",
-        providerStatus: "succeeded",
-      });
-
-      expect(providerMocks.createRefund).toHaveBeenCalledTimes(1);
-      expect(providerMocks.createReversal).toHaveBeenCalledWith(
-        orphanTransferId ?? "tr_order",
-        expect.objectContaining({ amount: 1_625 }),
-        expect.objectContaining({
-          idempotencyKey: `order-transfer-reversal:${sellerFundedOrder.id}:1625`,
-        }),
-      );
+      expect(providerMocks.createRefund).not.toHaveBeenCalled();
+      expect(providerMocks.createReversal).not.toHaveBeenCalled();
     },
   );
 
@@ -1014,15 +1029,9 @@ describe("seller-funded freight allocation policy", () => {
     },
   );
 
-  it("records a seller-funded partial external refund after payout with proportional reversal", async () => {
-    providerMocks.retrieveTransfer.mockResolvedValue(
-      matchingTransfer(sellerFundedOrder.id, "tr_order", 6_500),
-    );
-    providerMocks.createReversal.mockResolvedValue({
-      id: "trr_external_partial",
-      amount: 1_625,
-    });
-    const { db, updateSets } = createMockDatabase(sellerFundedOrder);
+  it("escalates a seller-funded partial external refund to manual allocation instead of auto-reversing freight relief (H-3)", async () => {
+    const { db, updateSets, insertedValues } =
+      createMockDatabase(sellerFundedOrder);
 
     await expect(
       reconcileOrderRefundFromStripe({
@@ -1035,42 +1044,53 @@ describe("seller-funded freight allocation policy", () => {
     ).resolves.toEqual(
       expect.objectContaining({
         updated: true,
-        manualReviewRequired: false,
-        manualAllocationRequired: false,
+        manualReviewRequired: true,
+        manualAllocationRequired: true,
       }),
     );
 
-    expect(providerMocks.retrieveTransfer).toHaveBeenCalledWith("tr_order");
-    expect(providerMocks.createReversal).toHaveBeenCalledWith(
-      "tr_order",
-      expect.objectContaining({ amount: 1_625 }),
-      expect.objectContaining({
-        idempotencyKey: `order-transfer-reversal:${sellerFundedOrder.id}:1625`,
-      }),
-    );
+    expect(providerMocks.createReversal).not.toHaveBeenCalled();
     expect(updateSets[0]).toEqual(
       expect.objectContaining({
-        paymentStatus: "partially_refunded",
-        escrowStatus: "released",
-        sellerPayout: 48.75,
+        paymentStatus: "reconciliation_required",
+        escrowStatus: "disputed",
         refundedAmount: 25,
+        sellerPayout: 65,
+        transferReversedAmount: 0,
       }),
     );
+    expect(providerMocks.openReconciliationCase).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({
+        caseKey: `refund-reconciliation:${sellerFundedOrder.id}`,
+        type: "refund_failure",
+        severity: "critical",
+      }),
+    );
+    // Buyer/seller $0 refund notifications suppressed; only admin reconciliation alerts inserted
+    expect(
+      insertedValues.every(
+        (entry) =>
+          !Array.isArray(entry) ||
+          entry.every(
+            (n) => (n as { userId?: string }).userId === "admin-1",
+          ),
+      ),
+    ).toBe(true);
   });
 
-  it("records a Stripe refund but holds manual review when transfer recovery validation fails", async () => {
+  it("persists true Stripe refundedAmount, marks reconciliation_required, and suppresses $0 emails when transfer recovery validation fails (C-1)", async () => {
     providerMocks.retrieveTransfer.mockResolvedValue(
-      matchingTransfer(sellerFundedOrder.id, "tr_order", 6_500, {
+      matchingTransfer(baseOrder.id, "tr_order", 7_500, {
         source_transaction: "ch_wrong",
       }),
     );
-    const { db, updateSets, insertedValues } =
-      createMockDatabase(sellerFundedOrder);
+    const { db, updateSets, insertedValues } = createMockDatabase(baseOrder);
 
     await expect(
       reconcileOrderRefundFromStripe({
         db,
-        orderId: sellerFundedOrder.id,
+        orderId: baseOrder.id,
         refundedAmountCents: 2_500,
         stripeRefundId: "re_external",
         reason: "Stripe refund webhook reconciliation",
@@ -1087,20 +1107,116 @@ describe("seller-funded freight allocation policy", () => {
     expect(providerMocks.openReconciliationCase).toHaveBeenCalledWith(
       db,
       expect.objectContaining({
-        caseKey: `refund-reconciliation:${sellerFundedOrder.id}`,
+        caseKey: `refund-reconciliation:${baseOrder.id}`,
         type: "refund_failure",
+        severity: "critical",
       }),
     );
 
     expect(providerMocks.createReversal).not.toHaveBeenCalled();
     expect(updateSets[0]).toEqual(
       expect.objectContaining({
+        paymentStatus: "reconciliation_required",
         escrowStatus: "disputed",
-        refundedAmount: 0,
+        refundedAmount: 25,
         transferReversedAmount: 0,
       }),
     );
     expect(insertedValues).not.toHaveLength(0);
+    // Must not send buyer/seller notifications when transfer reversal failed
+    expect(
+      insertedValues.every(
+        (entry) =>
+          !Array.isArray(entry) ||
+          entry.every(
+            (n) => (n as { userId?: string }).userId === "admin-1",
+          ),
+      ),
+    ).toBe(true);
+  });
+
+  it("durably records executed transfer reversal outside rolled-back tx if stripe.refunds.create throws (C-2)", async () => {
+    providerMocks.retrieveTransfer.mockResolvedValue(
+      matchingTransfer(baseOrder.id, "tr_order", 7_500),
+    );
+    providerMocks.createReversal.mockResolvedValue({
+      id: "trr_before_throw",
+      amount: 7_500,
+    });
+    providerMocks.createRefund.mockRejectedValue(
+      new Error("Stripe refunds API outage"),
+    );
+    const { db, updateSets } = createMockDatabase(baseOrder);
+
+    await expect(
+      processOrderRefund({
+        db,
+        orderId: baseOrder.id,
+        reason: "full refund during outage",
+      }),
+    ).rejects.toThrow("Stripe refunds API outage");
+
+    expect(updateSets.at(-1)).toEqual(
+      expect.objectContaining({
+        paymentStatus: "reconciliation_required",
+        escrowStatus: "disputed",
+        stripeTransferId: "tr_order",
+        stripeTransferReversalId: "trr_before_throw",
+        transferReversedAmount: 75,
+        sellerPayout: 0,
+      }),
+    );
+    expect(providerMocks.openReconciliationCase).toHaveBeenCalledWith(
+      db,
+      expect.objectContaining({
+        caseKey: `refund-failure:${baseOrder.id}`,
+        type: "refund_failure",
+        severity: "critical",
+        externalReference: "trr_before_throw",
+      }),
+    );
+  });
+
+  it("persists transfer reversal fields when stripe.refunds.create returns pending (C-2)", async () => {
+    providerMocks.retrieveTransfer.mockResolvedValue(
+      matchingTransfer(baseOrder.id, "tr_order", 7_500),
+    );
+    providerMocks.createReversal.mockResolvedValue({
+      id: "trr_pending_refund",
+      amount: 7_500,
+    });
+    providerMocks.createRefund.mockResolvedValue({
+      id: "re_pending_1",
+      status: "pending",
+      amount: 10_000,
+      payment_intent: "pi_order",
+    });
+    const { db, updateSets } = createMockDatabase(baseOrder);
+
+    await expect(
+      processOrderRefund({
+        db,
+        orderId: baseOrder.id,
+        reason: "async refund",
+      }),
+    ).resolves.toEqual(
+      expect.objectContaining({
+        refundId: "re_pending_1",
+        state: "refund_pending",
+        transferReversalId: "trr_pending_refund",
+      }),
+    );
+
+    expect(updateSets[0]).toEqual(
+      expect.objectContaining({
+        paymentStatus: "refund_pending",
+        stripeRefundId: "re_pending_1",
+        stripeTransferId: "tr_order",
+        stripeTransferReversalId: "trr_pending_refund",
+        transferReversedAmount: 75,
+        sellerPayout: 0,
+      }),
+    );
   });
 
   it("treats a duplicate partial-refund webhook as already reconciled", async () => {

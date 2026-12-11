@@ -37,9 +37,9 @@ function AnalyticsConsentBanner({
   return (
     <aside
       aria-labelledby="analytics-consent-title"
-      className="border-b border-border bg-muted/55 px-4 py-3"
+      className="fixed bottom-4 inset-x-4 z-50 mx-auto max-w-5xl rounded-xl border border-border bg-background/95 px-4 py-3 shadow-elevation-lg backdrop-blur supports-[backdrop-filter]:bg-background/90"
     >
-      <div className="mx-auto flex w-full max-w-7xl flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
+      <div className="flex w-full flex-col gap-3 sm:flex-row sm:items-center sm:justify-between">
         <div className="max-w-3xl space-y-1">
           <p id="analytics-consent-title" className="text-sm font-semibold">
             Help improve PlankMarket

@@ -151,6 +151,37 @@ describe("MakeOfferModal", () => {
     expect(mockMutateAsync).not.toHaveBeenCalled();
   });
 
+  it("converts pallet MOQ into square feet and displays both units", async () => {
+    const user = userEvent.setup();
+    render(
+      <MakeOfferModal
+        {...defaultProps}
+        totalSqFt={3000}
+        moq={2}
+        moqUnit="pallets"
+        sqFtPerBox={25}
+        boxesPerPallet={30}
+      />,
+    );
+
+    expect(screen.getByText("2 pallets (1,500 sq ft)")).toBeInTheDocument();
+
+    const quantityInput = screen.getByLabelText(/Quantity \(sq ft\)/i);
+    const submitButton = screen.getByRole("button", { name: /Submit Offer/i });
+
+    await user.clear(quantityInput);
+    await user.type(quantityInput, "1000");
+
+    await waitFor(() => {
+      expect(
+        screen.getByText(
+          /Minimum order is 2 pallets \(1,500 sq ft\)\. Increase the quantity to submit this offer\./i,
+        ),
+      ).toBeInTheDocument();
+    });
+    expect(submitButton).toBeDisabled();
+  });
+
   it("validates required fields", async () => {
     const user = userEvent.setup();
     render(<MakeOfferModal {...defaultProps} />);

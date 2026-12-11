@@ -23,6 +23,7 @@ import { Label } from "@/components/ui/label";
 import { OfferStatusBadge } from "@/components/offers/offer-status-badge";
 import { OfferTimeline } from "@/components/offers/offer-timeline";
 import { CounterOfferForm } from "@/components/offers/counter-offer-form";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { formatCurrency, formatSqFt, getErrorMessage } from "@/lib/utils";
 import {
   ArrowLeft,
@@ -35,6 +36,7 @@ import {
   Clock,
   ShoppingCart,
   FileText,
+  MessageSquare,
 } from "lucide-react";
 import { StarRating } from "@/components/shared/star-rating";
 import { BuyerCrmPanel } from "@/components/crm/buyer-crm-panel";
@@ -52,7 +54,13 @@ export default function OfferDetailPage() {
   const [showWithdrawDialog, setShowWithdrawDialog] = useState(false);
   const [rejectMessage, setRejectMessage] = useState("");
 
-  const { data: offer, isLoading } = trpc.offer.getOfferById.useQuery({
+  const {
+    data: offer,
+    isLoading,
+    isError,
+    isFetching,
+    refetch,
+  } = trpc.offer.getOfferById.useQuery({
     offerId,
   });
 
@@ -86,6 +94,16 @@ export default function OfferDetailPage() {
     },
   });
 
+  const messageConversationMutation =
+    trpc.message.getOrCreateConversation.useMutation({
+      onSuccess: (conversation) => {
+        router.push(`/messages/${conversation.id}`);
+      },
+      onError: (error) => {
+        toast.error(getErrorMessage(error, "Failed to open conversation"));
+      },
+    });
+
   const { data: buyerReputation } = trpc.review.getUserReputation.useQuery(
     { userId: offer?.buyerId ?? "" },
     { enabled: !!offer }
@@ -98,34 +116,59 @@ export default function OfferDetailPage() {
 
   if (isLoading) {
     return (
-      <div className="flex items-center justify-center min-h-[400px]">
+      <div className="flex min-h-[400px] items-center justify-center">
         <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+      </div>
+    );
+  }
+
+  if (isError) {
+    return (
+      <div className="space-y-4">
+        <Button asChild variant="ghost" size="sm">
+          <Link href="/offers">
+            <ArrowLeft className="mr-2 h-4 w-4" aria-hidden="true" />
+            Back to Offers
+          </Link>
+        </Button>
+        <QueryErrorState
+          title="We couldn't load this offer"
+          description="Offer details couldn't be retrieved right now. Try again in a moment."
+          onRetry={() => refetch()}
+          isRetrying={isFetching}
+        />
       </div>
     );
   }
 
   if (!offer) {
     return (
-      <div className="text-center py-12">
+      <div className="py-12 text-center">
         <h2 className="text-2xl font-bold">Offer Not Found</h2>
-        <p className="text-muted-foreground mt-2">
+        <p className="mt-2 text-muted-foreground">
           This offer may have been removed or you don&apos;t have access to it.
         </p>
-        <Link href="/offers" className="mt-4 inline-block">
-          <Button>Back to Offers</Button>
-        </Link>
+        <Button asChild className="mt-4">
+          <Link href="/offers">Back to Offers</Link>
+        </Button>
       </div>
     );
   }
 
   const isBuyer = offer.buyerId === user?.id;
   const isSeller = offer.sellerId === user?.id;
+  const orderHref = offer.orderId
+    ? isBuyer
+      ? `/buyer/orders/${offer.orderId}`
+      : `/seller/orders/${offer.orderId}`
+    : null;
   const isYourTurn =
     offer.lastActorId &&
     offer.lastActorId !== user?.id &&
     (offer.status === "pending" || offer.status === "countered");
 
-  const canAct = isYourTurn && (offer.status === "pending" || offer.status === "countered");
+  const canAct =
+    isYourTurn && (offer.status === "pending" || offer.status === "countered");
   const canWithdraw =
     isBuyer && (offer.status === "pending" || offer.status === "countered");
 
@@ -158,8 +201,11 @@ export default function OfferDetailPage() {
     try {
       await acceptMutation.mutateAsync({ offerId: offer.id });
       setShowAcceptDialog(false);
-      toast.success("Offer accepted");
-      router.push("/offers");
+      toast.success(
+        isBuyer
+          ? "Offer accepted! Complete checkout below to secure this lot."
+          : "Offer accepted. Waiting for buyer checkout."
+      );
     } catch (error) {
       toast.error(getErrorMessage(error, "Failed to accept offer"));
     }
@@ -172,8 +218,8 @@ export default function OfferDetailPage() {
         message: rejectMessage || undefined,
       });
       setShowRejectDialog(false);
+      setRejectMessage("");
       toast.success("Offer rejected");
-      router.push("/offers");
     } catch (error) {
       toast.error(getErrorMessage(error, "Failed to reject offer"));
     }
@@ -184,9 +230,16 @@ export default function OfferDetailPage() {
       await withdrawMutation.mutateAsync({ offerId: offer.id });
       setShowWithdrawDialog(false);
       toast.success("Offer withdrawn");
-      router.push("/offers");
     } catch (error) {
       toast.error(getErrorMessage(error, "Failed to withdraw offer"));
+    }
+  };
+
+  const handleMessageCounterparty = () => {
+    if (isBuyer) {
+      messageConversationMutation.mutate({ listingId: offer.listingId });
+    } else {
+      router.push("/messages");
     }
   };
 
@@ -194,21 +247,21 @@ export default function OfferDetailPage() {
     <div className="space-y-6">
       {/* Header */}
       <div>
-        <div className="flex items-center gap-2 mb-2">
-          <Link href="/offers">
-            <Button variant="ghost" size="icon" aria-label="Back to offers">
+        <div className="mb-2 flex items-center gap-2">
+          <Button asChild variant="ghost" size="icon" aria-label="Back to offers">
+            <Link href="/offers">
               <ArrowLeft className="h-4 w-4" />
-            </Button>
-          </Link>
+            </Link>
+          </Button>
           <h1 className="text-2xl font-bold">Offer Details</h1>
         </div>
-        <div className="flex items-center gap-2 flex-wrap">
+        <div className="flex flex-wrap items-center gap-2">
           <Link
             href={`/listings/${offer.listing.id}`}
-            className="text-muted-foreground hover:text-foreground transition-colors flex items-center gap-1"
+            className="flex items-center gap-1 text-muted-foreground transition-colors hover:text-foreground"
           >
             {offer.listing.title}
-            <ExternalLink className="h-3 w-3" />
+            <ExternalLink className="h-3 w-3" aria-hidden="true" />
           </Link>
           <span className="text-muted-foreground">•</span>
           <OfferStatusBadge status={offer.status} />
@@ -228,7 +281,7 @@ export default function OfferDetailPage() {
               Offer Accepted!
             </p>
           </div>
-          <p className="text-sm text-green-700 dark:text-green-400 mt-1">
+          <p className="mt-1 text-sm text-green-700 dark:text-green-400">
             Complete your purchase to secure this deal.
             {offer.expiresAt && (
               <>
@@ -248,35 +301,35 @@ export default function OfferDetailPage() {
               </>
             )}
           </p>
-          <Link
-            href={`/listings/${offer.listingId}/checkout?offerId=${offer.id}`}
-            className="inline-block mt-3"
+          <Button
+            asChild
+            className="mt-3 bg-green-600 text-white hover:bg-green-700"
           >
-            <Button className="bg-green-600 hover:bg-green-700 text-white">
+            <Link
+              href={`/listings/${offer.listingId}/checkout?offerId=${offer.id}`}
+            >
               <ShoppingCart className="mr-2 h-4 w-4" aria-hidden="true" />
               Complete Checkout
-            </Button>
-          </Link>
+            </Link>
+          </Button>
         </div>
       )}
 
       {/* Order link when checkout is complete */}
-      {hasOrder && (
+      {hasOrder && orderHref && (
         <div className="rounded-lg border bg-muted/30 p-4">
           <div className="flex items-center gap-2">
-            <FileText className="h-5 w-5 text-muted-foreground" aria-hidden="true" />
+            <FileText
+              className="h-5 w-5 text-muted-foreground"
+              aria-hidden="true"
+            />
             <p className="font-medium">
               Order has been placed for this offer.
             </p>
           </div>
-          <Link
-            href={`/orders/${offer.orderId}`}
-            className="inline-block mt-2"
-          >
-            <Button variant="outline" size="sm">
-              View Order
-            </Button>
-          </Link>
+          <Button asChild variant="outline" size="sm" className="mt-2">
+            <Link href={orderHref}>View Order</Link>
+          </Button>
         </div>
       )}
 
@@ -284,48 +337,51 @@ export default function OfferDetailPage() {
       {isYourTurn && (
         <div className="rounded-lg border-2 border-primary bg-primary/10 p-4">
           <div className="flex items-center gap-2">
-            <AlertCircle className="h-5 w-5 text-primary" />
+            <AlertCircle className="h-5 w-5 text-primary" aria-hidden="true" />
             <p className="font-semibold">It&apos;s your turn to respond</p>
           </div>
-          <p className="text-sm text-muted-foreground mt-1">
+          <p className="mt-1 text-sm text-muted-foreground">
             You can accept, reject, or counter this offer.
           </p>
         </div>
       )}
 
-      <div className="grid lg:grid-cols-3 gap-6">
+      <div className="grid gap-6 lg:grid-cols-3">
         {/* Main content - Timeline */}
-        <div className="lg:col-span-2 space-y-6">
+        <div className="space-y-6 lg:col-span-2">
           {/* Parties */}
           <Card>
             <CardHeader>
               <CardTitle>Parties</CardTitle>
             </CardHeader>
             <CardContent>
-              <div className="grid grid-cols-2 gap-4">
+              <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
                 <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center">
-                    <User className="h-5 w-5 text-primary" />
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-primary/10">
+                    <User className="h-5 w-5 text-primary" aria-hidden="true" />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-sm font-medium">
                       Buyer {isBuyer && "(You)"}
                     </p>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="truncate text-xs text-muted-foreground">
                       {offer.buyer.displayName}
                     </p>
                     <ReputationBadge reputation={buyerReputation} />
                   </div>
                 </div>
                 <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-full bg-secondary/10 flex items-center justify-center">
-                    <User className="h-5 w-5 text-secondary" />
+                  <div className="flex h-10 w-10 shrink-0 items-center justify-center rounded-full bg-secondary/10">
+                    <User
+                      className="h-5 w-5 text-secondary"
+                      aria-hidden="true"
+                    />
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <p className="text-sm font-medium">
                       Seller {isSeller && "(You)"}
                     </p>
-                    <p className="text-xs text-muted-foreground">
+                    <p className="truncate text-xs text-muted-foreground">
                       {offer.seller.displayName}
                     </p>
                     <ReputationBadge reputation={sellerReputation} />
@@ -342,21 +398,31 @@ export default function OfferDetailPage() {
             </CardHeader>
             <CardContent>
               <div className="space-y-3">
-                <div className="flex justify-between items-center">
+                <div className="flex items-center justify-between">
                   <span className="text-muted-foreground">Price per sq ft</span>
                   <span className="text-xl font-bold tabular-nums">
                     {formatCurrency(currentPrice)}/sq ft
                   </span>
                 </div>
+                {offer.listing.askPricePerSqFt != null && (
+                  <div className="flex items-center justify-between text-sm">
+                    <span className="text-muted-foreground">
+                      Listing ask price
+                    </span>
+                    <span className="tabular-nums text-muted-foreground">
+                      {formatCurrency(offer.listing.askPricePerSqFt)}/sq ft
+                    </span>
+                  </div>
+                )}
                 <Separator />
-                <div className="flex justify-between items-center">
+                <div className="flex items-center justify-between">
                   <span className="text-muted-foreground">Quantity</span>
                   <span className="font-semibold tabular-nums">
                     {formatSqFt(offer.quantitySqFt)}
                   </span>
                 </div>
                 <Separator />
-                <div className="flex justify-between items-center">
+                <div className="flex items-center justify-between">
                   <span className="text-lg font-medium">Total</span>
                   <span className="text-2xl font-bold tabular-nums">
                     {formatCurrency(currentTotal)}
@@ -372,7 +438,10 @@ export default function OfferDetailPage() {
               <CardTitle>Negotiation Timeline</CardTitle>
             </CardHeader>
             <CardContent>
-              <OfferTimeline events={offer.events} currentUserId={user?.id || ""} />
+              <OfferTimeline
+                events={offer.events}
+                currentUserId={user?.id || ""}
+              />
             </CardContent>
           </Card>
         </div>
@@ -390,6 +459,7 @@ export default function OfferDetailPage() {
               {canAct && !showCounterForm && (
                 <>
                   <Button
+                    type="button"
                     className="w-full"
                     onClick={() => setShowAcceptDialog(true)}
                     disabled={acceptMutation.isPending}
@@ -400,6 +470,7 @@ export default function OfferDetailPage() {
                     Accept Offer
                   </Button>
                   <Button
+                    type="button"
                     variant="secondary"
                     className="w-full"
                     onClick={() => setShowCounterForm(true)}
@@ -407,6 +478,7 @@ export default function OfferDetailPage() {
                     Submit Counter Offer
                   </Button>
                   <Button
+                    type="button"
                     variant="outline"
                     className="w-full"
                     onClick={() => setShowRejectDialog(true)}
@@ -425,6 +497,7 @@ export default function OfferDetailPage() {
                   <h4 className="font-semibold">Counter Offer</h4>
                   <CounterOfferForm
                     currentPricePerSqFt={currentPrice}
+                    askPricePerSqFt={offer.listing.askPricePerSqFt ?? undefined}
                     quantitySqFt={offer.quantitySqFt}
                     onSubmit={handleCounter}
                     onCancel={() => setShowCounterForm(false)}
@@ -437,6 +510,7 @@ export default function OfferDetailPage() {
                 <>
                   <Separator />
                   <Button
+                    type="button"
                     variant="destructive"
                     className="w-full"
                     onClick={() => setShowWithdrawDialog(true)}
@@ -445,7 +519,7 @@ export default function OfferDetailPage() {
                     {withdrawMutation.isPending && (
                       <Loader2 className="mr-2 h-4 w-4 animate-spin" />
                     )}
-                    <Ban className="mr-2 h-4 w-4" />
+                    <Ban className="mr-2 h-4 w-4" aria-hidden="true" />
                     Withdraw Offer
                   </Button>
                 </>
@@ -453,37 +527,66 @@ export default function OfferDetailPage() {
 
               {/* Accepted offer: show checkout CTA in sidebar too */}
               {isAcceptedForBuyer && !hasOrder && !canAct && (
-                <Link
-                  href={`/listings/${offer.listingId}/checkout?offerId=${offer.id}`}
-                  className="block"
+                <Button
+                  asChild
+                  className="w-full bg-green-600 text-white hover:bg-green-700"
                 >
-                  <Button className="w-full bg-green-600 hover:bg-green-700 text-white">
+                  <Link
+                    href={`/listings/${offer.listingId}/checkout?offerId=${offer.id}`}
+                  >
                     <ShoppingCart className="mr-2 h-4 w-4" aria-hidden="true" />
                     Complete Checkout
-                  </Button>
-                </Link>
+                  </Link>
+                </Button>
               )}
 
               {!canAct && !canWithdraw && !(isAcceptedForBuyer && !hasOrder) && (
-                <div className="text-sm text-muted-foreground text-center py-4">
-                  {offer.status === "accepted" && "This offer has been accepted"}
-                  {offer.status === "rejected" && "This offer has been rejected"}
-                  {offer.status === "withdrawn" && "This offer has been withdrawn"}
+                <div className="py-4 text-center text-sm text-muted-foreground">
+                  {offer.status === "accepted" &&
+                    "This offer has been accepted"}
+                  {offer.status === "rejected" &&
+                    "This offer has been rejected"}
+                  {offer.status === "withdrawn" &&
+                    "This offer has been withdrawn"}
                   {offer.status === "expired" && "This offer has expired"}
-                  {(offer.status === "pending" || offer.status === "countered") &&
+                  {(offer.status === "pending" ||
+                    offer.status === "countered") &&
                     !isYourTurn &&
                     "Waiting for the other party to respond"}
                 </div>
               )}
 
               {/* Order link in sidebar */}
-              {hasOrder && (
-                <Link href={`/orders/${offer.orderId}`} className="block">
-                  <Button variant="outline" className="w-full">
+              {hasOrder && orderHref && (
+                <Button asChild variant="outline" className="w-full">
+                  <Link href={orderHref}>
                     <FileText className="mr-2 h-4 w-4" aria-hidden="true" />
                     View Order
+                  </Link>
+                </Button>
+              )}
+
+              {(isBuyer || isSeller) && (
+                <>
+                  <Separator />
+                  <Button
+                    type="button"
+                    variant="outline"
+                    className="w-full"
+                    onClick={handleMessageCounterparty}
+                    disabled={messageConversationMutation.isPending}
+                  >
+                    {messageConversationMutation.isPending ? (
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    ) : (
+                      <MessageSquare
+                        className="mr-2 h-4 w-4"
+                        aria-hidden="true"
+                      />
+                    )}
+                    {isBuyer ? "Message Seller" : "Message Counterparty"}
                   </Button>
-                </Link>
+                </>
               )}
             </CardContent>
           </Card>
@@ -491,19 +594,36 @@ export default function OfferDetailPage() {
       </div>
 
       {/* Accept dialog */}
-      <AlertDialog open={showAcceptDialog} onOpenChange={setShowAcceptDialog}>
+      <AlertDialog
+        open={showAcceptDialog}
+        onOpenChange={(open) => {
+          if (!acceptMutation.isPending) setShowAcceptDialog(open);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Accept this offer?</AlertDialogTitle>
             <AlertDialogDescription>
-              You are about to accept this offer for {formatCurrency(currentPrice)}/sq ft
-              ({formatSqFt(offer.quantitySqFt)} total: {formatCurrency(currentTotal)}).
-              This action cannot be undone.
+              You are about to accept this offer for{" "}
+              {formatCurrency(currentPrice)}/sq ft (
+              {formatSqFt(offer.quantitySqFt)} total:{" "}
+              {formatCurrency(currentTotal)}). This action cannot be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleAccept}>
+            <AlertDialogCancel disabled={acceptMutation.isPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={acceptMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleAccept();
+              }}
+            >
+              {acceptMutation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
               Accept Offer
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -511,13 +631,18 @@ export default function OfferDetailPage() {
       </AlertDialog>
 
       {/* Reject dialog */}
-      <AlertDialog open={showRejectDialog} onOpenChange={setShowRejectDialog}>
+      <AlertDialog
+        open={showRejectDialog}
+        onOpenChange={(open) => {
+          if (!rejectMutation.isPending) setShowRejectDialog(open);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Reject this offer?</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to reject this offer? You can optionally provide a
-              reason.
+              Are you sure you want to reject this offer? You can optionally
+              provide a reason.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <div className="py-4">
@@ -529,11 +654,23 @@ export default function OfferDetailPage() {
               maxLength={500}
               value={rejectMessage}
               onChange={(e) => setRejectMessage(e.target.value)}
+              disabled={rejectMutation.isPending}
             />
           </div>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleReject}>
+            <AlertDialogCancel disabled={rejectMutation.isPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={rejectMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleReject();
+              }}
+            >
+              {rejectMutation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
               Reject Offer
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -541,17 +678,34 @@ export default function OfferDetailPage() {
       </AlertDialog>
 
       {/* Withdraw dialog */}
-      <AlertDialog open={showWithdrawDialog} onOpenChange={setShowWithdrawDialog}>
+      <AlertDialog
+        open={showWithdrawDialog}
+        onOpenChange={(open) => {
+          if (!withdrawMutation.isPending) setShowWithdrawDialog(open);
+        }}
+      >
         <AlertDialogContent>
           <AlertDialogHeader>
             <AlertDialogTitle>Withdraw this offer?</AlertDialogTitle>
             <AlertDialogDescription>
-              Are you sure you want to withdraw your offer? This action cannot be undone.
+              Are you sure you want to withdraw your offer? This action cannot
+              be undone.
             </AlertDialogDescription>
           </AlertDialogHeader>
           <AlertDialogFooter>
-            <AlertDialogCancel>Cancel</AlertDialogCancel>
-            <AlertDialogAction onClick={handleWithdraw}>
+            <AlertDialogCancel disabled={withdrawMutation.isPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={withdrawMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleWithdraw();
+              }}
+            >
+              {withdrawMutation.isPending && (
+                <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+              )}
               Withdraw Offer
             </AlertDialogAction>
           </AlertDialogFooter>
@@ -576,7 +730,7 @@ function ReputationBadge({
 
   if (reputation.averageRating !== null) {
     return (
-      <div className="flex items-center gap-1 mt-0.5">
+      <div className="mt-0.5 flex items-center gap-1">
         <StarRating value={reputation.averageRating} readonly size="sm" />
         <span className="text-xs text-muted-foreground">
           ({reputation.reviewCount})
@@ -589,7 +743,7 @@ function ReputationBadge({
 
   if (reputation.completedTransactions > 0) {
     return (
-      <p className="text-xs text-muted-foreground mt-0.5">
+      <p className="mt-0.5 text-xs text-muted-foreground">
         {reputation.completedTransactions} completed transaction
         {reputation.completedTransactions !== 1 ? "s" : ""}
       </p>
@@ -597,8 +751,8 @@ function ReputationBadge({
   }
 
   return (
-    <p className="text-xs text-muted-foreground mt-0.5">
-      New to Plank Market
+    <p className="mt-0.5 text-xs text-muted-foreground">
+      New to PlankMarket
     </p>
   );
 }

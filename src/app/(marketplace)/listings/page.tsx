@@ -5,6 +5,7 @@ import { ListingsBrowseClient } from "@/components/search/listings-browse-client
 import { Search } from "lucide-react";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
 import { Skeleton } from "@/components/ui/skeleton";
+import { FEATURES } from "@/lib/feature-flags";
 import {
   parseListingSearchParams,
   type ListingSearchParams,
@@ -14,10 +15,20 @@ interface PageProps {
   searchParams: Promise<ListingSearchParams>;
 }
 
+const HUB_MATERIAL_TYPES = new Set([
+  "hardwood",
+  "engineered",
+  "laminate",
+  "vinyl_lvp",
+  "bamboo",
+  "tile",
+]);
+
 export async function generateMetadata({
   searchParams,
 }: PageProps): Promise<Metadata> {
-  const { materialType, page } = parseListingSearchParams(await searchParams);
+  const parsed = parseListingSearchParams(await searchParams);
+  const { materialType, page } = parsed;
 
   const materialLabels: Record<string, string> = {
     hardwood: "Hardwood",
@@ -28,10 +39,33 @@ export async function generateMetadata({
     tile: "Tile",
   };
 
-  const materialLabel =
-    materialType && materialType.length === 1
-      ? materialLabels[materialType[0]]
-      : undefined;
+  const singleMaterial =
+    materialType && materialType.length === 1 ? materialType[0] : undefined;
+  const materialLabel = singleMaterial
+    ? materialLabels[singleMaterial]
+    : undefined;
+  const hasAdditionalFilters = Boolean(
+    parsed.query ||
+      parsed.condition?.length ||
+      parsed.species?.length ||
+      parsed.colorFamily?.length ||
+      parsed.finishType?.length ||
+      parsed.state?.length ||
+      parsed.certifications?.length ||
+      parsed.width?.length ||
+      parsed.thickness?.length ||
+      parsed.wearLayer?.length ||
+      parsed.priceMin !== undefined ||
+      parsed.priceMax !== undefined ||
+      parsed.minLotSize !== undefined ||
+      parsed.maxLotSize !== undefined ||
+      parsed.buyerZip ||
+      parsed.maxDistance !== undefined ||
+      parsed.waterproofRequired !== undefined ||
+      parsed.sellerVerified !== undefined ||
+      parsed.freightReady !== undefined ||
+      parsed.fullLotOnly !== undefined,
+  );
   const title = materialLabel
     ? `${materialLabel} Flooring for Sale`
     : "Browse Surplus Flooring Listings";
@@ -39,11 +73,22 @@ export async function generateMetadata({
     ? `Find ${materialLabel.toLowerCase()} flooring deals with seller verification and freight readiness shown on every result. Browse surplus, overstock, and closeout inventory at wholesale prices.`
     : "Browse surplus flooring listings with seller verification and freight readiness shown on every result. Filter by material, condition, price, lot format, and location.";
 
+  const canonical =
+    singleMaterial &&
+    HUB_MATERIAL_TYPES.has(singleMaterial) &&
+    !hasAdditionalFilters
+      ? page > 1
+        ? `/flooring/${singleMaterial}?page=${page}`
+        : `/flooring/${singleMaterial}`
+      : !hasAdditionalFilters && !singleMaterial && page > 1
+        ? `/listings?page=${page}`
+        : "/listings";
+
   return {
     title,
     description,
     alternates: {
-      canonical: page > 1 ? `/listings?page=${page}` : "/listings",
+      canonical,
     },
   };
 }
@@ -57,9 +102,11 @@ async function ListingsContent({
   const caller = await createServerCaller();
   const [listData, sponsored] = await Promise.all([
     caller.listing.list(parsed),
-    // Promotion inventory is an enhancement. A promotion lookup failure should
-    // not take down otherwise healthy organic marketplace results.
-    caller.promotion.getFeatured({ limit: 5 }).catch(() => [] as never[]),
+    // Promotion inventory is an enhancement. Skip the query entirely while
+    // promotions are disabled so browse SSR does zero wasted DB work.
+    FEATURES.PROMOTIONS_ENABLED
+      ? caller.promotion.getFeatured({ limit: 5 }).catch(() => [] as never[])
+      : Promise.resolve([] as never[]),
   ]);
 
   return (

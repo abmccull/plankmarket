@@ -50,6 +50,7 @@ export async function sendOrderConfirmationEmail(params: {
   pricePerSqFt: string;
   subtotal: string;
   buyerFee: string;
+  taxAmount?: string;
   fullFreightCharge: string;
   buyerFreightCharge: string;
   sellerShippingCredit: string;
@@ -81,6 +82,7 @@ export async function sendOrderConfirmationEmail(params: {
         pricePerSqFt: params.pricePerSqFt,
         subtotal: params.subtotal,
         buyerFee: params.buyerFee,
+        taxAmount: params.taxAmount,
         fullFreightCharge: params.fullFreightCharge,
         buyerFreightCharge: params.buyerFreightCharge,
         sellerShippingCredit: params.sellerShippingCredit,
@@ -225,7 +227,7 @@ export async function sendVerificationRejectedEmail(params: {
   role: "buyer" | "seller";
   idempotencyKey?: string;
 }) {
-  const resubmitUrl = `${env.NEXT_PUBLIC_APP_URL}/${params.role === "seller" ? "seller/verification" : "buyer/settings"}`;
+  const resubmitUrl = `${env.NEXT_PUBLIC_APP_URL}/${params.role === "seller" ? "seller/verification" : "buyer/verification"}`;
 
   return sendEmailOrThrow({
     category: "verification_rejected",

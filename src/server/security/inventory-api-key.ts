@@ -5,7 +5,7 @@ import {
 } from "crypto";
 import { eq } from "drizzle-orm";
 import { db } from "@/server/db";
-import { inventorySources } from "@/server/db/schema";
+import { inventorySources, users } from "@/server/db/schema";
 
 export const INVENTORY_API_KEY_PREFIX = "pm_inv_";
 
@@ -95,15 +95,22 @@ export async function authenticateInventoryRequest(params: {
         authMode: inventorySources.authMode,
         status: inventorySources.status,
         keyRotatedAt: inventorySources.keyRotatedAt,
+        sellerActive: users.active,
+        sellerVerificationStatus: users.verificationStatus,
       })
       .from(inventorySources)
+      .innerJoin(users, eq(users.id, inventorySources.sellerId))
       .where(eq(inventorySources.apiKeyHash, tokenHash))
       .limit(1);
 
     if (!source || source.authMode !== "bearer") {
       return { ok: false, status: 401, code: "INVALID_CREDENTIALS" };
     }
-    if (source.status !== "active") {
+    if (
+      source.status !== "active" ||
+      !source.sellerActive ||
+      source.sellerVerificationStatus !== "verified"
+    ) {
       return { ok: false, status: 403, code: "SOURCE_DISABLED" };
     }
     return {

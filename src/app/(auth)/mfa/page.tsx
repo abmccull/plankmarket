@@ -1,12 +1,23 @@
 "use client";
 
 import Link from "next/link";
-import { useEffect, useState } from "react";
+import { Suspense, useEffect, useState } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
-import { Loader2, LogOut, ShieldCheck, ShieldEllipsis } from "lucide-react";
+import {
+  Check,
+  Copy,
+  Loader2,
+  LogOut,
+  ShieldCheck,
+  ShieldEllipsis,
+} from "lucide-react";
 import { toast } from "sonner";
 import { createClient } from "@/lib/supabase/client";
 import { shouldAutoRedirectFromMfa } from "@/lib/auth/mfa-page-state";
+import {
+  MFA_REQUIRED_MESSAGE,
+  RECENT_AUTH_REQUIRED_MESSAGE,
+} from "@/lib/auth/auth-assurance";
 import { trpc } from "@/lib/trpc/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { getDashboardPath } from "@/lib/auth/roles";
@@ -20,8 +31,14 @@ import {
   CardDescription,
   CardFooter,
   CardHeader,
-  CardTitle,
 } from "@/components/ui/card";
+
+const SAFE_MFA_MESSAGES: Record<string, string> = {
+  mfa_required: MFA_REQUIRED_MESSAGE,
+  recent_auth: RECENT_AUTH_REQUIRED_MESSAGE,
+  [MFA_REQUIRED_MESSAGE]: MFA_REQUIRED_MESSAGE,
+  [RECENT_AUTH_REQUIRED_MESSAGE]: RECENT_AUTH_REQUIRED_MESSAGE,
+};
 
 function formatTimestamp(value: string | null | undefined) {
   if (!value) {
@@ -36,25 +53,26 @@ function formatTimestamp(value: string | null | undefined) {
   return date.toLocaleString();
 }
 
-export default function MfaPage() {
+function MfaContent() {
   const router = useRouter();
   const searchParams = useSearchParams();
   const next = sanitizeRedirectPath(searchParams.get("next"), null);
   const intent = searchParams.get("intent");
-  const message = searchParams.get("message");
+  const rawMessage = searchParams.get("message");
+  const safeMessage = rawMessage ? SAFE_MFA_MESSAGES[rawMessage] ?? null : null;
   const { logout } = useAuthStore();
   const utils = trpc.useUtils();
-  const [isReady, setIsReady] = useState(false);
   const [isLoadingFactors, setIsLoadingFactors] = useState(false);
   const [isVerifying, setIsVerifying] = useState(false);
   const [isStartingSetup, setIsStartingSetup] = useState(false);
   const [isSigningOut, setIsSigningOut] = useState(false);
+  const [secretCopied, setSecretCopied] = useState(false);
   const [friendlyName, setFriendlyName] = useState("Primary authenticator");
   const [code, setCode] = useState("");
   const [factorId, setFactorId] = useState<string | null>(null);
   const [qrCode, setQrCode] = useState<string | null>(null);
   const [secret, setSecret] = useState<string | null>(null);
-  const [hasVerifiedTotp, setHasVerifiedTotp] = useState(false);
+  const [loadedHasVerifiedTotp, setLoadedHasVerifiedTotp] = useState<boolean | null>(null);
   const { data: sessionData, isLoading: sessionLoading } =
     trpc.auth.getSession.useQuery(undefined, {
       retry: false,
@@ -64,6 +82,25 @@ export default function MfaPage() {
     ? getDashboardPath(sessionData.user.role)
     : "/login";
   const destination = next ?? dashboardPath;
+  const shouldAutoRedirect = Boolean(
+    sessionData?.isAuthenticated &&
+      sessionData.user &&
+      shouldAutoRedirectFromMfa({
+        currentLevel: sessionData.user.assurance?.currentLevel,
+        recentVerificationSatisfied:
+          sessionData.user.assurance?.recentVerificationSatisfied,
+        next,
+        intent,
+      }),
+  );
+  const isReady =
+    !sessionLoading &&
+    Boolean(sessionData?.isAuthenticated && sessionData.user) &&
+    !shouldAutoRedirect;
+  const hasVerifiedTotp =
+    loadedHasVerifiedTotp ??
+    sessionData?.user?.assurance?.hasVerifiedTotp ??
+    false;
 
   useEffect(() => {
     if (sessionLoading || !sessionData) {
@@ -78,23 +115,11 @@ export default function MfaPage() {
 
     useAuthStore.getState().setUser(sessionData.user);
 
-    if (
-      shouldAutoRedirectFromMfa({
-        currentLevel: sessionData.user.assurance?.currentLevel,
-        recentVerificationSatisfied:
-          sessionData.user.assurance?.recentVerificationSatisfied,
-        next,
-        intent,
-      })
-    ) {
+    if (shouldAutoRedirect) {
       router.replace(destination);
       router.refresh();
-      return;
     }
-
-    setHasVerifiedTotp(sessionData.user.assurance?.hasVerifiedTotp ?? false);
-    setIsReady(true);
-  }, [destination, intent, next, router, sessionData, sessionLoading]);
+  }, [destination, next, router, sessionData, sessionLoading, shouldAutoRedirect]);
 
   useEffect(() => {
     if (!isReady || !sessionData?.user) {
@@ -116,7 +141,7 @@ export default function MfaPage() {
           return;
         }
 
-        setHasVerifiedTotp(data.totp.length > 0);
+        setLoadedHasVerifiedTotp(data.totp.length > 0);
         setFactorId(data.totp[0]?.id ?? null);
       } catch {
         if (!isCancelled) {
@@ -168,6 +193,7 @@ export default function MfaPage() {
       setFactorId(data.id);
       setQrCode(data.totp.qr_code);
       setSecret(data.totp.secret);
+      setSecretCopied(false);
       setCode("");
       toast.success("Authenticator setup is ready.");
     } catch (error) {
@@ -181,7 +207,20 @@ export default function MfaPage() {
     }
   };
 
-  const handleVerify = async () => {
+  const handleCopySecret = async () => {
+    if (!secret) return;
+    try {
+      await navigator.clipboard.writeText(secret);
+      setSecretCopied(true);
+      toast.success("Setup key copied to clipboard.");
+      setTimeout(() => setSecretCopied(false), 2000);
+    } catch {
+      toast.error("Could not copy setup key. Please copy it manually.");
+    }
+  };
+
+  const handleVerify = async (e?: React.FormEvent) => {
+    e?.preventDefault();
     if (!factorId || code.trim().length < 6) {
       toast.error("Enter the 6-digit code from your authenticator app.");
       return;
@@ -225,6 +264,7 @@ export default function MfaPage() {
       const supabase = createClient();
       await supabase.auth.signOut();
       logout();
+      await utils.invalidate().catch(() => {});
       router.replace("/login");
       router.refresh();
     } finally {
@@ -245,6 +285,10 @@ export default function MfaPage() {
   const assurance = sessionData?.user?.assurance;
   const role = sessionData?.user?.role ?? "buyer";
   const requiresMfaForRole = role === "admin";
+  const sessionSecurityLabel =
+    assurance?.currentLevel === "aal2"
+      ? "Two-factor verified"
+      : "Password only (2FA required)";
 
   return (
     <div className="w-full max-w-lg space-y-4">
@@ -257,29 +301,34 @@ export default function MfaPage() {
               <ShieldEllipsis className="h-5 w-5" aria-hidden="true" />
             )}
           </div>
-          <CardTitle>Secure your session</CardTitle>
+          <h1 className="text-2xl font-semibold leading-none tracking-tight">
+            Secure your session
+          </h1>
           <CardDescription>
             {hasVerifiedTotp
-              ? "Enter the current code from your authenticator app to continue."
-              : "Set up a TOTP authenticator before accessing admin or seller financial controls."}
+              ? "Enter the current 6-digit code from your authenticator app to continue."
+              : "Set up an authenticator app before accessing admin or seller financial controls."}
           </CardDescription>
         </CardHeader>
         <CardContent className="space-y-4">
-          {message ? (
-            <div className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900">
-              {message}
+          {safeMessage ? (
+            <div
+              role="status"
+              className="rounded-md border border-amber-200 bg-amber-50 px-3 py-2 text-sm text-amber-900"
+            >
+              {safeMessage}
             </div>
           ) : null}
 
           <div className="grid gap-2 rounded-md border px-3 py-3 text-sm">
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground">Current assurance</span>
-              <span className="font-medium uppercase">
-                {assurance?.currentLevel ?? "aal1"}
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">Session security</span>
+              <span className="font-medium text-right">
+                {sessionSecurityLabel}
               </span>
             </div>
-            <div className="flex items-center justify-between">
-              <span className="text-muted-foreground">Last factor check</span>
+            <div className="flex items-center justify-between gap-2">
+              <span className="text-muted-foreground">Last 2FA check</span>
               <span className="text-right">
                 {formatTimestamp(assurance?.lastFactorVerificationAt)}
               </span>
@@ -291,7 +340,7 @@ export default function MfaPage() {
               <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
             </div>
           ) : hasVerifiedTotp ? (
-            <div className="space-y-3">
+            <form onSubmit={handleVerify} className="space-y-3">
               <div className="space-y-1">
                 <Label htmlFor="mfa-code">Authenticator code</Label>
                 <Input
@@ -306,17 +355,16 @@ export default function MfaPage() {
                 />
               </div>
               <Button
-                type="button"
+                type="submit"
                 className="w-full"
                 disabled={isVerifying || code.trim().length < 6}
-                onClick={handleVerify}
               >
                 {isVerifying ? (
-                  <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                  <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
                 ) : null}
                 Verify and continue
               </Button>
-            </div>
+            </form>
           ) : (
             <div className="space-y-4">
               <div className="space-y-1">
@@ -330,7 +378,10 @@ export default function MfaPage() {
               </div>
 
               {qrCode ? (
-                <div className="space-y-3 rounded-lg border p-4">
+                <form
+                  onSubmit={handleVerify}
+                  className="space-y-3 rounded-lg border p-4"
+                >
                   <div className="flex justify-center">
                     {/* Supabase supplies this enrollment QR as inline SVG data. */}
                     {/* eslint-disable-next-line @next/next/no-img-element */}
@@ -340,8 +391,29 @@ export default function MfaPage() {
                       src={`data:image/svg+xml;utf8,${encodeURIComponent(qrCode)}`}
                     />
                   </div>
-                  <div className="space-y-1 text-sm">
-                    <p className="font-medium">Can&apos;t scan?</p>
+                  <div className="space-y-1.5 text-sm">
+                    <div className="flex items-center justify-between">
+                      <p className="font-medium">Can&apos;t scan? Enter setup key:</p>
+                      <Button
+                        type="button"
+                        variant="ghost"
+                        size="sm"
+                        className="h-7 px-2 text-xs"
+                        onClick={handleCopySecret}
+                      >
+                        {secretCopied ? (
+                          <>
+                            <Check className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                            Copied
+                          </>
+                        ) : (
+                          <>
+                            <Copy className="mr-1 h-3.5 w-3.5" aria-hidden="true" />
+                            Copy secret
+                          </>
+                        )}
+                      </Button>
+                    </div>
                     <p className="break-all rounded-md bg-muted px-3 py-2 font-mono text-xs">
                       {secret}
                     </p>
@@ -362,17 +434,16 @@ export default function MfaPage() {
                     />
                   </div>
                   <Button
-                    type="button"
+                    type="submit"
                     className="w-full"
                     disabled={isVerifying || code.trim().length < 6}
-                    onClick={handleVerify}
                   >
                     {isVerifying ? (
-                      <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                      <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
                     ) : null}
                     Finish setup
                   </Button>
-                </div>
+                </form>
               ) : (
                 <Button
                   type="button"
@@ -381,7 +452,7 @@ export default function MfaPage() {
                   onClick={handleStartSetup}
                 >
                   {isStartingSetup ? (
-                    <Loader2 className="mr-2 h-4 w-4 animate-spin" />
+                    <Loader2 className="mr-2 h-4 w-4 animate-spin" aria-hidden="true" />
                   ) : null}
                   Start authenticator setup
                 </Button>
@@ -389,8 +460,8 @@ export default function MfaPage() {
 
               <p className="text-sm text-muted-foreground">
                 {requiresMfaForRole
-                  ? "Admin sessions require MFA before any dashboard access."
-                  : "Seller payout and account-management actions require MFA before they can continue."}
+                  ? "Admin sessions require two-factor authentication before any dashboard access."
+                  : "Seller payout and account-management actions require two-factor authentication before they can continue."}
               </p>
             </div>
           )}
@@ -418,5 +489,21 @@ export default function MfaPage() {
         </CardFooter>
       </Card>
     </div>
+  );
+}
+
+export default function MfaPage() {
+  return (
+    <Suspense
+      fallback={
+        <Card className="w-full max-w-lg">
+          <CardContent className="flex items-center justify-center py-12">
+            <Loader2 className="h-5 w-5 animate-spin text-muted-foreground" />
+          </CardContent>
+        </Card>
+      }
+    >
+      <MfaContent />
+    </Suspense>
   );
 }

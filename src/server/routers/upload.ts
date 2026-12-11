@@ -3,8 +3,8 @@ import {
   sellerProcedure,
   verifiedBuyerProcedure,
 } from "../trpc";
-import { media, listings } from "../db/schema";
-import { eq, and, inArray, isNull } from "drizzle-orm";
+import { media, listings, disputeEvidence } from "../db/schema";
+import { eq, and, inArray, isNull, like, notExists } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
 import { z } from "zod";
 import {
@@ -41,7 +41,19 @@ export const uploadRouter = createTRPCRouter({
     .query(async ({ ctx, input }) => {
       if (!input.ids.length) return [];
       const records = await ctx.db.query.media.findMany({
-        where: and(inArray(media.id, input.ids), eq(media.uploaderId, ctx.user.id), isNull(media.buyerRequestId), isNull(media.deletionClaimToken)),
+        where: and(
+          inArray(media.id, input.ids),
+          eq(media.uploaderId, ctx.user.id),
+          isNull(media.buyerRequestId),
+          isNull(media.deletionClaimToken),
+          like(media.mimeType, "image/%"),
+          notExists(
+            ctx.db
+              .select({ id: disputeEvidence.id })
+              .from(disputeEvidence)
+              .where(eq(disputeEvidence.mediaId, media.id)),
+          ),
+        ),
       });
       const byId = new Map(records.map((record) => [record.id, record]));
       return input.ids.flatMap((id) => { const record = byId.get(id); return record ? [record] : []; });

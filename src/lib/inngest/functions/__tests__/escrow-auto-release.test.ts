@@ -48,11 +48,12 @@ const mocks = vi.hoisted(() => {
     retrieveTransfer: vi.fn(),
     createTransfer: vi.fn(),
     findTransfer: vi.fn(),
+    openReconciliationCase: vi.fn().mockResolvedValue(undefined),
   };
 });
 
 vi.mock("@/server/services/reconciliation-cases", () => ({
-  openReconciliationCase: vi.fn().mockResolvedValue(undefined),
+  openReconciliationCase: mocks.openReconciliationCase,
 }));
 
 vi.mock("../../client", () => ({
@@ -271,6 +272,29 @@ describe("releaseSellerPayout", () => {
     expect(mocks.findTransfer).not.toHaveBeenCalled();
     expect(mocks.state.orderUpdates).toHaveLength(0);
     expect(mocks.state.failureUpdates).toHaveLength(0);
+  });
+
+  it("blocks seller payout and opens reconciliation when platform-liable tax is not committed (H-5)", async () => {
+    mocks.state.orderRow = orderRow({
+      taxLiability: "platform",
+      taxStatus: "calculated",
+      stripeTaxTransactionId: null,
+    });
+
+    await expect(releaseSellerPayout("order_1")).rejects.toThrow(
+      "platform tax transaction is not committed",
+    );
+    expect(mocks.createTransfer).not.toHaveBeenCalled();
+    expect(mocks.state.orderUpdates).toHaveLength(0);
+    expect(mocks.state.failureUpdates).toHaveLength(1);
+    expect(mocks.openReconciliationCase).toHaveBeenCalledWith(
+      expect.anything(),
+      expect.objectContaining({
+        caseKey: "payout-failure:order_1",
+        type: "payout_failure",
+        severity: "critical",
+      }),
+    );
   });
 });
 

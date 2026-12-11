@@ -5,6 +5,7 @@ import { processBusinessVerification } from "@/server/services/business-verifica
 import {
   VERIFICATION_WEBHOOK_MAX_BODY_BYTES,
   VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
+  verificationWebhookPayloadReplayKey,
   verificationWebhookReplayKey,
   verifyVerificationWebhookSignature,
 } from "@/server/security/verification-webhook";
@@ -158,12 +159,26 @@ export async function POST(request: NextRequest) {
 
     const redis = getRedisClient();
     const replayKey = verificationWebhookReplayKey(deliveryId.data);
-    let reserved: unknown;
+    const payloadReplayKey = verificationWebhookPayloadReplayKey(
+      timestamp!,
+      rawBody,
+    );
+    let reservedDelivery: unknown;
+    let reservedPayload: unknown;
     try {
-      reserved = await redis.set(replayKey, "processing", {
+      reservedDelivery = await redis.set(replayKey, "processing", {
         nx: true,
         ex: VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
       });
+      if (reservedDelivery) {
+        reservedPayload = await redis.set(payloadReplayKey, "processing", {
+          nx: true,
+          ex: VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
+        });
+        if (!reservedPayload) {
+          await redis.del(replayKey).catch(() => undefined);
+        }
+      }
     } catch (error) {
       console.error("Verification webhook replay store unavailable", {
         error: error instanceof Error ? error.name : "UnknownError",
@@ -179,7 +194,7 @@ export async function POST(request: NextRequest) {
       );
     }
 
-    if (!reserved) {
+    if (!reservedDelivery || !reservedPayload) {
       return NextResponse.json(
         { success: true, replayed: true },
         { status: 200 },
@@ -188,15 +203,20 @@ export async function POST(request: NextRequest) {
 
     try {
       const result = await processBusinessVerification(parsed.data);
-      await redis.set(replayKey, "completed", {
-        ex: VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
-      });
+      await Promise.all([
+        redis.set(replayKey, "completed", {
+          ex: VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
+        }),
+        redis.set(payloadReplayKey, "completed", {
+          ex: VERIFICATION_WEBHOOK_REPLAY_TTL_SECONDS,
+        }),
+      ]);
       return NextResponse.json({ success: true, ...result }, { status: 200 });
     } catch (error) {
       // Processing did not complete, so release the reservation and allow the
       // trusted caller to retry with a newly timestamped signature.
       try {
-        await redis.del(replayKey);
+        await Promise.all([redis.del(replayKey), redis.del(payloadReplayKey)]);
       } catch (cleanupError) {
         console.error("Failed to release verification webhook replay key", {
           error:

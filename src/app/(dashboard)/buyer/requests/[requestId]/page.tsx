@@ -4,6 +4,8 @@ import { use, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { trpc } from "@/lib/trpc/client";
+import { getAnonymousDisplayName } from "@/lib/identity/display-name";
+import { formatCurrency } from "@/lib/utils";
 import {
   Card,
   CardContent,
@@ -42,6 +44,7 @@ import {
   AlertDialogTitle,
   AlertDialogTrigger,
 } from "@/components/ui/alert-dialog";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { toast } from "sonner";
 import {
   ArrowLeft,
@@ -76,6 +79,16 @@ function formatDate(date: Date | string) {
   });
 }
 
+function formatResponseDate(date: Date | string) {
+  return new Date(date).toLocaleDateString("en-US", {
+    month: "short",
+    day: "numeric",
+    year: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  });
+}
+
 // ─── Detail Row helper ────────────────────────────────────────────────────────
 
 function DetailRow({
@@ -102,37 +115,47 @@ type ResponseItem = {
   sellerId: string;
   listingId: string | null;
   requestId: string;
+  createdAt?: Date | string;
 };
 
 function ResponseCard({
   response,
-  onAccept,
+  onRequestAccept,
   onDecline,
   actingId,
 }: {
   response: ResponseItem;
-  onAccept: (id: string) => void;
+  onRequestAccept: (response: ResponseItem) => void;
   onDecline: (id: string) => void;
   actingId: string | null;
 }) {
   const isPending =
     response.status === "sent" || response.status === "viewed";
   const isThisActing = actingId === response.id;
+  const sellerLabel = getAnonymousDisplayName({
+    id: response.sellerId,
+    role: "seller",
+  });
 
   return (
     <Card>
       <CardContent className="p-4 space-y-3">
-        <div className="flex items-center justify-between gap-2">
-          <span className="font-medium text-sm text-muted-foreground">
-            Seller response
-          </span>
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div>
+            <span className="font-medium text-sm">{sellerLabel}</span>
+            {response.createdAt && (
+              <p className="text-xs text-muted-foreground">
+                Responded {formatResponseDate(response.createdAt)}
+              </p>
+            )}
+          </div>
           <Badge
             variant={
               response.status === "accepted"
-                ? "default"
+                ? "success"
                 : response.status === "declined"
-                ? "destructive"
-                : "secondary"
+                  ? "destructive"
+                  : "secondary"
             }
             className="capitalize"
           >
@@ -163,10 +186,11 @@ function ResponseCard({
         {isPending && (
           <div className="flex items-center gap-2 pt-1">
             <Button
+              type="button"
               size="sm"
-              onClick={() => onAccept(response.id)}
+              onClick={() => onRequestAccept(response)}
               disabled={!!actingId}
-              aria-label="Accept this response"
+              aria-label={`Accept response from ${sellerLabel}`}
             >
               {isThisActing ? (
                 <Loader2
@@ -182,11 +206,12 @@ function ResponseCard({
               Accept
             </Button>
             <Button
+              type="button"
               size="sm"
               variant="outline"
               onClick={() => onDecline(response.id)}
               disabled={!!actingId}
-              aria-label="Decline this response"
+              aria-label={`Decline response from ${sellerLabel}`}
             >
               <XCircle className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
               Decline
@@ -208,6 +233,7 @@ export default function BuyerRequestDetailPage({
   const { requestId } = use(params);
   const router = useRouter();
   const [actingResponseId, setActingResponseId] = useState<string | null>(null);
+  const [acceptTarget, setAcceptTarget] = useState<ResponseItem | null>(null);
   const [editOpen, setEditOpen] = useState(false);
   const [editNotes, setEditNotes] = useState("");
   const [editUrgency, setEditUrgency] = useState("flexible");
@@ -216,6 +242,8 @@ export default function BuyerRequestDetailPage({
   const {
     data: req,
     isLoading,
+    isError,
+    isFetching,
     refetch,
   } = trpc.buyerRequest.getRequest.useQuery(
     { requestId },
@@ -228,8 +256,8 @@ export default function BuyerRequestDetailPage({
   const closeMutation = trpc.buyerRequest.close.useMutation({
     onSuccess: () => {
       toast.success("Request closed");
-      refetch();
-      utils.buyerRequest.getMyRequests.invalidate();
+      void utils.buyerRequest.getRequest.invalidate({ requestId });
+      void utils.buyerRequest.getMyRequests.invalidate();
     },
     onError: () => toast.error("Failed to close request"),
   });
@@ -237,7 +265,7 @@ export default function BuyerRequestDetailPage({
   const deleteMutation = trpc.buyerRequest.delete.useMutation({
     onSuccess: () => {
       toast.success("Request deleted");
-      utils.buyerRequest.getMyRequests.invalidate();
+      void utils.buyerRequest.getMyRequests.invalidate();
       router.push("/buyer/requests");
     },
     onError: () => toast.error("Failed to delete request"),
@@ -247,16 +275,25 @@ export default function BuyerRequestDetailPage({
     onSuccess: () => {
       toast.success("Request updated");
       setEditOpen(false);
-      refetch();
-      utils.buyerRequest.getMyRequests.invalidate();
+      void utils.buyerRequest.getRequest.invalidate({ requestId });
+      void utils.buyerRequest.getMyRequests.invalidate();
     },
     onError: () => toast.error("Failed to update request"),
   });
 
-  const handleAccept = async (responseId: string) => {
-    setActingResponseId(responseId);
+  const handleConfirmAccept = async () => {
+    if (!acceptTarget) return;
+    setActingResponseId(acceptTarget.id);
     try {
-      const result = await acceptMutation.mutateAsync({ responseId });
+      const result = await acceptMutation.mutateAsync({
+        responseId: acceptTarget.id,
+      });
+      setAcceptTarget(null);
+      await Promise.all([
+        utils.buyerRequest.getRequest.invalidate({ requestId }),
+        utils.buyerRequest.getMyRequests.invalidate(),
+        utils.message.getMyConversations.invalidate(),
+      ]);
       toast.success("Response accepted. Other responses were closed.", {
         action: result.conversationId
           ? {
@@ -265,7 +302,6 @@ export default function BuyerRequestDetailPage({
             }
           : undefined,
       });
-      refetch();
     } catch {
       toast.error("Failed to accept response.");
     } finally {
@@ -278,7 +314,10 @@ export default function BuyerRequestDetailPage({
     try {
       await declineMutation.mutateAsync({ responseId });
       toast.success("Response declined.");
-      refetch();
+      await Promise.all([
+        utils.buyerRequest.getRequest.invalidate({ requestId }),
+        utils.buyerRequest.getMyRequests.invalidate(),
+      ]);
     } catch {
       toast.error("Failed to decline response.");
     } finally {
@@ -301,18 +340,41 @@ export default function BuyerRequestDetailPage({
     );
   }
 
-  if (!req) {
+  if (isError) {
     return (
-      <div className="text-center py-16">
-        <p className="text-muted-foreground">Request not found.</p>
-        <Link href="/buyer/requests" className="mt-4 inline-block">
-          <Button variant="outline">Back to Requests</Button>
-        </Link>
+      <div className="max-w-2xl mx-auto space-y-6">
+        <Button variant="ghost" size="sm" asChild className="-ml-2">
+          <Link href="/buyer/requests">
+            <ArrowLeft className="mr-1.5 h-4 w-4" />
+            Back to My Requests
+          </Link>
+        </Button>
+        <QueryErrorState
+          title="We couldn't load this request"
+          description="Check your connection and try loading the request details again."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+          secondaryAction={{
+            label: "Back to My Requests",
+            href: "/buyer/requests",
+          }}
+        />
       </div>
     );
   }
 
-  const responses: ResponseItem[] = req.responses ?? [];
+  if (!req) {
+    return (
+      <div className="text-center py-16 space-y-4">
+        <p className="text-muted-foreground">Request not found.</p>
+        <Button variant="outline" asChild>
+          <Link href="/buyer/requests">Back to Requests</Link>
+        </Button>
+      </div>
+    );
+  }
+
+  const responses: ResponseItem[] = (req.responses ?? []) as ResponseItem[];
   const isEditable = req.status === "open" || req.status === "matched";
 
   // Access specs from the nested specs object
@@ -322,6 +384,9 @@ export default function BuyerRequestDetailPage({
         wearLayerMinMil?: number;
         waterproofRequired?: boolean;
         species?: string[];
+        installTypes?: string[];
+        finishTypes?: string[];
+        certifications?: string[];
       }
     | null
     | undefined;
@@ -330,11 +395,11 @@ export default function BuyerRequestDetailPage({
     <div className="max-w-2xl mx-auto space-y-6">
       {/* Header */}
       <div className="flex items-center gap-3">
-        <Link href="/buyer/requests">
-          <Button variant="ghost" size="icon" aria-label="Back to requests">
+        <Button variant="ghost" size="icon" asChild aria-label="Back to requests">
+          <Link href="/buyer/requests">
             <ArrowLeft className="h-4 w-4" aria-hidden="true" />
-          </Button>
-        </Link>
+          </Link>
+        </Button>
         <div className="flex-1 min-w-0">
           <h1 className="text-2xl font-bold truncate">
             {req.title || "Untitled Request"}
@@ -353,14 +418,19 @@ export default function BuyerRequestDetailPage({
 
       {/* Action buttons */}
       {isEditable && (
-        <div className="flex items-center gap-2">
-          <Button variant="outline" size="sm" onClick={openEditDialog}>
+        <div className="flex flex-wrap items-center gap-2">
+          <Button
+            type="button"
+            variant="outline"
+            size="sm"
+            onClick={openEditDialog}
+          >
             <Pencil className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
             Edit
           </Button>
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="outline" size="sm">
+              <Button type="button" variant="outline" size="sm">
                 <XOctagon className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
                 Close Request
               </Button>
@@ -369,7 +439,8 @@ export default function BuyerRequestDetailPage({
               <AlertDialogHeader>
                 <AlertDialogTitle>Close this request?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  Sellers will no longer be able to respond. You can still view responses you&apos;ve already received.
+                  Sellers will no longer be able to respond. You can still view
+                  responses you&apos;ve already received.
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -378,7 +449,9 @@ export default function BuyerRequestDetailPage({
                   onClick={() => closeMutation.mutate({ requestId })}
                   disabled={closeMutation.isPending}
                 >
-                  {closeMutation.isPending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+                  {closeMutation.isPending && (
+                    <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                  )}
                   Close Request
                 </AlertDialogAction>
               </AlertDialogFooter>
@@ -386,7 +459,7 @@ export default function BuyerRequestDetailPage({
           </AlertDialog>
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="destructive" size="sm">
+              <Button type="button" variant="destructive" size="sm">
                 <Trash2 className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
                 Delete
               </Button>
@@ -395,7 +468,8 @@ export default function BuyerRequestDetailPage({
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete this request?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  This will permanently delete the request and all seller responses. This action cannot be undone.
+                  This will permanently delete the request and all seller
+                  responses. This action cannot be undone.
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -405,7 +479,9 @@ export default function BuyerRequestDetailPage({
                   disabled={deleteMutation.isPending}
                   className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
                 >
-                  {deleteMutation.isPending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+                  {deleteMutation.isPending && (
+                    <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                  )}
                   Delete
                 </AlertDialogAction>
               </AlertDialogFooter>
@@ -419,7 +495,7 @@ export default function BuyerRequestDetailPage({
         <div className="flex items-center gap-2">
           <AlertDialog>
             <AlertDialogTrigger asChild>
-              <Button variant="destructive" size="sm">
+              <Button type="button" variant="destructive" size="sm">
                 <Trash2 className="mr-2 h-3.5 w-3.5" aria-hidden="true" />
                 Delete
               </Button>
@@ -428,7 +504,8 @@ export default function BuyerRequestDetailPage({
               <AlertDialogHeader>
                 <AlertDialogTitle>Delete this request?</AlertDialogTitle>
                 <AlertDialogDescription>
-                  This will permanently delete the request and all seller responses. This action cannot be undone.
+                  This will permanently delete the request and all seller
+                  responses. This action cannot be undone.
                 </AlertDialogDescription>
               </AlertDialogHeader>
               <AlertDialogFooter>
@@ -438,7 +515,9 @@ export default function BuyerRequestDetailPage({
                   disabled={deleteMutation.isPending}
                   className="bg-destructive text-destructive-foreground hover:bg-destructive/90"
                 >
-                  {deleteMutation.isPending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+                  {deleteMutation.isPending && (
+                    <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+                  )}
                   Delete
                 </AlertDialogAction>
               </AlertDialogFooter>
@@ -477,7 +556,7 @@ export default function BuyerRequestDetailPage({
                 id="edit-notes"
                 value={editNotes}
                 onChange={(e) => setEditNotes(e.target.value)}
-                placeholder="Additional notes for sellers..."
+                placeholder="Additional notes for sellers (leave blank to clear)..."
                 rows={4}
                 maxLength={1000}
               />
@@ -487,25 +566,72 @@ export default function BuyerRequestDetailPage({
             </div>
           </div>
           <DialogFooter>
-            <Button variant="outline" onClick={() => setEditOpen(false)}>
+            <Button
+              type="button"
+              variant="outline"
+              onClick={() => setEditOpen(false)}
+            >
               Cancel
             </Button>
             <Button
+              type="button"
               onClick={() =>
                 updateMutation.mutate({
                   id: requestId,
-                  urgency: editUrgency as "asap" | "2_weeks" | "4_weeks" | "flexible",
-                  notes: editNotes || undefined,
+                  urgency: editUrgency as
+                    | "asap"
+                    | "2_weeks"
+                    | "4_weeks"
+                    | "flexible",
+                  notes: editNotes.trim(),
                 })
               }
               disabled={updateMutation.isPending}
             >
-              {updateMutation.isPending && <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />}
+              {updateMutation.isPending && (
+                <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+              )}
               Save Changes
             </Button>
           </DialogFooter>
         </DialogContent>
       </Dialog>
+
+      {/* Accept Response Confirmation Dialog */}
+      <AlertDialog
+        open={acceptTarget !== null}
+        onOpenChange={(open) => {
+          if (!open && !acceptMutation.isPending) setAcceptTarget(null);
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>Accept this seller response?</AlertDialogTitle>
+            <AlertDialogDescription>
+              Accepting this response will mark your request as matched, decline
+              all other pending responses, and open a direct conversation with
+              the seller so you can finalize the deal.
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={acceptMutation.isPending}>
+              Cancel
+            </AlertDialogCancel>
+            <AlertDialogAction
+              disabled={acceptMutation.isPending}
+              onClick={(e) => {
+                e.preventDefault();
+                void handleConfirmAccept();
+              }}
+            >
+              {acceptMutation.isPending && (
+                <Loader2 className="mr-2 h-3.5 w-3.5 animate-spin" />
+              )}
+              Accept Response
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       {/* Request Details */}
       <Card>
@@ -520,8 +646,8 @@ export default function BuyerRequestDetailPage({
               </span>
               <div className="flex flex-wrap gap-1">
                 {req.materialTypes.map((m) => (
-                  <Badge key={m} variant="outline" className="text-xs">
-                    {m.replace("_", " ")}
+                  <Badge key={m} variant="outline" className="text-xs capitalize">
+                    {m.replace(/_/g, " ")}
                   </Badge>
                 ))}
               </div>
@@ -536,17 +662,19 @@ export default function BuyerRequestDetailPage({
                     req.maxTotalSqFt
                       ? `–${req.maxTotalSqFt.toLocaleString()}`
                       : "+"
-                  } sqft`
+                  } sq ft`
                 : "—"
             }
           />
 
           <DetailRow
-            label="Budget (per sqft)"
+            label="Budget (per sq ft)"
             value={
               req.priceMinPerSqFt || req.priceMaxPerSqFt
-                ? `$${req.priceMinPerSqFt ?? "0"} – $${
-                    req.priceMaxPerSqFt ?? "any"
+                ? `${req.priceMinPerSqFt ? formatCurrency(req.priceMinPerSqFt) : "$0.00"} – ${
+                    req.priceMaxPerSqFt
+                      ? formatCurrency(req.priceMaxPerSqFt)
+                      : "any"
                   }`
                 : "—"
             }
@@ -608,8 +736,33 @@ export default function BuyerRequestDetailPage({
             />
           )}
 
+          {specs?.installTypes && specs.installTypes.length > 0 && (
+            <DetailRow
+              label="Install Types"
+              value={specs.installTypes
+                .map((v) => v.replace(/_/g, " "))
+                .join(", ")}
+            />
+          )}
+
+          {specs?.finishTypes && specs.finishTypes.length > 0 && (
+            <DetailRow
+              label="Finish Types"
+              value={specs.finishTypes
+                .map((v) => v.replace(/_/g, " "))
+                .join(", ")}
+            />
+          )}
+
           {specs?.species && specs.species.length > 0 && (
             <DetailRow label="Species" value={specs.species.join(", ")} />
+          )}
+
+          {specs?.certifications && specs.certifications.length > 0 && (
+            <DetailRow
+              label="Certifications"
+              value={specs.certifications.join(", ")}
+            />
           )}
         </CardContent>
       </Card>
@@ -637,21 +790,23 @@ export default function BuyerRequestDetailPage({
           </CardHeader>
           <CardContent>
             <div className="grid grid-cols-2 sm:grid-cols-3 gap-3">
-              {req.media.map((img: { id: string; url: string; fileName?: string | null }) => (
-                <div
-                  key={img.id}
-                  className="relative aspect-square rounded-lg overflow-hidden border bg-muted"
-                >
-                  <Image
-                    src={img.url}
-                    alt={img.fileName || "Reference photo"}
-                    fill
-                    sizes="(max-width: 640px) 50vw, 33vw"
-                    className="object-cover"
-                    loading="lazy"
-                  />
-                </div>
-              ))}
+              {req.media.map(
+                (img: { id: string; url: string; fileName?: string | null }) => (
+                  <div
+                    key={img.id}
+                    className="relative aspect-square rounded-lg overflow-hidden border bg-muted"
+                  >
+                    <Image
+                      src={img.url}
+                      alt={img.fileName || "Reference photo"}
+                      fill
+                      sizes="(max-width: 640px) 50vw, 33vw"
+                      className="object-cover"
+                      loading="lazy"
+                    />
+                  </div>
+                ),
+              )}
             </div>
           </CardContent>
         </Card>
@@ -683,7 +838,7 @@ export default function BuyerRequestDetailPage({
               <ResponseCard
                 key={response.id}
                 response={response}
-                onAccept={handleAccept}
+                onRequestAccept={setAcceptTarget}
                 onDecline={handleDecline}
                 actingId={actingResponseId}
               />
@@ -694,3 +849,4 @@ export default function BuyerRequestDetailPage({
     </div>
   );
 }
+

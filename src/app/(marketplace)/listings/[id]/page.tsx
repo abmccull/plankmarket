@@ -6,7 +6,6 @@ import {
   unstable_rethrow,
 } from "next/navigation";
 import type { Metadata } from "next";
-import Script from "next/script";
 import { headers } from "next/headers";
 import { TRPCError } from "@trpc/server";
 import {
@@ -15,7 +14,7 @@ import {
 } from "@/lib/utils";
 import { Badge } from "@/components/ui/badge";
 import { Card, CardContent, CardHeader, CardTitle } from "@/components/ui/card";
-import { Shield, Truck } from "lucide-react";
+import { ChevronDown, Shield, Truck } from "lucide-react";
 import { Breadcrumbs } from "@/components/layout/breadcrumbs";
 import { ListingDetailClient } from "@/components/listings/listing-detail-client";
 import { ListingEvidence } from "@/components/listings/listing-evidence";
@@ -23,6 +22,10 @@ import { ImageGallery } from "@/components/listings/image-gallery";
 import { TransactionTimelineExplainer } from "@/components/marketplace/transaction-timeline";
 import { Skeleton } from "@/components/ui/skeleton";
 import { getDirectPurchaseUnitPrice } from "@/lib/listing-pricing";
+import {
+  THICKNESS_OPTIONS,
+  getWearLayerOptionsForSingle,
+} from "@/lib/constants/flooring";
 import {
   getPublicListingByRouteParam,
   recordPublicListingView,
@@ -73,6 +76,80 @@ const finishLabels: Record<string, string> = {
   other: "Other",
 };
 
+const packagingLabels: Record<string, string> = {
+  factory_sealed: "Factory sealed",
+  opened_box: "Opened box",
+  loose_planks: "Loose planks",
+  palletized_mixed: "Palletized mixed",
+};
+
+const installationLabels: Record<string, string> = {
+  click_lock: "Click-lock",
+  glue_down: "Glue-down",
+  nail_down: "Nail-down",
+  staple_down: "Staple-down",
+  floating: "Floating",
+  mortar_thin_set: "Mortar / thin-set",
+  peel_and_stick: "Peel-and-stick",
+};
+
+const waterResistanceLabels: Record<string, string> = {
+  waterproof: "Waterproof",
+  water_resistant: "Water-resistant",
+  not_water_resistant: "Not water-resistant",
+};
+
+const provenanceLabels: Record<string, string> = {
+  evidence_reviewed: "Evidence reviewed",
+  seller_declared: "Seller declared",
+};
+
+function formatSpecEnum(
+  value: string | null | undefined,
+  labels: Record<string, string>,
+): string | null {
+  if (!value || value === "unknown") return null;
+  if (labels[value]) return labels[value];
+  const spaced = value.replaceAll("_", " ");
+  return spaced.charAt(0).toUpperCase() + spaced.slice(1);
+}
+
+function formatThickness(thickness: number): string {
+  const matched = THICKNESS_OPTIONS.find(
+    (opt) => Math.abs(opt.value - thickness) <= 0.015,
+  );
+  if (matched) {
+    if (matched.label.endsWith("mm")) {
+      return `${matched.label} (${thickness}")`;
+    }
+    const mm = Math.round(thickness * 25.4 * 10) / 10;
+    return `${matched.label} (${mm}mm)`;
+  }
+  if (thickness > 2) {
+    return `${thickness}mm`;
+  }
+  const mm = Math.round(thickness * 25.4 * 10) / 10;
+  return `${thickness}" (${mm}mm)`;
+}
+
+function formatWearLayer(wearLayer: number, materialType: string): string {
+  const options = getWearLayerOptionsForSingle(materialType);
+  const matched = options.find(
+    (opt) => Math.abs(opt.value - wearLayer) <= 0.03,
+  );
+  if (matched) {
+    return matched.label;
+  }
+  if (materialType === "vinyl_lvp") {
+    if (wearLayer <= 2) {
+      const mils = Math.round(wearLayer / 0.0254);
+      return `${mils} mil (${wearLayer}mm)`;
+    }
+    return `${wearLayer} mil`;
+  }
+  return `${wearLayer}mm`;
+}
+
 interface PageProps {
   params: Promise<{ id: string }>;
 }
@@ -88,7 +165,6 @@ const getListingViewModel = cache(async (id: string) => {
 
 export async function generateMetadata({ params }: PageProps): Promise<Metadata> {
   const { id } = await params;
-  const canonicalUrl = `/listings/${id}`;
 
   try {
     const { listing } = await getListingViewModel(id);
@@ -96,6 +172,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
     const materialLabel = materialLabels[listing.materialType] || listing.materialType;
     const conditionLabel = conditionLabels[listing.condition] || listing.condition;
     const directPurchaseUnitPrice = getDirectPurchaseUnitPrice(listing);
+    const canonicalUrl = `/listings/${listing.slug || listing.id}`;
 
     return {
       title: listing.title,
@@ -114,8 +191,9 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       return {
         title: "Listing Not Found",
         description: "This PlankMarket listing is unavailable or no longer public.",
-        alternates: {
-          canonical: canonicalUrl,
+        robots: {
+          index: false,
+          follow: true,
         },
       };
     }
@@ -125,7 +203,7 @@ export async function generateMetadata({ params }: PageProps): Promise<Metadata>
       description:
         "Review public listing evidence, seller verification, and freight readiness on PlankMarket.",
       alternates: {
-        canonical: canonicalUrl,
+        canonical: `/listings/${id}`,
       },
     };
   }
@@ -163,6 +241,12 @@ async function ListingContent({ id }: { id: string }) {
   const materialLabel = materialLabels[listing.materialType] || listing.materialType;
   const conditionLabel = conditionLabels[listing.condition] || listing.condition;
   const directPurchaseUnitPrice = getDirectPurchaseUnitPrice(listing);
+  const packagingLabel = formatSpecEnum(listing.packagingType, packagingLabels);
+  const installationLabel = formatSpecEnum(listing.installationMethod, installationLabels);
+  const waterResistanceLabel = formatSpecEnum(listing.waterResistance, waterResistanceLabels);
+  const provenanceLabel =
+    formatSpecEnum(listing.specificationProvenance, provenanceLabels) ??
+    "Not specified";
 
   // Product JSON-LD
   const jsonLd = {
@@ -170,7 +254,7 @@ async function ListingContent({ id }: { id: string }) {
     "@type": "Product",
     name: listing.title,
     description: listing.description || `${materialLabel} flooring - ${conditionLabel} condition`,
-    image: listing.media?.map(m => m.url) || [],
+    image: listing.media?.map((m) => m.url) || [],
     sku: listing.id,
     brand: listing.brand ? { "@type": "Brand", name: listing.brand } : undefined,
     category: `Flooring > ${materialLabel}`,
@@ -178,25 +262,31 @@ async function ListingContent({ id }: { id: string }) {
       "@type": "Offer",
       price: directPurchaseUnitPrice * listing.totalSqFt,
       priceCurrency: "USD",
-      availability: "https://schema.org/InStock",
+      availability:
+        listing.status === "active" && listing.totalSqFt > 0
+          ? "https://schema.org/InStock"
+          : "https://schema.org/OutOfStock",
       // Closeout/discontinued describe the sale reason, not prior use.
       // Omit unknown physical condition instead of labelling it used.
       ...(listing.condition === "new_overstock"
         ? { itemCondition: "https://schema.org/NewCondition" }
         : {}),
-      seller: listing.seller ? {
-        "@type": "Organization",
-        name: listing.seller.displayName,
-      } : undefined,
+      seller: listing.seller
+        ? {
+            "@type": "Organization",
+            name: listing.seller.displayName,
+          }
+        : undefined,
     },
   };
 
   return (
     <>
-      <Script
-        id={`listing-${listing.id}-product-json-ld`}
+      <script
         type="application/ld+json"
-        dangerouslySetInnerHTML={{ __html: JSON.stringify(jsonLd).replace(/</g, '\\u003c') }}
+        dangerouslySetInnerHTML={{
+          __html: JSON.stringify(jsonLd).replace(/</g, "\\u003c"),
+        }}
       />
 
       <div className="container mx-auto px-4 pt-8 pb-28 lg:pb-8">
@@ -242,19 +332,6 @@ async function ListingContent({ id }: { id: string }) {
               </div>
             )}
 
-            <Card>
-              <CardHeader>
-                <CardTitle className="text-xl">Listing evidence</CardTitle>
-                <p className="text-sm text-muted-foreground">
-                  Public evidence from this listing and seller account, separated
-                  into what is known now and what must be calculated later.
-                </p>
-              </CardHeader>
-              <CardContent>
-                <ListingEvidence listing={listing} />
-              </CardContent>
-            </Card>
-
             {/* Product Specifications */}
             <Card>
               <CardHeader>
@@ -271,19 +348,38 @@ async function ListingContent({ id }: { id: string }) {
                     />
                   )}
                   {listing.grade && <SpecItem label="Grade" value={listing.grade} />}
-                  {listing.thickness && (
-                    <SpecItem label="Thickness" value={`${listing.thickness}"`} />
+                  {listing.thickness != null && (
+                    <SpecItem
+                      label="Thickness"
+                      value={formatThickness(listing.thickness)}
+                    />
                   )}
-                  {listing.width && <SpecItem label="Width" value={`${listing.width}"`} />}
-                  {listing.length && <SpecItem label="Length" value={`${listing.length}"`} />}
+                  {listing.wearLayer != null && (
+                    <SpecItem
+                      label="Wear Layer"
+                      value={formatWearLayer(listing.wearLayer, listing.materialType)}
+                    />
+                  )}
+                  {listing.width != null && (
+                    <SpecItem label="Width" value={`${listing.width}"`} />
+                  )}
+                  {listing.length != null && (
+                    <SpecItem label="Length" value={`${listing.length}"`} />
+                  )}
                   {listing.color && <SpecItem label="Color" value={listing.color} />}
                   {listing.brand && <SpecItem label="Brand" value={listing.brand} />}
                   {listing.modelNumber && <SpecItem label="Model" value={listing.modelNumber} />}
-                  <SpecItem label="Packaging" value={(listing.packagingType ?? "unknown").replaceAll("_", " ")} />
-                  <SpecItem label="Installation" value={(listing.installationMethod ?? "unknown").replaceAll("_", " ")} />
-                  <SpecItem label="Water performance" value={(listing.waterResistance ?? "unknown").replaceAll("_", " ")} />
+                  {packagingLabel && (
+                    <SpecItem label="Packaging" value={packagingLabel} />
+                  )}
+                  {installationLabel && (
+                    <SpecItem label="Installation" value={installationLabel} />
+                  )}
+                  {waterResistanceLabel && (
+                    <SpecItem label="Water performance" value={waterResistanceLabel} />
+                  )}
                   {listing.lotNumber && <SpecItem label="Lot / batch" value={listing.lotNumber} />}
-                  <SpecItem label="Specification source" value={(listing.specificationProvenance ?? "unknown").replaceAll("_", " ")} />
+                  <SpecItem label="Specification source" value={provenanceLabel} />
                 </dl>
               </CardContent>
             </Card>
@@ -328,7 +424,7 @@ async function ListingContent({ id }: { id: string }) {
                 </dl>
                 {listing.freightEstimateStatus === "quote_request_ready" && (
                   <div className="mt-4 flex items-center gap-2 text-sm text-muted-foreground">
-                    <Truck className="h-4 w-4" />
+                    <Truck className="h-4 w-4" aria-hidden="true" />
                     <span>Freight quote request ready at checkout</span>
                   </div>
                 )}
@@ -345,7 +441,7 @@ async function ListingContent({ id }: { id: string }) {
                   <div className="flex flex-wrap gap-2">
                     {(listing.certifications as string[]).map((cert) => (
                       <Badge key={cert} variant="secondary">
-                        <Shield className="mr-1 h-3 w-3" />
+                        <Shield className="mr-1 h-3 w-3" aria-hidden="true" />
                         {certificationLabels[cert] || cert.replace(/_/g, " ")}
                       </Badge>
                     ))}
@@ -353,6 +449,27 @@ async function ListingContent({ id }: { id: string }) {
                 </CardContent>
               </Card>
             )}
+
+            {/* Collapsible full listing evidence breakdown to avoid repeating sidebar details */}
+            <details className="group rounded-xl border bg-card text-card-foreground shadow-sm">
+              <summary className="flex cursor-pointer list-none items-center justify-between gap-4 p-6 [&::-webkit-details-marker]:hidden">
+                <div>
+                  <h2 className="text-lg font-semibold leading-none tracking-tight">
+                    Full listing evidence &amp; verification summary
+                  </h2>
+                  <p className="mt-1.5 text-sm text-muted-foreground">
+                    Inspect seller verification, availability confirmation dates, and freight readiness.
+                  </p>
+                </div>
+                <ChevronDown
+                  className="h-5 w-5 shrink-0 text-muted-foreground transition-transform duration-200 group-open:rotate-180"
+                  aria-hidden="true"
+                />
+              </summary>
+              <div className="border-t px-6 pb-6 pt-4">
+                <ListingEvidence listing={listing} />
+              </div>
+            </details>
 
             <section aria-labelledby="transaction-process-title">
               <h2 id="transaction-process-title" className="mb-3 text-xl font-semibold">

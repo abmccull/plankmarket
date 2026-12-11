@@ -7,32 +7,49 @@ export const revalidate = 3600;
 const BASE_URL = process.env.NEXT_PUBLIC_APP_URL || "https://www.plankmarket.com";
 
 const MATERIAL_TYPES = ["hardwood", "engineered", "laminate", "vinyl_lvp", "bamboo", "tile"] as const;
+const CONDITIONS = [
+  "new_overstock",
+  "discontinued",
+  "closeout",
+  "slight_damage",
+  "seconds",
+  "remnants",
+  "returns",
+] as const;
 
 export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
-  // Static marketing pages
+  // Static marketing pages (exclude noindex legal pages /terms & /privacy)
   const staticPages: MetadataRoute.Sitemap = [
     { url: `${BASE_URL}`, lastModified: new Date(), changeFrequency: "daily", priority: 1.0 },
     { url: `${BASE_URL}/listings`, lastModified: new Date(), changeFrequency: "hourly", priority: 0.9 },
     { url: `${BASE_URL}/for-sellers`, lastModified: new Date(), changeFrequency: "weekly", priority: 0.8 },
     { url: `${BASE_URL}/for-buyers`, lastModified: new Date(), changeFrequency: "weekly", priority: 0.8 },
+    { url: `${BASE_URL}/pro`, lastModified: new Date(), changeFrequency: "weekly", priority: 0.7 },
     { url: `${BASE_URL}/blog`, lastModified: new Date(), changeFrequency: "weekly", priority: 0.7 },
-    { url: `${BASE_URL}/about`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.3 },
-    { url: `${BASE_URL}/how-it-works`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.3 },
-    { url: `${BASE_URL}/pricing`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.3 },
-    { url: `${BASE_URL}/seller-guide`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.3 },
     { url: `${BASE_URL}/tools/carrying-cost-calculator`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.6 },
+    { url: `${BASE_URL}/faq`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.5 },
+    { url: `${BASE_URL}/pricing`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.5 },
+    { url: `${BASE_URL}/how-it-works`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.4 },
+    { url: `${BASE_URL}/seller-guide`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.4 },
+    { url: `${BASE_URL}/about`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.3 },
     { url: `${BASE_URL}/contact`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.2 },
-    { url: `${BASE_URL}/terms`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.1 },
-    { url: `${BASE_URL}/privacy`, lastModified: new Date(), changeFrequency: "monthly", priority: 0.1 },
   ];
 
-  // Flooring hub pages (material type category pages)
-  const flooringHubPages: MetadataRoute.Sitemap = MATERIAL_TYPES.map((materialType) => ({
-    url: `${BASE_URL}/flooring/${materialType}`,
-    lastModified: new Date(),
-    changeFrequency: "daily" as const,
-    priority: 0.8,
-  }));
+  // Flooring hub pages (material type & condition category pages)
+  const flooringHubPages: MetadataRoute.Sitemap = [
+    ...MATERIAL_TYPES.map((materialType) => ({
+      url: `${BASE_URL}/flooring/${materialType}`,
+      lastModified: new Date(),
+      changeFrequency: "daily" as const,
+      priority: 0.8,
+    })),
+    ...CONDITIONS.map((condition) => ({
+      url: `${BASE_URL}/flooring/condition/${condition}`,
+      lastModified: new Date(),
+      changeFrequency: "daily" as const,
+      priority: 0.7,
+    })),
+  ];
 
   // Blog pages
   let blogPages: MetadataRoute.Sitemap = [];

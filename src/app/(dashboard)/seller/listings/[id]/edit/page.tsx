@@ -1,6 +1,6 @@
 "use client";
 
-import { useEffect } from "react";
+import { useEffect, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { ProductSpecificationFields } from "@/components/listings/product-specification-fields";
 import { useForm } from "react-hook-form";
@@ -47,6 +47,7 @@ import {
   THICKNESS_OPTIONS,
   getWearLayerOptionsForSingle,
 } from "@/lib/constants/flooring";
+import { FREIGHT_CLASS_OPTIONS } from "@/lib/constants/freight-defaults";
 
 const MATERIAL_TYPES = [
   { value: "hardwood", label: "Hardwood" },
@@ -123,13 +124,18 @@ export default function EditListingPage() {
   const params = useParams();
   const router = useRouter();
   const listingId = params.id as string;
+  const utils = trpc.useUtils();
+  const [selectedWarehouseId, setSelectedWarehouseId] = useState<string>("");
 
   const { data: listing, isLoading, error } = trpc.listing.getForEdit.useQuery(
     { id: listingId },
     { enabled: !!listingId }
   );
+  const { data: warehouseData } = trpc.warehouse.list.useQuery();
+  const activeWarehouses = (warehouseData?.warehouses ?? []).filter((w) => w.active);
 
   const updateMutation = trpc.listing.update.useMutation();
+  const assignWarehouseMutation = trpc.warehouse.assignListing.useMutation();
 
   const {
     register,
@@ -158,6 +164,7 @@ export default function EditListingPage() {
   // Pre-populate form when listing data loads
   useEffect(() => {
     if (listing) {
+      setSelectedWarehouseId(listing.warehouseId ?? "");
       reset({
         title: listing.title,
         description: listing.description ?? undefined,
@@ -187,6 +194,8 @@ export default function EditListingPage() {
         palletLength: listing.palletLength ?? undefined,
         palletWidth: listing.palletWidth ?? undefined,
         palletHeight: listing.palletHeight ?? undefined,
+        nmfcCode: listing.nmfcCode ?? undefined,
+        freightClass: listing.freightClass ?? undefined,
         locationCity: listing.locationCity ?? undefined,
         locationState: listing.locationState ?? undefined,
         locationZip: listing.locationZip ?? undefined,
@@ -217,13 +226,40 @@ export default function EditListingPage() {
     }
   }, [listing, reset]);
 
+  const warehouseChanged =
+    Boolean(selectedWarehouseId) &&
+    selectedWarehouseId !== (listing?.warehouseId ?? "");
+
   const onSubmit = async (data: ListingFormInput) => {
     try {
-      const updateData = data;
+      if (warehouseChanged && selectedWarehouseId) {
+        await assignWarehouseMutation.mutateAsync({
+          listingId,
+          warehouseId: selectedWarehouseId,
+        });
+      }
+
+      // If a warehouse controls origin address, don't resend location overrides that could conflict
+      const updateData: Partial<ListingFormInput> = { ...data };
+      if (selectedWarehouseId || listing?.warehouseId) {
+        delete updateData.locationCity;
+        delete updateData.locationState;
+        delete updateData.locationZip;
+      }
+
       await updateMutation.mutateAsync({
         id: listingId,
         data: updateData,
       });
+
+      await Promise.all([
+        utils.listing.getMyListings.invalidate(),
+        utils.listing.getSellerStats.invalidate(),
+        utils.listing.getForEdit.invalidate({ id: listingId }),
+        utils.listing.getById.invalidate({ id: listingId }),
+        utils.warehouse.list.invalidate(),
+      ]);
+
       toast.success("Listing updated successfully!");
       router.push(`/listings/${listingId}`);
     } catch (err: unknown) {
@@ -669,15 +705,105 @@ export default function EditListingPage() {
               </div>
             </div>
 
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div className="space-y-2">
+                <Label htmlFor="nmfcCode">NMFC Code</Label>
+                <Input
+                  id="nmfcCode"
+                  placeholder="e.g., 37860"
+                  {...register("nmfcCode")}
+                />
+                <p className="text-xs text-muted-foreground">
+                  Optional carrier freight classification code.
+                </p>
+              </div>
+              <div className="space-y-2">
+                <Label htmlFor="edit-freight-class">Freight Class</Label>
+                <Select
+                  value={watchedValues.freightClass || ""}
+                  onValueChange={(v) =>
+                    setValue("freightClass", v, { shouldDirty: true })
+                  }
+                >
+                  <SelectTrigger id="edit-freight-class">
+                    <SelectValue placeholder="Select freight class" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {FREIGHT_CLASS_OPTIONS.map((fc) => (
+                      <SelectItem key={fc} value={fc}>
+                        {fc}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+              </div>
+            </div>
+
             <Separator className="my-4" />
 
             <h3 className="font-medium">Warehouse Location</h3>
-            <div className="grid grid-cols-3 gap-4">
+            {activeWarehouses.length > 0 && (
+              <div className="space-y-2">
+                <Label htmlFor="edit-warehouse-select">
+                  Select Saved Warehouse
+                </Label>
+                <Select
+                  value={selectedWarehouseId || "__manual__"}
+                  onValueChange={(value) => {
+                    if (value === "__manual__") {
+                      setSelectedWarehouseId("");
+                      return;
+                    }
+                    const warehouse = activeWarehouses.find(
+                      (w) => w.id === value
+                    );
+                    if (warehouse) {
+                      setSelectedWarehouseId(warehouse.id);
+                      setValue("locationCity", warehouse.city, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      });
+                      setValue("locationState", warehouse.state, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      });
+                      setValue("locationZip", warehouse.zip, {
+                        shouldDirty: true,
+                        shouldValidate: true,
+                      });
+                    }
+                  }}
+                >
+                  <SelectTrigger id="edit-warehouse-select">
+                    <SelectValue placeholder="Choose a saved warehouse" />
+                  </SelectTrigger>
+                  <SelectContent>
+                    {!listing?.warehouseId && (
+                      <SelectItem value="__manual__">
+                        Enter location manually
+                      </SelectItem>
+                    )}
+                    {activeWarehouses.map((w) => (
+                      <SelectItem key={w.id} value={w.id}>
+                        {w.label} — {w.city}, {w.state} {w.zip}
+                      </SelectItem>
+                    ))}
+                  </SelectContent>
+                </Select>
+                {(selectedWarehouseId || listing?.warehouseId) && (
+                  <p className="text-xs text-muted-foreground">
+                    Origin address is synced from the selected warehouse.
+                  </p>
+                )}
+              </div>
+            )}
+            <div className="grid grid-cols-1 gap-4 sm:grid-cols-3">
               <div className="space-y-2">
                 <Label htmlFor="locationCity">City</Label>
                 <Input
                   id="locationCity"
                   placeholder="Dallas"
+                  readOnly={Boolean(selectedWarehouseId || listing?.warehouseId)}
                   {...register("locationCity")}
                 />
               </div>
@@ -687,6 +813,7 @@ export default function EditListingPage() {
                   id="locationState"
                   placeholder="TX"
                   maxLength={2}
+                  readOnly={Boolean(selectedWarehouseId || listing?.warehouseId)}
                   {...register("locationState")}
                 />
               </div>
@@ -696,6 +823,7 @@ export default function EditListingPage() {
                   id="locationZip"
                   placeholder="75001"
                   maxLength={10}
+                  readOnly={Boolean(selectedWarehouseId || listing?.warehouseId)}
                   {...register("locationZip")}
                 />
                 {errors.locationZip && (
@@ -755,6 +883,11 @@ export default function EditListingPage() {
                     placeholder="4.25"
                     {...register("buyNowPrice", { valueAsNumber: true })}
                   />
+                  {errors.buyNowPrice && (
+                    <p className="text-sm text-destructive">
+                      {errors.buyNowPrice.message}
+                    </p>
+                  )}
                   <p className="text-xs text-muted-foreground">
                     Leave blank if this listing should only move through offers
                     or negotiated checkout.
@@ -794,6 +927,11 @@ export default function EditListingPage() {
                         placeholder="2.00"
                         {...register("floorPrice", { valueAsNumber: true })}
                       />
+                      {errors.floorPrice && (
+                        <p className="text-sm text-destructive">
+                          {errors.floorPrice.message}
+                        </p>
+                      )}
                       <p className="text-xs text-muted-foreground">
                         This minimum is not visible to buyers.
                       </p>
@@ -855,6 +993,11 @@ export default function EditListingPage() {
                             valueAsNumber: true,
                           })}
                         />
+                        {errors.partialQuantityMarkupPercent && (
+                          <p className="text-sm text-destructive">
+                            {errors.partialQuantityMarkupPercent.message}
+                          </p>
+                        )}
                       </div>
                     ) : null}
                   </div>
@@ -900,6 +1043,11 @@ export default function EditListingPage() {
                               valueAsNumber: true,
                             })}
                           />
+                          {errors.automaticMarkdownFloorPercent && (
+                            <p className="text-sm text-destructive">
+                              {errors.automaticMarkdownFloorPercent.message}
+                            </p>
+                          )}
                         </div>
                         <div className="space-y-2">
                           <Label htmlFor="automaticMarkdownIntervalDays">
@@ -915,6 +1063,11 @@ export default function EditListingPage() {
                               valueAsNumber: true,
                             })}
                           />
+                          {errors.automaticMarkdownIntervalDays && (
+                            <p className="text-sm text-destructive">
+                              {errors.automaticMarkdownIntervalDays.message}
+                            </p>
+                          )}
                         </div>
                       </div>
 
@@ -1092,10 +1245,10 @@ export default function EditListingPage() {
                   const isSelected =
                     watchedValues.certifications?.includes(cert.value) ?? false;
                   return (
-                    <Badge
+                    <button
                       key={cert.value}
-                      variant={isSelected ? "default" : "outline"}
-                      className="cursor-pointer"
+                      type="button"
+                      aria-pressed={isSelected}
                       onClick={() => {
                         const current = watchedValues.certifications ?? [];
                         const updated = isSelected
@@ -1103,9 +1256,15 @@ export default function EditListingPage() {
                           : [...current, cert.value];
                         setValue("certifications", updated, { shouldDirty: true });
                       }}
+                      className="rounded-full focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2"
                     >
-                      {cert.label}
-                    </Badge>
+                      <Badge
+                        variant={isSelected ? "default" : "outline"}
+                        className="cursor-pointer select-none"
+                      >
+                        {cert.label}
+                      </Badge>
+                    </button>
                   );
                 })}
               </div>
@@ -1139,15 +1298,18 @@ export default function EditListingPage() {
             variant="outline"
             onClick={() => router.push("/seller/listings")}
           >
-            <ArrowLeft className="mr-2 h-4 w-4" />
+            <ArrowLeft className="mr-2 h-4 w-4" aria-hidden="true" />
             Cancel
           </Button>
 
-          <Button type="submit" disabled={isSubmitting || !isDirty}>
+          <Button
+            type="submit"
+            disabled={isSubmitting || (!isDirty && !warehouseChanged)}
+          >
             {isSubmitting ? (
               <Loader2 className="mr-2 h-4 w-4 animate-spin" />
             ) : (
-              <Save className="mr-2 h-4 w-4" />
+              <Save className="mr-2 h-4 w-4" aria-hidden="true" />
             )}
             Save Changes
           </Button>

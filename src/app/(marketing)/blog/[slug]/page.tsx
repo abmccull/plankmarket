@@ -79,6 +79,10 @@ export default async function BlogPostPage({
   const headings = extractHeadings(post.content);
   const showToc = headings.length >= 3;
 
+  const BASE_URL = (
+    process.env.NEXT_PUBLIC_APP_URL || "https://www.plankmarket.com"
+  ).replace(/\/$/, "");
+
   const jsonLd = {
     "@context": "https://schema.org",
     "@type": "BlogPosting",
@@ -88,7 +92,7 @@ export default async function BlogPostPage({
     author: {
       "@type": "Organization",
       name: "PlankMarket",
-      url: "https://plankmarket.com",
+      url: BASE_URL,
     },
     publisher: {
       "@type": "Organization",
@@ -96,7 +100,7 @@ export default async function BlogPostPage({
     },
     mainEntityOfPage: {
       "@type": "WebPage",
-      "@id": `https://plankmarket.com/blog/${post.slug}`,
+      "@id": `${BASE_URL}/blog/${post.slug}`,
     },
   };
 
@@ -115,19 +119,25 @@ export default async function BlogPostPage({
       />
       <article className="container mx-auto px-4 py-12 sm:py-16">
         {/* Breadcrumbs */}
-        <nav className="flex items-center gap-1.5 text-sm text-muted-foreground mb-8">
+        <nav
+          aria-label="Breadcrumb"
+          className="flex flex-wrap items-center gap-1.5 text-sm text-muted-foreground mb-8"
+        >
           <Link href="/" className="hover:text-foreground transition-colors">
             Home
           </Link>
-          <ChevronRight className="h-3 w-3" />
+          <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
           <Link
             href="/blog"
             className="hover:text-foreground transition-colors"
           >
             Blog
           </Link>
-          <ChevronRight className="h-3 w-3" />
-          <span className="text-foreground truncate max-w-[200px] sm:max-w-none">
+          <ChevronRight className="h-3 w-3 shrink-0" aria-hidden="true" />
+          <span
+            aria-current="page"
+            className="text-foreground truncate max-w-[200px] sm:max-w-none"
+          >
             {post.title}
           </span>
         </nav>

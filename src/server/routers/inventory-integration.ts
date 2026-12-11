@@ -31,6 +31,7 @@ import {
   adminProcedure,
   createTRPCRouter,
   sellerProcedure,
+  strictAdminProcedure,
   strictSellerProcedure,
 } from "../trpc";
 
@@ -750,4 +751,72 @@ export const inventoryIntegrationRouter = createTRPCRouter({
       },
     };
   }),
+
+  adminSetSourceStatus: strictAdminProcedure
+    .input(
+      z.object({
+        sourceId: z.string().uuid(),
+        status: sourceStatusSchema,
+        reason: z.string().trim().min(3).max(500).optional(),
+      }),
+    )
+    .mutation(async ({ ctx, input }) => {
+      return ctx.db.transaction(async (tx) => {
+        const now = new Date();
+        const [current] = await tx
+          .select({
+            id: inventorySources.id,
+            sellerId: inventorySources.sellerId,
+            name: inventorySources.name,
+            status: inventorySources.status,
+          })
+          .from(inventorySources)
+          .where(eq(inventorySources.id, input.sourceId))
+          .for("update");
+        if (!current) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Inventory source not found",
+          });
+        }
+        if (current.status === "revoked" && input.status !== "revoked") {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: "A revoked source cannot be resumed",
+          });
+        }
+        const [updated] = await tx
+          .update(inventorySources)
+          .set({
+            status: input.status,
+            revokedAt: input.status === "revoked" ? now : null,
+            updatedAt: now,
+          })
+          .where(eq(inventorySources.id, current.id))
+          .returning({
+            id: inventorySources.id,
+            sellerId: inventorySources.sellerId,
+            status: inventorySources.status,
+          });
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action:
+            input.status === "revoked"
+              ? "inventory.admin_source_revoked"
+              : "inventory.admin_source_status_changed",
+          entityType: "inventory_source",
+          entityId: current.id,
+          summary: `Admin changed inventory source "${current.name}" from ${current.status} to ${input.status}.`,
+          metadata: {
+            sellerId: current.sellerId,
+            sourceName: current.name,
+            previousStatus: current.status,
+            nextStatus: input.status,
+            reason: input.reason ?? null,
+          },
+        });
+        return updated;
+      });
+    }),
 });

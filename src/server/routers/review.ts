@@ -204,6 +204,13 @@ export const reviewRouter = createTRPCRouter({
         });
       }
 
+      if (review.direction !== "buyer_to_seller") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "You can only respond to reviews written by buyers",
+        });
+      }
+
       if (review.sellerId !== ctx.user.id) {
         throw new TRPCError({
           code: "FORBIDDEN",

@@ -4,9 +4,22 @@ import { getDirectPurchaseUnitPrice } from "@/lib/listing-pricing";
 import type { SearchFilters } from "@/types";
 
 const WIDTH_TOLERANCE = 0.1;
-const THICKNESS_TOLERANCE = 0.1;
+const THICKNESS_TOLERANCE = 0.005;
 const WEAR_LAYER_TOLERANCE = 0.02;
 const EARTH_RADIUS_MILES = 3_959;
+const PLACEHOLDER_ADDRESS_VALUES = new Set(["pending verification"]);
+
+export interface SavedSearchMatchWarehouse {
+  id?: string | null;
+  sellerId?: string | null;
+  active?: boolean | null;
+  address?: string | null;
+  city?: string | null;
+  state?: string | null;
+  zip?: string | null;
+  contactName?: string | null;
+  phone?: string | null;
+}
 
 export interface SavedSearchMatchListing {
   title: string;
@@ -27,9 +40,13 @@ export interface SavedSearchMatchListing {
   certifications?: readonly string[] | null;
   totalSqFt: number;
   brand?: string | null;
+  modelNumber?: string | null;
+  sellerId?: string | null;
   sellerVerificationStatus?: string | null;
   businessAddress?: string | null;
   phone?: string | null;
+  warehouseId?: string | null;
+  warehouse?: SavedSearchMatchWarehouse | null;
   locationCity?: string | null;
   locationZip?: string | null;
   freightClass?: string | null;
@@ -51,8 +68,18 @@ function hasText(value: string | null | undefined): boolean {
   return typeof value === "string" && value.trim().length > 0;
 }
 
+function isValidOriginAddress(value: string | null | undefined): boolean {
+  const normalized = value?.trim();
+  if (!normalized) return false;
+  return !PLACEHOLDER_ADDRESS_VALUES.has(normalized.toLowerCase());
+}
+
+function isValidOriginPhone(value: string | null | undefined): boolean {
+  return (value?.trim().length ?? 0) >= 7;
+}
+
 function isPublicFreightQuoteReady(listing: SavedSearchMatchListing): boolean {
-  return Boolean(
+  const hasListingFreightFields = Boolean(
     listing.palletWeight != null &&
       listing.palletLength != null &&
       listing.palletWidth != null &&
@@ -63,9 +90,31 @@ function isPublicFreightQuoteReady(listing: SavedSearchMatchListing): boolean {
       hasText(listing.freightClass) &&
       listing.totalPallets != null &&
       listing.sqFtPerBox != null &&
-      listing.boxesPerPallet != null &&
-      hasText(listing.businessAddress) &&
-      hasText(listing.phone),
+      listing.boxesPerPallet != null,
+  );
+  if (!hasListingFreightFields) {
+    return false;
+  }
+
+  if (listing.warehouseId || listing.warehouse) {
+    const warehouse = listing.warehouse;
+    return Boolean(
+      warehouse &&
+        warehouse.active === true &&
+        (!listing.warehouseId || !warehouse.id || warehouse.id === listing.warehouseId) &&
+        (!listing.sellerId || !warehouse.sellerId || warehouse.sellerId === listing.sellerId) &&
+        isValidOriginAddress(warehouse.address) &&
+        hasText(warehouse.city) &&
+        hasText(warehouse.state) &&
+        hasText(warehouse.zip) &&
+        hasText(warehouse.contactName) &&
+        isValidOriginPhone(warehouse.phone),
+    );
+  }
+
+  return (
+    isValidOriginAddress(listing.businessAddress) &&
+    isValidOriginPhone(listing.phone)
   );
 }
 
@@ -85,6 +134,21 @@ function matchesNumericSelection(
     !selected?.length ||
     (value != null &&
       selected.some((candidate) => Math.abs(candidate - value) <= tolerance))
+  );
+}
+
+function matchesWidthSelection(
+  selected: readonly number[] | undefined,
+  value: number | null | undefined,
+): boolean {
+  return (
+    !selected?.length ||
+    (value != null &&
+      selected.some((candidate) =>
+        candidate === 9
+          ? value >= 9
+          : Math.abs(candidate - value) <= WIDTH_TOLERANCE,
+      ))
   );
 }
 
@@ -121,17 +185,20 @@ export function listingMatchesSavedSearch(
   filters: SearchFilters,
 ): boolean {
   if (filters.query?.trim()) {
-    const query = filters.query.trim().toLocaleLowerCase();
+    const tokens = [
+      ...new Set(filters.query.trim().toLocaleLowerCase().split(/\s+/)),
+    ];
     const searchable = [
       listing.title,
       listing.description,
       listing.brand,
       listing.species,
+      listing.modelNumber,
     ]
       .filter((value): value is string => typeof value === "string")
       .join(" ")
       .toLocaleLowerCase();
-    if (!searchable.includes(query)) return false;
+    if (!tokens.every((token) => searchable.includes(token))) return false;
   }
 
   if (!includesSelected(filters.materialType, listing.materialType)) {
@@ -144,7 +211,7 @@ export function listingMatchesSavedSearch(
   if (!includesSelected(filters.state, listing.locationState)) return false;
 
   if (
-    !matchesNumericSelection(filters.width, listing.width, WIDTH_TOLERANCE) ||
+    !matchesWidthSelection(filters.width, listing.width) ||
     !matchesNumericSelection(
       filters.thickness,
       listing.thickness,

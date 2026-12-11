@@ -37,6 +37,38 @@ describe("isPro", () => {
 
     vi.useRealTimers();
   });
+
+  it("caps past_due Pro access to the 7-day grace window when proExpiresAt is set", () => {
+    const now = new Date("2026-07-31T12:00:00.000Z");
+
+    expect(
+      isPro(
+        {
+          proStatus: "past_due",
+          proExpiresAt: new Date("2026-08-05T12:00:00.000Z"),
+        },
+        now,
+      ),
+    ).toBe(true);
+    expect(
+      isPro(
+        {
+          proStatus: "past_due",
+          proExpiresAt: new Date("2026-07-30T12:00:00.000Z"),
+        },
+        now,
+      ),
+    ).toBe(false);
+    expect(
+      isPro(
+        {
+          proStatus: "past_due",
+          proExpiresAt: new Date("2026-08-20T12:00:00.000Z"),
+        },
+        now,
+      ),
+    ).toBe(false);
+  });
 });
 
 describe("resolveBillingInterval", () => {

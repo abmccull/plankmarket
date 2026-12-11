@@ -143,7 +143,6 @@ export default function ForBuyersPage() {
                 alt="Light oak flooring installed in a modern living space"
                 fill
                 className="object-cover"
-                priority
               />
               <div className="absolute inset-0 bg-gradient-to-t from-primary/30 to-transparent" aria-hidden="true" />
             </div>
@@ -232,13 +231,20 @@ export default function ForBuyersPage() {
             <CardContent className="space-y-4">
               <dl className="space-y-2 rounded-lg bg-muted/40 p-4 text-sm">
                 <div className="flex justify-between gap-4">
-                  <dt>Inventory subtotal</dt><dd>$10,000</dd>
+                  <dt>Inventory subtotal</dt>
+                  <dd>{PUBLIC_COMMERCIAL_COPY.exampleOrder.inventorySubtotal}</dd>
                 </div>
                 <div className="flex justify-between gap-4">
-                  <dt>Buyer fee ({PUBLIC_COMMERCIAL_COPY.buyerMarketplaceFeePercent}%)</dt><dd>$500</dd>
+                  <dt>Buyer fee ({PUBLIC_COMMERCIAL_COPY.buyerMarketplaceFeePercent}%)</dt>
+                  <dd>{PUBLIC_COMMERCIAL_COPY.exampleOrder.buyerFee}</dd>
+                </div>
+                <div className="flex justify-between gap-4">
+                  <dt>Example quoted freight</dt>
+                  <dd>{PUBLIC_COMMERCIAL_COPY.exampleOrder.quotedFreight}</dd>
                 </div>
                 <div className="flex justify-between gap-4 border-t pt-2 font-semibold">
-                  <dt>Before freight</dt><dd>$10,500</dd>
+                  <dt>Buyer total before tax</dt>
+                  <dd>{PUBLIC_COMMERCIAL_COPY.exampleOrder.buyerTotal}</dd>
                 </div>
               </dl>
               <p className="text-sm text-muted-foreground">
@@ -261,8 +267,22 @@ export default function ForBuyersPage() {
             <div className="mt-5 divide-y rounded-xl border">
               {FAQS.map((faq) => (
                 <details key={faq.question} className="group p-5">
-                  <summary className="cursor-pointer list-none pr-6 font-semibold marker:content-none">
-                    {faq.question}
+                  <summary className="flex cursor-pointer list-none items-center justify-between gap-4 font-semibold marker:content-none focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 rounded-md">
+                    <span>{faq.question}</span>
+                    <span
+                      className="shrink-0 w-5 h-5 rounded-full border border-border flex items-center justify-center text-muted-foreground group-open:rotate-180 transition-transform duration-200"
+                      aria-hidden="true"
+                    >
+                      <svg width="12" height="12" viewBox="0 0 12 12" fill="none">
+                        <path
+                          d="M2 4l4 4 4-4"
+                          stroke="currentColor"
+                          strokeWidth="1.5"
+                          strokeLinecap="round"
+                          strokeLinejoin="round"
+                        />
+                      </svg>
+                    </span>
                   </summary>
                   <p className="mt-3 text-sm leading-relaxed text-muted-foreground">
                     {faq.answer}

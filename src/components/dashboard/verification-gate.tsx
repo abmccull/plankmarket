@@ -111,7 +111,7 @@ export function VerificationGate({ children }: VerificationGateProps) {
   }
 
   const ctaHref =
-    user.role === "seller" ? "/seller/verification" : "/buyer/settings";
+    user.role === "seller" ? "/seller/verification" : "/buyer/verification";
   const ctaText =
     user.role === "seller"
       ? "Submit Seller Verification"

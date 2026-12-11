@@ -66,6 +66,8 @@ export interface CalculateOrderTaxInput {
   shipTo: TaxAddress;
   sellerStripeAccountId?: string | null;
   sellerTaxRegisteredStates?: readonly string[] | null;
+  buyerTaxExempt?: boolean;
+  buyerTaxIds?: Stripe.Tax.CalculationCreateParams.CustomerDetails.TaxId[] | null;
 }
 
 export interface StripeTaxCalculationClient {
@@ -304,6 +306,8 @@ export function buildStripeTaxCalculationRequest(params: {
       params.policy.mode === "connected_account_liable"
         ? params.input.sellerStripeAccountId ?? null
         : null,
+    buyerTaxExempt: Boolean(params.input.buyerTaxExempt),
+    buyerTaxIds: params.input.buyerTaxIds ?? [],
   };
   const inputFingerprint = stableTaxInputFingerprint(canonicalInput);
   const idempotencyKey = `order-tax:v${params.policy.version}:${inputFingerprint}`;
@@ -319,6 +323,12 @@ export function buildStripeTaxCalculationRequest(params: {
         state: shipTo.state,
         postal_code: shipTo.postalCode,
       },
+      ...(params.input.buyerTaxExempt
+        ? { taxability_override: "customer_exempt" as const }
+        : {}),
+      ...(params.input.buyerTaxIds && params.input.buyerTaxIds.length > 0
+        ? { tax_ids: params.input.buyerTaxIds }
+        : {}),
     },
     ship_from_details: {
       address: {
@@ -424,12 +434,24 @@ export async function calculateOrderTax(
     );
   }
 
-  const registrations = await stripeClient.tax.registrations.list(
+  const registrationListCall = stripeClient.tax.registrations.list(
     { status: "active", limit: 100 },
     built.registrationRequestOptions,
   );
+  const allRegistrations =
+    typeof (
+      registrationListCall as unknown as { autoPagingToArray?: unknown }
+    )?.autoPagingToArray === "function"
+      ? await (
+          registrationListCall as unknown as {
+            autoPagingToArray: (opts?: {
+              limit?: number;
+            }) => Promise<Stripe.Tax.Registration[]>;
+          }
+        ).autoPagingToArray({ limit: 1000 })
+      : (await registrationListCall).data;
   const matchingRegistrations = activeUsStateRegistrations(
-    registrations.data,
+    allRegistrations,
     built.shipTo.state,
   );
   if (matchingRegistrations.length === 0) {

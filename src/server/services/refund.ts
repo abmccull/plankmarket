@@ -87,6 +87,7 @@ interface LockedRefundOrder {
   transferReversedAmount: number;
   refundedAmount: number | null;
   sellerFreightContribution: number;
+  taxAmount?: number | null;
   taxLiability: typeof orders.$inferSelect.taxLiability;
   taxReversalStatus: typeof orders.$inferSelect.taxReversalStatus;
   notes: string | null;
@@ -182,7 +183,11 @@ interface WeightedCentBucket<K extends string> {
   weightCents: number;
 }
 
-type ChargeAllocationKey = "subtotal" | "buyerFee" | "buyerFreightCharge";
+type ChargeAllocationKey =
+  | "subtotal"
+  | "buyerFee"
+  | "buyerFreightCharge"
+  | "taxAmount";
 type SellerAllocationKey =
   | "subtotalRecovery"
   | "sellerFeeRelief"
@@ -280,6 +285,7 @@ export function calculateRefundAllocationSnapshot(params: {
   subtotalCents: number;
   buyerFeeCents: number;
   buyerFreightChargeCents: number;
+  taxAmountCents?: number;
   sellerFeeCents: number;
   sellerStripeFeeCents: number;
   sellerFreightContributionCents: number;
@@ -307,6 +313,7 @@ export function calculateRefundAllocationSnapshot(params: {
         key: "buyerFreightCharge",
         weightCents: params.buyerFreightChargeCents,
       },
+      { key: "taxAmount", weightCents: params.taxAmountCents ?? 0 },
     ],
   });
 
@@ -424,6 +431,9 @@ function diffRefundAllocationSnapshots(
       buyerFreightCharge:
         current.buyerChargeAllocation.buyerFreightCharge -
         previous.buyerChargeAllocation.buyerFreightCharge,
+      taxAmount:
+        current.buyerChargeAllocation.taxAmount -
+        previous.buyerChargeAllocation.taxAmount,
     },
     sellerAllocation: {
       subtotalRecovery:
@@ -467,6 +477,9 @@ function buildRefundAllocationAuditNote(params: {
     `buyer subtotal ${formatCents(delta.buyerChargeAllocation.subtotal)}`,
     `buyer fee ${formatCents(delta.buyerChargeAllocation.buyerFee)}`,
     `buyer freight ${formatCents(delta.buyerChargeAllocation.buyerFreightCharge)}`,
+    ...(delta.buyerChargeAllocation.taxAmount > 0
+      ? [`buyer tax ${formatCents(delta.buyerChargeAllocation.taxAmount)}`]
+      : []),
     `seller payout reversal ${formatCents(delta.sellerAllocation.netPayoutReductionCents)}`,
     `seller fee relief ${formatCents(delta.sellerAllocation.sellerFeeRelief)}`,
     `seller processing relief ${formatCents(delta.sellerAllocation.sellerStripeFeeRelief)}`,
@@ -641,6 +654,7 @@ async function reverseSeparateTransfer(params: {
           buyerFreightChargeCents: Math.round(
             Number(params.order.buyerFreightCharge) * 100,
           ),
+          taxAmountCents: Math.round(Number(params.order.taxAmount ?? 0) * 100),
           sellerFeeCents: Math.round(Number(params.order.sellerFee) * 100),
           sellerStripeFeeCents: Math.round(
             Number(params.order.sellerStripeFee) * 100,
@@ -724,6 +738,7 @@ async function lockRefundOrder(
       transferReversedAmount: orders.transferReversedAmount,
       refundedAmount: orders.refundedAmount,
       sellerFreightContribution: orders.sellerFreightContribution,
+      taxAmount: orders.taxAmount,
       taxLiability: orders.taxLiability,
       taxReversalStatus: orders.taxReversalStatus,
       notes: orders.notes,
@@ -787,12 +802,48 @@ async function persistRefundAttemptState(params: {
   providerStatus: string | null;
   state: Exclude<OrderRefundState, "succeeded">;
   reason?: string;
+  transferId?: string;
+  transferReversalId?: string;
+  transferReversedAmountCents?: number;
+  transferAmountCents?: number;
 }): Promise<void> {
+  const hasTransferReversalUpdate =
+    params.transferId !== undefined ||
+    params.transferReversalId !== undefined ||
+    params.transferAmountCents !== undefined;
+  const adjustedSellerPayout =
+    params.transferAmountCents !== undefined &&
+    params.transferReversedAmountCents !== undefined
+      ? Math.max(
+          0,
+          (params.transferAmountCents - params.transferReversedAmountCents) /
+            100,
+        )
+      : undefined;
+
   await params.tx
     .update(orders)
     .set({
       paymentStatus: params.state,
       stripeRefundId: params.stripeRefundId,
+      ...(hasTransferReversalUpdate
+        ? {
+            stripeTransferId:
+              params.transferId ?? params.order.stripeTransferId,
+            stripeTransferReversalId:
+              params.transferReversalId ??
+              params.order.stripeTransferReversalId,
+            ...(params.transferReversedAmountCents !== undefined
+              ? {
+                  transferReversedAmount:
+                    params.transferReversedAmountCents / 100,
+                }
+              : {}),
+            ...(adjustedSellerPayout !== undefined
+              ? { sellerPayout: adjustedSellerPayout }
+              : {}),
+          }
+        : {}),
       notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${formatRefundAttemptSummary({
         state: params.state,
         stripeRefundId: params.stripeRefundId,
@@ -816,9 +867,12 @@ async function persistRefundState(params: {
   transferReversalId?: string;
   transferReversedAmountCents: number;
   transferAmountCents?: number;
+  paymentStatusOverride?: string;
+  orderStatusOverride?: typeof orders.$inferSelect.status;
   escrowStatusOverride?: string;
   allowInventoryRelease?: boolean;
   preserveSellerPayout?: boolean;
+  suppressNotifications?: boolean;
   allocationAuditNote?: string;
 }): Promise<void> {
   const fullAmountCents = Math.round(Number(params.order.totalPrice) * 100);
@@ -851,8 +905,12 @@ async function persistRefundState(params: {
   await params.tx
     .update(orders)
     .set({
-      paymentStatus: isFullRefund ? "refunded" : "partially_refunded",
-      status: isFullRefund ? "refunded" : params.order.status,
+      paymentStatus:
+        params.paymentStatusOverride ??
+        (isFullRefund ? "refunded" : "partially_refunded"),
+      status:
+        params.orderStatusOverride ??
+        (isFullRefund ? "refunded" : params.order.status),
       escrowStatus:
         params.escrowStatusOverride ??
         (isFullRefund
@@ -893,24 +951,26 @@ async function persistRefundState(params: {
     });
   }
 
-  await params.tx.insert(notifications).values([
-    {
-      userId: params.order.buyerId,
-      type: "system" as const,
-      title: "Refund Processed",
-      message: `A ${isFullRefund ? "full" : "partial"} refund of ${refundAmountFormatted} has been issued for order ${params.order.orderNumber}.${params.reason ? ` Reason: ${params.reason}` : ""}`,
-      data: { orderId: params.order.id },
-      read: false,
-    },
-    {
-      userId: params.order.sellerId,
-      type: "system" as const,
-      title: "Order Refunded",
-      message: `A ${isFullRefund ? "full" : "partial"} refund of ${refundAmountFormatted} has been issued for order ${params.order.orderNumber}.${params.reason ? ` Reason: ${params.reason}` : ""}`,
-      data: { orderId: params.order.id },
-      read: false,
-    },
-  ]);
+  if (!params.suppressNotifications && params.refundDeltaCents > 0) {
+    await params.tx.insert(notifications).values([
+      {
+        userId: params.order.buyerId,
+        type: "system" as const,
+        title: "Refund Processed",
+        message: `A ${isFullRefund ? "full" : "partial"} refund of ${refundAmountFormatted} has been issued for order ${params.order.orderNumber}.${params.reason ? ` Reason: ${params.reason}` : ""}`,
+        data: { orderId: params.order.id },
+        read: false,
+      },
+      {
+        userId: params.order.sellerId,
+        type: "system" as const,
+        title: "Order Refunded",
+        message: `A ${isFullRefund ? "full" : "partial"} refund of ${refundAmountFormatted} has been issued for order ${params.order.orderNumber}.${params.reason ? ` Reason: ${params.reason}` : ""}`,
+        data: { orderId: params.order.id },
+        read: false,
+      },
+    ]);
+  }
 }
 
 /**
@@ -927,6 +987,19 @@ export async function processOrderRefund({
   reason,
   adminAlert,
 }: ProcessOrderRefundParams): Promise<RefundResult> {
+  let executedReversal: {
+    order: LockedRefundOrder;
+    transferId?: string;
+    reversalId?: string;
+    reversedAmountCents: number;
+    transferAmountCents?: number;
+  } | null = null;
+  let executedRefund: {
+    id: string;
+    status: string | null;
+    amountCents: number;
+  } | null = null;
+
   try {
     const result = await db.transaction(async (tx) => {
     const order = await lockRefundOrder(tx, orderId);
@@ -991,6 +1064,18 @@ export async function processOrderRefund({
         "Partial refunds are not supported before seller payout. Issue a full cancellation/refund instead.",
       );
     }
+    if (
+      requiresManualFreightAllocation({
+        sellerFreightContribution: order.sellerFreightContribution,
+        cumulativeRecoveryCents: cumulativeRefundCents,
+        fullAmountCents,
+      })
+    ) {
+      throw new ManualFreightAllocationRequiredError(order.id);
+    }
+    const initialReversedAmountCents = Math.round(
+      Number(order.transferReversedAmount) * 100,
+    );
     let reversal: {
       transferId?: string;
       reversalId?: string;
@@ -999,9 +1084,7 @@ export async function processOrderRefund({
     } = {
       transferId: resolvedTransfer?.id ?? order.stripeTransferId ?? undefined,
       reversalId: order.stripeTransferReversalId ?? undefined,
-      reversedAmountCents: Math.round(
-        Number(order.transferReversedAmount) * 100,
-      ),
+      reversedAmountCents: initialReversedAmountCents,
       transferAmountCents: resolvedTransfer
         ? resolvedTransfer.amount
         : undefined,
@@ -1019,6 +1102,20 @@ export async function processOrderRefund({
         resolvedTransfer,
         expectedSourceChargeId,
       });
+      if (
+        reversal.reversedAmountCents > initialReversedAmountCents ||
+        (reversal.reversalId &&
+          reversal.reversalId !== order.stripeTransferReversalId) ||
+        (reversal.transferId && reversal.transferId !== order.stripeTransferId)
+      ) {
+        executedReversal = {
+          order,
+          transferId: reversal.transferId,
+          reversalId: reversal.reversalId,
+          reversedAmountCents: reversal.reversedAmountCents,
+          transferAmountCents: reversal.transferAmountCents,
+        };
+      }
     }
     const refund = await stripe.refunds.create(
       {
@@ -1035,8 +1132,13 @@ export async function processOrderRefund({
         idempotencyKey: `order-refund:${order.id}:${cumulativeRefundCents}`,
       },
     );
-
     const providerStatus = normalizeStripeRefundStatus(refund.status);
+    executedRefund = {
+      id: refund.id,
+      status: providerStatus,
+      amountCents: refundAmountCents,
+    };
+
     const state = mapRefundStateFromStripeStatus(providerStatus);
     if (state !== "succeeded") {
       await persistRefundAttemptState({
@@ -1047,11 +1149,16 @@ export async function processOrderRefund({
         providerStatus,
         state,
         reason,
+        transferId: reversal.transferId,
+        transferReversalId: reversal.reversalId,
+        transferReversedAmountCents: reversal.reversedAmountCents,
+        transferAmountCents: reversal.transferAmountCents,
       });
 
       return {
         refundId: refund.id,
         amountRefunded: refundAmountCents / 100,
+        transferReversalId: reversal.reversalId,
         state,
         providerStatus,
       };
@@ -1073,6 +1180,20 @@ export async function processOrderRefund({
         resolvedTransfer,
         expectedSourceChargeId,
       });
+      if (
+        reversal.reversedAmountCents > initialReversedAmountCents ||
+        (reversal.reversalId &&
+          reversal.reversalId !== order.stripeTransferReversalId) ||
+        (reversal.transferId && reversal.transferId !== order.stripeTransferId)
+      ) {
+        executedReversal = {
+          order,
+          transferId: reversal.transferId,
+          reversalId: reversal.reversalId,
+          reversedAmountCents: reversal.reversedAmountCents,
+          transferAmountCents: reversal.transferAmountCents,
+        };
+      }
     }
     const allocationAuditNote =
       Number(order.sellerFreightContribution) > 0 &&
@@ -1084,6 +1205,7 @@ export async function processOrderRefund({
               buyerFreightChargeCents: Math.round(
                 Number(order.buyerFreightCharge) * 100,
               ),
+              taxAmountCents: Math.round(Number(order.taxAmount ?? 0) * 100),
               sellerFeeCents: Math.round(Number(order.sellerFee) * 100),
               sellerStripeFeeCents: Math.round(
                 Number(order.sellerStripeFee) * 100,
@@ -1101,6 +1223,7 @@ export async function processOrderRefund({
               buyerFreightChargeCents: Math.round(
                 Number(order.buyerFreightCharge) * 100,
               ),
+              taxAmountCents: Math.round(Number(order.taxAmount ?? 0) * 100),
               sellerFeeCents: Math.round(Number(order.sellerFee) * 100),
               sellerStripeFeeCents: Math.round(
                 Number(order.sellerStripeFee) * 100,
@@ -1188,6 +1311,7 @@ export async function processOrderRefund({
         amountCents: Math.round(result.amountRefunded * 100),
         details: {
           providerStatus: result.providerStatus,
+          transferReversalId: result.transferReversalId ?? null,
         },
       });
     }
@@ -1199,6 +1323,66 @@ export async function processOrderRefund({
         .set({ lastError: error.message, updatedAt: new Date() })
         .where(eq(shipments.orderId, orderId));
     }
+    const reversalSnapshot = executedReversal as {
+      order: LockedRefundOrder;
+      transferId?: string;
+      reversalId?: string;
+      reversedAmountCents: number;
+      transferAmountCents?: number;
+    } | null;
+    const refundSnapshot = executedRefund as {
+      id: string;
+      status: string | null;
+      amountCents: number;
+    } | null;
+    if (reversalSnapshot || refundSnapshot) {
+      const adjustedSellerPayout =
+        reversalSnapshot &&
+        reversalSnapshot.transferAmountCents !== undefined
+          ? Math.max(
+              0,
+              (reversalSnapshot.transferAmountCents -
+                reversalSnapshot.reversedAmountCents) /
+                100,
+            )
+          : undefined;
+      const recoveryNote = `[Refund attempt rolled back after provider side effect: ${
+        reversalSnapshot?.reversalId
+          ? `transfer reversal ${reversalSnapshot.reversalId} ($${(
+              reversalSnapshot.reversedAmountCents / 100
+            ).toFixed(2)})`
+          : "no transfer reversal"
+      }${
+        refundSnapshot
+          ? `; Stripe refund ${refundSnapshot.id} (${refundSnapshot.status ?? "unknown"})`
+          : ""
+      }; error: ${error instanceof Error ? error.message : "Unknown refund failure"}]`;
+      await db
+        .update(orders)
+        .set({
+          paymentStatus: "reconciliation_required",
+          escrowStatus: "disputed",
+          ...(reversalSnapshot
+            ? {
+                stripeTransferId:
+                  reversalSnapshot.transferId ??
+                  reversalSnapshot.order.stripeTransferId,
+                stripeTransferReversalId:
+                  reversalSnapshot.reversalId ??
+                  reversalSnapshot.order.stripeTransferReversalId,
+                transferReversedAmount:
+                  reversalSnapshot.reversedAmountCents / 100,
+                ...(adjustedSellerPayout !== undefined
+                  ? { sellerPayout: adjustedSellerPayout }
+                  : {}),
+              }
+            : {}),
+          ...(refundSnapshot ? { stripeRefundId: refundSnapshot.id } : {}),
+          notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${recoveryNote})`,
+          updatedAt: new Date(),
+        })
+        .where(eq(orders.id, orderId));
+    }
     await openReconciliationCase(db, {
       caseKey: `refund-failure:${orderId}`,
       type: "refund_failure",
@@ -1208,9 +1392,18 @@ export async function processOrderRefund({
       summary:
         error instanceof Error ? error.message : "Unknown refund failure",
       orderId,
+      externalReference:
+        refundSnapshot?.id ?? reversalSnapshot?.reversalId ?? null,
       details: {
         requestedAmountCents: amountCents ?? null,
         errorType: error instanceof Error ? error.name : "UnknownError",
+        manualAllocationRequired:
+          error instanceof ManualFreightAllocationRequiredError,
+        transferId: reversalSnapshot?.transferId ?? null,
+        transferReversalId: reversalSnapshot?.reversalId ?? null,
+        transferReversedAmountCents:
+          reversalSnapshot?.reversedAmountCents ?? null,
+        stripeRefundId: refundSnapshot?.id ?? null,
       },
     });
     throw error;
@@ -1435,13 +1628,29 @@ export async function reconcileOrderRefundFromStripe({
       fullAmountCents,
       refundedAmountCents,
     );
-    if (targetRefundedCents <= alreadyRefundedCents) {
+    if (
+      targetRefundedCents <= alreadyRefundedCents &&
+      order.paymentStatus !== "reconciliation_required"
+    ) {
+      return { updated: false };
+    }
+    if (targetRefundedCents <= 0) {
       return { updated: false };
     }
 
-    const refundDeltaCents = targetRefundedCents - alreadyRefundedCents;
+    const refundDeltaCents = Math.max(
+      0,
+      targetRefundedCents - alreadyRefundedCents,
+    );
     const isFullRefund = targetRefundedCents >= fullAmountCents;
-    let manualReviewReason: string | null = null;
+    const manualAllocationRequired = requiresManualFreightAllocation({
+      sellerFreightContribution: order.sellerFreightContribution,
+      cumulativeRecoveryCents: targetRefundedCents,
+      fullAmountCents,
+    });
+    let manualReviewReason: string | null = manualAllocationRequired
+      ? SELLER_FUNDED_FREIGHT_PARTIAL_RECOVERY_REASON
+      : null;
     let freightCancellationFailed = false;
     let transferReversalFailed = false;
     if (
@@ -1453,9 +1662,12 @@ export async function reconcileOrderRefundFromStripe({
         await cancelPriority1ShipmentForOrder(order.id, tx);
       } catch (error) {
         freightCancellationFailed = true;
-        manualReviewReason = `Stripe refund is recorded, but freight cancellation failed: ${
+        const freightFailure = `Stripe refund is recorded, but freight cancellation failed: ${
           error instanceof Error ? error.message : "Unknown cancellation error"
         }`;
+        manualReviewReason = manualReviewReason
+          ? `${manualReviewReason}; ${freightFailure}`
+          : freightFailure;
       }
     }
 
@@ -1471,34 +1683,42 @@ export async function reconcileOrderRefundFromStripe({
         Number(order.transferReversedAmount) * 100,
       ),
     };
-    try {
-      const paymentIntent = await retrieveValidatedOrderPaymentIntent({
-        order,
-        fullAmountCents,
-      });
-      reversal = await reverseSeparateTransfer({
-        order,
-        fullAmountCents,
-        cumulativeRecoveryCents: targetRefundedCents,
-        expectedSourceChargeId: paymentIntent
-          ? extractPaymentIntentSourceChargeId(paymentIntent)
-          : undefined,
-      });
-    } catch (error) {
-      transferReversalFailed = true;
-      const reversalFailure = `Stripe refund is recorded, but seller transfer reversal failed: ${
-        error instanceof Error ? error.message : "Unknown reversal error"
-      }`;
-      manualReviewReason = manualReviewReason
-        ? `${manualReviewReason}; ${reversalFailure}`
-        : reversalFailure;
+    if (!manualAllocationRequired) {
+      try {
+        const paymentIntent = await retrieveValidatedOrderPaymentIntent({
+          order,
+          fullAmountCents,
+        });
+        reversal = await reverseSeparateTransfer({
+          order,
+          fullAmountCents,
+          cumulativeRecoveryCents: targetRefundedCents,
+          expectedSourceChargeId: paymentIntent
+            ? extractPaymentIntentSourceChargeId(paymentIntent)
+            : undefined,
+        });
+      } catch (error) {
+        transferReversalFailed = true;
+        const reversalFailure = `Stripe refund is recorded, but seller transfer reversal failed: ${
+          error instanceof Error ? error.message : "Unknown reversal error"
+        }`;
+        manualReviewReason = manualReviewReason
+          ? `${manualReviewReason}; ${reversalFailure}`
+          : reversalFailure;
+      }
     }
-    if (!isFullRefund && reversal.transferAmountCents === undefined) {
+    if (
+      !isFullRefund &&
+      !manualAllocationRequired &&
+      !transferReversalFailed &&
+      reversal.transferAmountCents === undefined
+    ) {
       manualReviewReason = manualReviewReason
         ? `${manualReviewReason}; Stripe recorded a partial refund before seller payout. The remaining payout requires manual reconciliation.`
         : "Stripe recorded a partial refund before seller payout. The remaining payout requires manual reconciliation.";
     }
     const allocationAuditNote =
+      !manualAllocationRequired &&
       Number(order.sellerFreightContribution) > 0 &&
       reversal.transferAmountCents !== undefined
         ? buildRefundAllocationAuditNote({
@@ -1508,6 +1728,7 @@ export async function reconcileOrderRefundFromStripe({
               buyerFreightChargeCents: Math.round(
                 Number(order.buyerFreightCharge) * 100,
               ),
+              taxAmountCents: Math.round(Number(order.taxAmount ?? 0) * 100),
               sellerFeeCents: Math.round(Number(order.sellerFee) * 100),
               sellerStripeFeeCents: Math.round(
                 Number(order.sellerStripeFee) * 100,
@@ -1525,6 +1746,7 @@ export async function reconcileOrderRefundFromStripe({
               buyerFreightChargeCents: Math.round(
                 Number(order.buyerFreightCharge) * 100,
               ),
+              taxAmountCents: Math.round(Number(order.taxAmount ?? 0) * 100),
               sellerFeeCents: Math.round(Number(order.sellerFee) * 100),
               sellerStripeFeeCents: Math.round(
                 Number(order.sellerStripeFee) * 100,
@@ -1538,24 +1760,33 @@ export async function reconcileOrderRefundFromStripe({
             }),
           })
         : undefined;
+    const requiresFinancialReconciliation =
+      transferReversalFailed || manualAllocationRequired;
     await persistRefundState({
       tx,
       order,
-      cumulativeRefundCents: transferReversalFailed
-        ? alreadyRefundedCents
-        : targetRefundedCents,
-      refundDeltaCents: transferReversalFailed ? 0 : refundDeltaCents,
+      cumulativeRefundCents: targetRefundedCents,
+      refundDeltaCents,
       stripeRefundId: stripeRefundId ?? `external-${targetRefundedCents}`,
       reason,
       transferId: reversal.transferId,
       transferReversalId: reversal.reversalId,
       transferReversedAmountCents: reversal.reversedAmountCents,
       transferAmountCents: reversal.transferAmountCents,
+      paymentStatusOverride: requiresFinancialReconciliation
+        ? "reconciliation_required"
+        : undefined,
+      orderStatusOverride: requiresFinancialReconciliation
+        ? order.status
+        : undefined,
       escrowStatusOverride:
-        transferReversalFailed || (!isFullRefund && manualReviewReason)
+        requiresFinancialReconciliation || (!isFullRefund && manualReviewReason)
           ? "disputed"
           : undefined,
-      allowInventoryRelease: !freightCancellationFailed,
+      preserveSellerPayout: requiresFinancialReconciliation,
+      allowInventoryRelease:
+        !freightCancellationFailed && !requiresFinancialReconciliation,
+      suppressNotifications: requiresFinancialReconciliation,
       allocationAuditNote,
     });
 
@@ -1589,7 +1820,7 @@ export async function reconcileOrderRefundFromStripe({
     return {
       updated: true,
       manualReviewRequired: Boolean(manualReviewReason),
-      manualAllocationRequired: false,
+      manualAllocationRequired,
       manualReviewReason: manualReviewReason ?? undefined,
     };
   });

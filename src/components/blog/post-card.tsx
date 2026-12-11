@@ -34,8 +34,8 @@ export function PostCard({ post }: { post: BlogPostMeta }) {
               <Clock className="h-3 w-3" />
               {post.readingTime} min read
             </span>
-            <span className="flex items-center gap-1 text-primary opacity-0 group-hover:opacity-100 transition-opacity">
-              Read more <ArrowRight className="h-3 w-3" />
+            <span className="flex items-center gap-1 text-primary sm:opacity-0 sm:group-hover:opacity-100 sm:group-focus-visible:opacity-100 transition-opacity">
+              Read more <ArrowRight className="h-3 w-3" aria-hidden="true" />
             </span>
           </div>
         </CardContent>

@@ -13,7 +13,7 @@ const isLiveProduction =
  */
 const isPrelaunch = (() => {
   const raw = process.env.PLANKMARKET_PRELAUNCH;
-  if (raw === undefined || raw === "") {
+  if (raw === undefined || raw.trim() === "") {
     return true;
   }
   return !["false", "0", "no", "off"].includes(raw.trim().toLowerCase());
@@ -55,6 +55,7 @@ export const env = createEnv({
       .regex(/^txcd_\d+$/)
       .optional(),
     UPLOADTHING_TOKEN: z.string().min(1),
+    UPLOADTHING_APP_ID: z.string().regex(/^[a-z0-9-]+$/i).optional(),
     RESEND_API_KEY: productionRequiredExceptPrelaunch(
       z.string().startsWith("re_"),
     ),
@@ -90,6 +91,7 @@ export const env = createEnv({
       ? z.literal("false").default("false")
       : z.enum(["true", "false"]).default("false"),
     CRON_SECRET: productionRequired(z.string().min(32)),
+    HEALTH_READY_SECRET: z.string().min(32).optional(),
     NODE_ENV: z
       .enum(["development", "test", "production"])
       .default("development"),
@@ -122,6 +124,7 @@ export const env = createEnv({
     STRIPE_TAX_BUYER_FEE_TAX_CODE:
       process.env.STRIPE_TAX_BUYER_FEE_TAX_CODE,
     UPLOADTHING_TOKEN: process.env.UPLOADTHING_TOKEN,
+    UPLOADTHING_APP_ID: process.env.UPLOADTHING_APP_ID,
     RESEND_API_KEY: process.env.RESEND_API_KEY,
     RESEND_WEBHOOK_SECRET: process.env.RESEND_WEBHOOK_SECRET,
     EMAIL_FROM: process.env.EMAIL_FROM,
@@ -139,6 +142,7 @@ export const env = createEnv({
       process.env.PRIORITY1_DOCUMENT_ALLOWED_HOSTS,
     PRIORITY1_DRY_RUN: process.env.PRIORITY1_DRY_RUN,
     CRON_SECRET: process.env.CRON_SECRET,
+    HEALTH_READY_SECRET: process.env.HEALTH_READY_SECRET,
     NODE_ENV: process.env.NODE_ENV,
     NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
     NEXT_PUBLIC_SUPABASE_ANON_KEY: process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY,

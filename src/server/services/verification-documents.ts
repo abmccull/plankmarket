@@ -22,10 +22,27 @@ export async function privateVerificationStorage() {
 export function assertOwnedVerificationMetadata(row: {userId:string;readyAt:Date|null;deletedAt:Date|null}|null|undefined, userId:string) {
   if (!row || row.userId !== userId || !row.readyAt || row.deletedAt) throw new TRPCError({code:"FORBIDDEN",message:"Document is unavailable or does not belong to this account"});
 }
-export async function requireOwnedVerificationDocument(reference: string, userId: string) {
+type VerificationDbExecutor = Pick<typeof db, "select" | "query">;
+
+export async function requireOwnedVerificationDocument(
+  reference: string,
+  userId: string,
+  executor: VerificationDbExecutor = db,
+  options?: { lockForUpdate?: boolean },
+) {
   const id = verificationDocumentId(reference);
   if (!id) throw new TRPCError({code:"BAD_REQUEST",message:"Upload your supporting document before submitting"});
-  const row = await db.query.verificationDocuments.findFirst({where:and(eq(verificationDocuments.id,id),eq(verificationDocuments.userId,userId),isNull(verificationDocuments.deletedAt))});
+  let row;
+  if (options?.lockForUpdate) {
+    const rows = await executor
+      .select()
+      .from(verificationDocuments)
+      .where(and(eq(verificationDocuments.id,id),eq(verificationDocuments.userId,userId),isNull(verificationDocuments.deletedAt)))
+      .for("update");
+    row = rows[0];
+  } else {
+    row = await executor.query.verificationDocuments.findFirst({where:and(eq(verificationDocuments.id,id),eq(verificationDocuments.userId,userId),isNull(verificationDocuments.deletedAt))});
+  }
   assertOwnedVerificationMetadata(row,userId);
   return row!;
 }
@@ -43,14 +60,14 @@ export async function readPrivateVerificationDocument(reference: string) {
 export async function deletePrivateVerificationDocument(reference: string) {
   const id=verificationDocumentId(reference);
   if (!id) throw new Error("Invalid document reference");
-  await db.transaction(async tx=>{
-    const [row]=await tx.select().from(verificationDocuments).where(eq(verificationDocuments.id,id)).for("update");
-    if (!row || row.deletedAt) return;
-    const storage=await privateVerificationStorage();
-    const {error}=await storage.remove([row.objectPath]);
-    if(error) throw new Error("Private document removal failed");
-    await tx.update(verificationDocuments).set({deletedAt:new Date()}).where(eq(verificationDocuments.id,id));
+  const row = await db.query.verificationDocuments.findFirst({
+    where: and(eq(verificationDocuments.id, id), isNull(verificationDocuments.deletedAt)),
   });
+  if (!row || row.deletedAt) return;
+  const storage=await privateVerificationStorage();
+  const {error}=await storage.remove([row.objectPath]);
+  if(error) throw new Error("Private document removal failed");
+  await db.update(verificationDocuments).set({deletedAt:new Date()}).where(and(eq(verificationDocuments.id,id),isNull(verificationDocuments.deletedAt)));
 }
 export function canPurgeAbandonedDocument(row:{createdAt:Date;readyAt:Date|null;referenced:boolean},now:Date) {
   return !row.referenced && now.getTime()-row.createdAt.getTime() >= (row.readyAt?7:1)*24*60*60*1000;

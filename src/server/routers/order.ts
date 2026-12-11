@@ -29,8 +29,10 @@ import { nanoid } from "nanoid";
 import { redis } from "@/lib/redis/client";
 import { maskUserForOrder } from "@/lib/contact-masking";
 import {
+  QUANTITY_TOLERANCE_SQFT,
   releaseReservedInventory,
   reserveListingInventory,
+  resolveListingMinimumOrderQuantitySqFt,
 } from "@/server/services/inventory-reservation";
 import { canSellerUpdateOrderStatus } from "@/server/services/order-transitions";
 import {
@@ -75,29 +77,6 @@ import { assertSellerPayoutReadyForOrderReservation } from "@/server/services/se
 type DbExecutor =
   | Database
   | Parameters<Parameters<Database["transaction"]>[0]>[0];
-
-const QUANTITY_TOLERANCE_SQFT = 0.01;
-
-function getMinimumOrderQuantitySqFt(listing: {
-  moq: number | null;
-  moqUnit: "pallets" | "sqft" | null;
-  sqFtPerBox: number | null;
-  boxesPerPallet: number | null;
-}): number {
-  if (!listing.moq || listing.moq <= 0) {
-    return 0;
-  }
-
-  if (listing.moqUnit === "pallets") {
-    return (
-      listing.moq *
-      (listing.sqFtPerBox ?? 20) *
-      (listing.boxesPerPallet ?? 30)
-    );
-  }
-
-  return listing.moq;
-}
 
 async function enforcePendingOrderLimit(
   db: DbExecutor,
@@ -154,12 +133,23 @@ function assertSellerStatusTransition(
       currentStatus: order.status,
       nextStatus,
       paymentStatus: order.paymentStatus,
+      escrowStatus: order.escrowStatus,
     })
   ) {
+    if (order.escrowStatus === "disputed") {
+      throw new TRPCError({
+        code: "BAD_REQUEST",
+        message:
+          "Orders with an active dispute cannot be updated by the seller.",
+      });
+    }
+
     if (
       nextStatus === "cancelled" &&
       (order.paymentStatus === "succeeded" ||
-        order.paymentStatus === "partially_refunded")
+        order.paymentStatus === "partially_refunded" ||
+        order.paymentStatus === "paid" ||
+        order.paymentStatus === "refunded")
     ) {
       throw new TRPCError({
         code: "BAD_REQUEST",
@@ -169,9 +159,23 @@ function assertSellerStatusTransition(
     }
 
     if (
+      nextStatus === "cancelled" &&
+      (order.paymentStatus === "processing" ||
+        order.paymentStatus === "refund_pending" ||
+        order.paymentStatus === "reconciliation_required")
+    ) {
+      throw new TRPCError({
+        code: "CONFLICT",
+        message:
+          "Orders with an in-flight payment or pending reconciliation cannot be cancelled by the seller.",
+      });
+    }
+
+    if (
       nextStatus !== "cancelled" &&
       order.paymentStatus !== "succeeded" &&
-      order.paymentStatus !== "partially_refunded"
+      order.paymentStatus !== "partially_refunded" &&
+      order.paymentStatus !== "paid"
     ) {
       throw new TRPCError({
         code: "BAD_REQUEST",
@@ -335,6 +339,13 @@ function calculateFreightFundedOrderFees(params: {
     throw new TRPCError({
       code: "PRECONDITION_FAILED",
       message: freightFundingIneligibility,
+    });
+  }
+  if (feeBreakdown.sellerPayout <= 0) {
+    throw new TRPCError({
+      code: "PRECONDITION_FAILED",
+      message:
+        "Order subtotal is too small to produce a positive seller payout after marketplace and payment processing fees.",
     });
   }
   return { freightFunding, feeBreakdown };
@@ -796,30 +807,41 @@ export const orderRouter = createTRPCRouter({
           });
         }
 
-        // Validate quantity — convert MOQ to sq ft if specified in pallets
-        const moqSqFt = listing.moqUnit === "pallets" && listing.moq
-          ? listing.moq * (listing.sqFtPerBox ?? 20) * (listing.boxesPerPallet ?? 30)
-          : (listing.moq ?? 0);
+        // Validate quantity — allow purchasing the entire remaining lot when residual inventory is below MOQ
+        const effectiveMoqSqFt = resolveListingMinimumOrderQuantitySqFt(listing);
 
-        if (moqSqFt > 0 && input.quantitySqFt < moqSqFt) {
+        if (
+          effectiveMoqSqFt > 0 &&
+          input.quantitySqFt < effectiveMoqSqFt - QUANTITY_TOLERANCE_SQFT
+        ) {
           throw new TRPCError({
             code: "BAD_REQUEST",
-            message: `Minimum order quantity is ${moqSqFt} sq ft`,
+            message: `Minimum order quantity is ${effectiveMoqSqFt} sq ft`,
           });
         }
 
-        if (input.quantitySqFt > listing.totalSqFt) {
+        if (input.quantitySqFt > listing.totalSqFt + QUANTITY_TOLERANCE_SQFT) {
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: `Maximum available quantity is ${listing.totalSqFt} sq ft`,
           });
         }
 
-        // Validate box-size multiples
-        if (listing.sqFtPerBox && listing.sqFtPerBox > 0) {
+        const isBuyingEntireRemainingLot =
+          Math.abs(input.quantitySqFt - listing.totalSqFt) <=
+          QUANTITY_TOLERANCE_SQFT;
+
+        // Validate box-size multiples (allow purchasing the exact remaining lot if residual is non-multiple)
+        if (
+          !isBuyingEntireRemainingLot &&
+          listing.sqFtPerBox &&
+          listing.sqFtPerBox > 0
+        ) {
           const remainder = input.quantitySqFt % listing.sqFtPerBox;
-          // Allow small floating-point tolerance
-          if (remainder > 0.01 && (listing.sqFtPerBox - remainder) > 0.01) {
+          if (
+            remainder > QUANTITY_TOLERANCE_SQFT &&
+            listing.sqFtPerBox - remainder > QUANTITY_TOLERANCE_SQFT
+          ) {
             throw new TRPCError({
               code: "BAD_REQUEST",
               message: `Quantity must be a multiple of ${listing.sqFtPerBox} sq ft (box size)`,
@@ -1004,6 +1026,7 @@ export const orderRouter = createTRPCRouter({
           listingId: listing.id,
           availableQuantity: listing.totalSqFt,
           reservedQuantity: input.quantitySqFt,
+          currentPallets: listing.totalPallets,
         });
 
         return newOrder;
@@ -1055,11 +1078,11 @@ export const orderRouter = createTRPCRouter({
       >["restoreArtifacts"] | null = null;
       let replayed = false;
       const fingerprint = checkoutInputFingerprint("offer", input);
-      let order;
+      let txOutcome;
       try {
-      order = await ctx.db.transaction(async (tx) => {
+      txOutcome = await ctx.db.transaction(async (tx) => {
         const replay = await findCheckoutReplay(tx, ctx.user.id, input.requestId, fingerprint);
-        if (replay) { replayed = true; return replay; }
+        if (replay) { replayed = true; return { kind: "created" as const, order: replay }; }
         await enforcePendingOrderLimit(tx, ctx.user.id);
 
         // Lock offer row with FOR UPDATE
@@ -1092,26 +1115,41 @@ export const orderRouter = createTRPCRouter({
           });
         }
 
-        // Validate no order already created from this offer
+        // Allow retrying checkout if a previous unpaid pending order was cancelled
         if (offer.orderId) {
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "An order has already been created from this offer",
-          });
+          const [existingOrder] = await tx
+            .select({
+              id: orders.id,
+              status: orders.status,
+              paymentStatus: orders.paymentStatus,
+            })
+            .from(orders)
+            .where(eq(orders.id, offer.orderId))
+            .for("update");
+
+          const canRetryCancelledUnpaidOrder =
+            existingOrder &&
+            existingOrder.status === "cancelled" &&
+            (existingOrder.paymentStatus === null ||
+              existingOrder.paymentStatus === "pending" ||
+              existingOrder.paymentStatus === "failed");
+
+          if (!canRetryCancelledUnpaidOrder) {
+            throw new TRPCError({
+              code: "BAD_REQUEST",
+              message: "An order has already been created from this offer",
+            });
+          }
         }
 
-        // Validate offer has not expired
+        // Validate offer has not expired — commit the expired status rather than rolling it back
         if (offer.expiresAt && new Date() > offer.expiresAt) {
-          // Auto-expire the offer
           await tx
             .update(offers)
             .set({ status: "expired", updatedAt: new Date() })
             .where(eq(offers.id, input.offerId));
 
-          throw new TRPCError({
-            code: "BAD_REQUEST",
-            message: "This offer has expired. Please negotiate a new offer.",
-          });
+          return { kind: "expired" as const };
         }
 
         // Lock listing row with FOR UPDATE
@@ -1154,8 +1192,8 @@ export const orderRouter = createTRPCRouter({
           });
         }
 
-        // Validate sufficient quantity
-        const minimumOrderQtySqFt = getMinimumOrderQuantitySqFt(listing);
+        // Validate sufficient quantity — allow buying full remaining lot if residual is below MOQ
+        const minimumOrderQtySqFt = resolveListingMinimumOrderQuantitySqFt(listing);
 
         if (
           minimumOrderQtySqFt > 0 &&
@@ -1353,9 +1391,10 @@ export const orderRouter = createTRPCRouter({
           listingId: listing.id,
           availableQuantity: listing.totalSqFt,
           reservedQuantity: offer.quantitySqFt,
+          currentPallets: listing.totalPallets,
         });
 
-        return newOrder;
+        return { kind: "created" as const, order: newOrder! };
       });
       } catch (error) {
         if (restoreArtifacts) {
@@ -1370,6 +1409,15 @@ export const orderRouter = createTRPCRouter({
         }
         throw error;
       }
+
+      if (txOutcome.kind === "expired") {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "This offer has expired. Please negotiate a new offer.",
+        });
+      }
+
+      const order = txOutcome.order;
 
       if (!replayed) await saveShippingAddressBestEffort({
         db: ctx.db,
@@ -1919,7 +1967,7 @@ export const orderRouter = createTRPCRouter({
           updateData.carrier = input.carrier;
         }
         if (input.notes) {
-          updateData.notes = input.notes;
+          updateData.notes = sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${input.notes})`;
         }
 
         switch (input.status) {
@@ -1950,7 +1998,19 @@ export const orderRouter = createTRPCRouter({
               eq(orders.status, lockedOrder.status),
             ),
           )
-          .returning();
+          .returning({
+            id: orders.id,
+            orderNumber: orders.orderNumber,
+            status: orders.status,
+            updatedAt: orders.updatedAt,
+            confirmedAt: orders.confirmedAt,
+            shippedAt: orders.shippedAt,
+            deliveredAt: orders.deliveredAt,
+            cancelledAt: orders.cancelledAt,
+            trackingNumber: orders.trackingNumber,
+            carrier: orders.carrier,
+            estimatedTransitDays: orders.estimatedTransitDays,
+          });
 
         if (!updated) {
           throw new TRPCError({

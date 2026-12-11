@@ -8,9 +8,15 @@ interface ProGateProps {
   children: React.ReactNode;
   feature: string;
   description?: string;
+  highlights?: string[];
 }
 
-export function ProGate({ children, feature, description }: ProGateProps) {
+export function ProGate({
+  children,
+  feature,
+  description,
+  highlights,
+}: ProGateProps) {
   const { isPro, isLoading } = useProStatus();
 
   if (isLoading) {
@@ -18,8 +24,15 @@ export function ProGate({ children, feature, description }: ProGateProps) {
   }
 
   if (!isPro) {
-    return <UpgradePrompt feature={feature} description={description} />;
+    return (
+      <UpgradePrompt
+        feature={feature}
+        description={description}
+        highlights={highlights}
+      />
+    );
   }
 
   return <>{children}</>;
 }
+

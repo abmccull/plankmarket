@@ -89,11 +89,11 @@ export function FeedbackWidget() {
     <>
       <Button
         onClick={() => setIsOpen(true)}
-        className="fixed bottom-4 right-4 z-50 rounded-full shadow-lg"
+        className="fixed bottom-20 right-4 z-40 rounded-full shadow-lg sm:bottom-4"
         size="lg"
         aria-label="Send feedback"
       >
-        <MessageSquare className="h-5 w-5 mr-2" />
+        <MessageSquare className="h-5 w-5 mr-2" aria-hidden="true" />
         Feedback
       </Button>
 

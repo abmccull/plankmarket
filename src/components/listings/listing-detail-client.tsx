@@ -1,7 +1,7 @@
 "use client";
 
 import { useState } from "react";
-import { useRouter, useParams } from "next/navigation";
+import { useRouter } from "next/navigation";
 import Link from "next/link";
 import { trpc } from "@/lib/trpc/client";
 import { useAuthStore } from "@/lib/stores/auth-store";
@@ -11,6 +11,7 @@ import { Badge } from "@/components/ui/badge";
 import { Card, CardContent } from "@/components/ui/card";
 import { SellerPaymentNotReadyDialog } from "@/components/checkout/seller-payment-not-ready-dialog";
 import { MakeOfferModal } from "@/components/offers/make-offer-modal";
+import { FreightEstimate } from "@/components/listings/freight-estimate";
 import {
   formatCurrency,
   formatSqFt,
@@ -44,6 +45,7 @@ import type { ListingFreshnessStatus } from "@/lib/listing-freshness";
 interface ListingDetailClientProps {
   listing: {
     id: string;
+    slug?: string | null;
     title: string;
     sellerId: string;
     materialType: string;
@@ -51,6 +53,10 @@ interface ListingDetailClientProps {
     species: string | null;
     askPricePerSqFt: number;
     totalSqFt: number;
+    sqFtPerBox?: number | null;
+    boxesPerPallet?: number | null;
+    totalPallets?: number | null;
+    palletWeight?: number | null;
     buyNowPrice: number | null;
     allowOffers: boolean;
     moq: number | null;
@@ -85,9 +91,11 @@ function formatMoq(moq: number | null, unit: "pallets" | "sqft" | null) {
 
 export function ListingDetailClient({ listing }: ListingDetailClientProps) {
   const router = useRouter();
-  const params = useParams();
   const { isAuthenticated, user } = useAuthStore();
-  const listingId = params.id as string;
+  // Always use the canonical UUID for tRPC procedures and authenticated links;
+  // route slugs are only for public-facing return URLs.
+  const listingId = listing.id;
+  const publicRouteSegment = listing.slug || listing.id;
 
   const [showPaymentNotReadyDialog, setShowPaymentNotReadyDialog] = useState(false);
   const [showMakeOfferModal, setShowMakeOfferModal] = useState(false);
@@ -120,7 +128,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
 
   const handleWatchlist = async () => {
     if (!isAuthenticated) {
-      router.push(`/login?redirect=/listings/${listingId}`);
+      router.push(`/login?redirect=/listings/${publicRouteSegment}`);
       return;
     }
 
@@ -157,6 +165,8 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
   };
 
   const handleBuyNowClick = (e: React.MouseEvent<HTMLAnchorElement>) => {
+    // Route unauthenticated users to login before checking seller Stripe readiness
+    if (!isAuthenticated) return;
     if (!listing?.seller) return;
 
     // Check if seller has completed Stripe onboarding
@@ -168,7 +178,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
 
   const handleContactSeller = async () => {
     if (!isAuthenticated) {
-      router.push(`/login?redirect=/listings/${listingId}`);
+      router.push(`/login?redirect=/listings/${publicRouteSegment}`);
       return;
     }
 
@@ -193,7 +203,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
 
   const handleMakeOfferClick = () => {
     if (!isAuthenticated) {
-      router.push(`/login?redirect=/listings/${listingId}`);
+      router.push(`/login?redirect=/listings/${publicRouteSegment}`);
       return;
     }
 
@@ -209,12 +219,12 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
 
   const handleRequestSample = async () => {
     if (!isAuthenticated) {
-      router.push(`/login?redirect=/listings/${listingId}`);
+      router.push(`/login?redirect=/listings/${publicRouteSegment}`);
       return;
     }
 
     setIsRequestingSample(true);
-    router.push(`/buyer/samples/new?listingId=${listingId}`);
+    router.push(`/buyer/samples/new?listingId=${listing.id}`);
   };
 
   // Check if current user is the seller
@@ -224,11 +234,19 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
     purchaseConfig?.allowSampleRequests &&
     (!user || user.role === "buyer" || user.role === "admin");
 
+  const isOfferOnly = listing.buyNowPrice == null && listing.allowOffers;
   const directPurchaseUnitPrice = getDirectPurchaseUnitPrice(listing);
   const lotValue = directPurchaseUnitPrice * listing.totalSqFt;
   const buyerFee = calculateBuyerFee(lotValue);
   const freightReady =
     listing.freightEstimateStatus === "quote_request_ready";
+  const originRegion = [listing.locationCity, listing.locationState]
+    .filter(Boolean)
+    .join(", ");
+  const estimatedTotalWeightLbs =
+    listing.palletWeight && listing.totalPallets
+      ? Math.round(listing.palletWeight * listing.totalPallets)
+      : listing.palletWeight ?? undefined;
   const evidenceAlerts = getListingEvidenceAlerts({
     totalSqFt: listing.totalSqFt,
     moq: listing.moq,
@@ -243,7 +261,9 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
     seller: listing.seller,
   });
   const knownNowItems = [
-    `Direct purchase unit price ${formatPricePerSqFt(directPurchaseUnitPrice)}`,
+    isOfferOnly
+      ? `Offer only — asking price ${formatPricePerSqFt(directPurchaseUnitPrice)}`
+      : `Direct purchase unit price ${formatPricePerSqFt(directPurchaseUnitPrice)}`,
     `Lot subtotal ${formatCurrency(lotValue)}`,
     `Buyer marketplace fee ${formatCurrency(buyerFee)}`,
     `Minimum order ${formatMoq(listing.moq, listing.moqUnit)}`,
@@ -261,7 +281,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
 
   return (
     <>
-      {/* Sidebar - Purchase Card */}
+      {/* Sidebar - Purchase Card & Quantity/Freight Estimator */}
       <div className="space-y-4">
         {/* Action buttons - watchlist and share */}
         <div className="flex items-center gap-2">
@@ -291,16 +311,19 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
             <Share2 className="h-4 w-4" />
           </Button>
         </div>
-        <Card className="sticky top-20 overflow-hidden">
+
+        <Card className="lg:sticky lg:top-20 overflow-hidden">
           <div className="h-1.5 bg-gradient-to-r from-primary to-secondary" />
           <CardContent className="p-6 space-y-4">
             {/* Price */}
             <div>
-              <div className="text-3xl font-display font-bold text-primary tabular-nums">
+              <div className="text-3xl font-display text-primary tabular-nums">
                 {formatPricePerSqFt(directPurchaseUnitPrice)}
               </div>
               <p className="text-sm text-muted-foreground tabular-nums">
-                Direct purchase lot: {formatCurrency(lotValue)}
+                {isOfferOnly
+                  ? `Offer only — asking lot: ${formatCurrency(lotValue)}`
+                  : `Direct purchase lot: ${formatCurrency(lotValue)}`}
               </p>
               {listing.buyNowPrice != null &&
                 listing.buyNowPrice !== listing.askPricePerSqFt && (
@@ -378,12 +401,12 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
               </div>
             </div>
 
-            <div className="space-y-3 rounded-xl border bg-muted/20 p-4">
+            <div className="space-y-2.5 rounded-xl border bg-muted/20 p-3.5 text-xs">
               <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                <p className="font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                   Known now
                 </p>
-                <ul className="mt-2 space-y-1 text-sm text-foreground">
+                <ul className="mt-1.5 space-y-1 text-foreground">
                   {knownNowItems.map((item) => (
                     <li key={item}>{item}</li>
                   ))}
@@ -391,10 +414,10 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
               </div>
               <Separator />
               <div>
-                <p className="text-xs font-semibold uppercase tracking-[0.18em] text-muted-foreground">
+                <p className="font-semibold uppercase tracking-[0.16em] text-muted-foreground">
                   Calculated later
                 </p>
-                <ul className="mt-2 space-y-1 text-sm text-muted-foreground">
+                <ul className="mt-1.5 space-y-1 text-muted-foreground">
                   {calculatedLaterItems.map((item) => (
                     <li key={item}>{item}</li>
                   ))}
@@ -403,7 +426,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
             </div>
 
             {evidenceAlerts.length > 0 && (
-              <div className="space-y-3">
+              <div className="space-y-2.5">
                 {evidenceAlerts.map((alert) => {
                   const blocked = alert.tone === "blocked";
 
@@ -412,28 +435,28 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
                       key={`${alert.tone}-${alert.title}`}
                       className={
                         blocked
-                          ? "rounded-xl border border-destructive/30 bg-destructive/5 p-4"
-                          : "rounded-xl border border-amber-300/40 bg-amber-50/60 p-4 dark:bg-amber-950/10"
+                          ? "rounded-xl border border-destructive/30 bg-destructive/5 p-3.5"
+                          : "rounded-xl border border-amber-300/40 bg-amber-50/60 p-3.5 dark:bg-amber-950/10"
                       }
                     >
                       <div className="flex items-start gap-3">
                         <div
                           className={
                             blocked
-                              ? "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive"
-                              : "mt-0.5 flex h-8 w-8 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400"
+                              ? "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-destructive/10 text-destructive"
+                              : "mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-full bg-amber-100 text-amber-800 dark:bg-amber-900/30 dark:text-amber-400"
                           }
                         >
-                          <AlertTriangle className="h-4 w-4" aria-hidden="true" />
+                          <AlertTriangle className="h-3.5 w-3.5" aria-hidden="true" />
                         </div>
                         <div className="space-y-1">
-                          <div className="flex items-center gap-2">
+                          <div className="flex items-center gap-2 flex-wrap">
                             <Badge variant={blocked ? "destructive" : "warning"}>
                               {blocked ? "Blocked" : "Warning"}
                             </Badge>
                             <p className="text-sm font-semibold">{alert.title}</p>
                           </div>
-                          <p className="text-sm text-muted-foreground">
+                          <p className="text-xs text-muted-foreground">
                             {alert.detail}
                           </p>
                         </div>
@@ -501,7 +524,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-2">
                   {listing.allowOffers && (
                     <Button
-                      variant="outline"
+                      variant={isOfferOnly ? "secondary" : "outline"}
                       className="w-full"
                       size="lg"
                       onClick={handleMakeOfferClick}
@@ -573,29 +596,25 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
             <Separator />
 
             {/* Location */}
-            {(listing.locationCity || listing.locationState) && (
+            {originRegion && (
               <div className="flex items-center gap-2 text-sm text-muted-foreground">
-                <MapPin className="h-4 w-4" />
-                <span>
-                  {[listing.locationCity, listing.locationState]
-                    .filter(Boolean)
-                    .join(", ")}
-                </span>
+                <MapPin className="h-4 w-4" aria-hidden="true" />
+                <span>{originRegion}</span>
               </div>
             )}
 
             {/* Stats */}
             <div className="flex items-center gap-4 text-xs text-muted-foreground">
               <span className="flex items-center gap-1">
-                <Eye className="h-3 w-3" />
+                <Eye className="h-3 w-3" aria-hidden="true" />
                 {listing.viewsCount} views
               </span>
               <span className="flex items-center gap-1">
-                <Heart className="h-3 w-3" />
+                <Heart className="h-3 w-3" aria-hidden="true" />
                 {listing.watchlistCount} watching
               </span>
               <span className="flex items-center gap-1">
-                <Clock className="h-3 w-3" />
+                <Clock className="h-3 w-3" aria-hidden="true" />
                 {formatDate(listing.createdAt)}
               </span>
             </div>
@@ -605,21 +624,26 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
               <>
                 <Separator />
                 <div className="flex items-center gap-3">
-                  <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center">
+                  <div className="h-10 w-10 rounded-full bg-primary/10 flex items-center justify-center shrink-0">
                     <span className="text-sm font-semibold text-primary">
                       {getAnonymousInitials(listing.seller.role)}
                     </span>
                   </div>
-                  <div>
+                  <div className="min-w-0">
                     <div className="text-sm font-medium flex items-center gap-1">
-                      {listing.seller.displayName}
+                      <Link
+                        href={`/sellers/${listing.seller.id}`}
+                        className="hover:underline hover:text-primary transition-colors truncate"
+                      >
+                        {listing.seller.displayName}
+                      </Link>
                       {listing.seller.verified && (
-                        <Shield className="h-3 w-3 text-secondary" />
+                        <Shield className="h-3 w-3 text-secondary shrink-0" aria-hidden="true" />
                       )}
                     </div>
                     {sellerReputation &&
                     sellerReputation.averageRating !== null ? (
-                      <div className="flex items-center gap-1 text-xs">
+                      <div className="flex items-center gap-1 text-xs flex-wrap">
                         <StarRating
                           value={sellerReputation.averageRating}
                           readonly
@@ -651,7 +675,7 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
                       </div>
                     ) : (
                       <div className="text-xs text-muted-foreground">
-                        New to Plank Market
+                        New to PlankMarket
                       </div>
                     )}
                   </div>
@@ -660,6 +684,25 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
             )}
           </CardContent>
         </Card>
+
+        {/* Interactive Quantity, Box/Pallet & Pre-Checkout Freight Estimator */}
+        <FreightEstimate
+          originRegion={originRegion || null}
+          weightLbs={estimatedTotalWeightLbs}
+          unitPrice={directPurchaseUnitPrice}
+          totalSqFt={listing.totalSqFt}
+          sqFtPerBox={listing.sqFtPerBox}
+          boxesPerPallet={listing.boxesPerPallet}
+          totalPallets={listing.totalPallets}
+          palletWeight={listing.palletWeight}
+          moq={listing.moq}
+          moqUnit={listing.moqUnit}
+          fullLotOnly={purchaseConfig?.canSplitLots === false}
+          partialQuantityMarkupPercent={
+            purchaseConfig?.partialQuantityMarkupPercent ?? null
+          }
+          freightReady={freightReady}
+        />
       </div>
 
       <div
@@ -668,8 +711,10 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
       >
         <div className="mx-auto flex max-w-lg items-center gap-3">
           <div className="min-w-0 flex-1">
-            <p className="text-xs text-muted-foreground">Direct purchase</p>
-            <p className="truncate font-display text-lg font-bold text-primary tabular-nums">
+            <p className="text-xs text-muted-foreground">
+              {isOfferOnly ? "Offer only" : "Direct purchase"}
+            </p>
+            <p className="truncate font-display text-lg text-primary tabular-nums">
               <span>{formatCurrency(directPurchaseUnitPrice)}</span>
               <span className="ml-1 text-xs font-normal text-muted-foreground">
                 / sq ft
@@ -751,8 +796,12 @@ export function ListingDetailClient({ listing }: ListingDetailClientProps) {
         askPricePerSqFt={listing.askPricePerSqFt}
         totalSqFt={listing.totalSqFt}
         moq={listing.moq}
+        moqUnit={listing.moqUnit}
+        sqFtPerBox={listing.sqFtPerBox}
+        boxesPerPallet={listing.boxesPerPallet}
         fullLotOnly={purchaseConfig?.fullLotOnly ?? true}
       />
     </>
   );
 }
+

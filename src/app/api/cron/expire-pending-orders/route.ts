@@ -70,7 +70,7 @@ export async function GET(req: NextRequest) {
       where: and(
         eq(orders.status, "pending"),
         lt(orders.createdAt, cutoff),
-        sql`coalesce(${orders.paymentStatus}, 'pending') NOT IN ('succeeded', 'processing', 'refunded', 'partially_refunded')`,
+        sql`coalesce(${orders.paymentStatus}, 'pending') NOT IN ('succeeded', 'paid', 'processing', 'refund_pending', 'reconciliation_required', 'refunded', 'partially_refunded')`,
         validCursor
           ? sql`(${orders.createdAt}, ${orders.id}) > (${cursor.createdAt}::timestamptz, ${cursor.id}::uuid)`
           : undefined,
@@ -192,7 +192,10 @@ export async function GET(req: NextRequest) {
           lockedOrder.inventoryReleasedAt ||
           lockedOrder.stripePaymentIntentId !== order.stripePaymentIntentId ||
           lockedOrder.paymentStatus === "succeeded" ||
+          lockedOrder.paymentStatus === "paid" ||
           lockedOrder.paymentStatus === "processing" ||
+          lockedOrder.paymentStatus === "refund_pending" ||
+          lockedOrder.paymentStatus === "reconciliation_required" ||
           lockedOrder.paymentStatus === "refunded" ||
           lockedOrder.paymentStatus === "partially_refunded"
         ) {
@@ -207,7 +210,7 @@ export async function GET(req: NextRequest) {
             escrowStatus: "refunded",
             cancelledAt: new Date(),
             updatedAt: new Date(),
-            notes: "Cancelled automatically: payment window expired",
+            notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${"Cancelled automatically: payment window expired"})`,
           })
           .where(eq(orders.id, order.id));
 

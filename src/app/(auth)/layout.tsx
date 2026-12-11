@@ -1,7 +1,5 @@
 import type { Metadata } from "next";
-import Link from "next/link";
 import Image from "next/image";
-import { Logo } from "@/components/brand/logo";
 
 export const metadata: Metadata = {
   robots: { index: false, follow: false },
@@ -22,7 +20,6 @@ export default function AuthLayout({
           alt=""
           fill
           className="object-cover"
-          priority
           aria-hidden="true"
         />
         {/* Gradient overlay so text remains readable */}
@@ -35,10 +32,10 @@ export default function AuthLayout({
             <span className="text-white">Plank</span>
             <span className="text-green-300">Market</span>
           </span>
-          <p className="text-3xl font-display font-bold text-center mb-4">
+          <p className="text-3xl font-display text-center mb-4">
             B2B Flooring Liquidation
           </p>
-          <p className="text-lg text-white/80 text-center max-w-md">
+          <p className="text-lg text-white/85 text-center max-w-md">
             Connect directly with verified flooring professionals.
             Trade overstock, discontinued, and closeout inventory.
           </p>
@@ -47,10 +44,7 @@ export default function AuthLayout({
 
       {/* Form panel */}
       <div className="flex flex-1 flex-col items-center justify-center px-4 py-12 bg-background">
-        <Link href="/" className="lg:hidden mb-8">
-          <Logo variant="full" size="lg" />
-        </Link>
-        <div className="w-full max-w-md">
+        <div className="w-full max-w-lg flex justify-center">
           {children}
         </div>
       </div>

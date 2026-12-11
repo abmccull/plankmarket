@@ -1,7 +1,7 @@
 import {
   createTRPCRouter,
   protectedProcedure,
-  buyerProcedure,
+  verifiedBuyerProcedure,
 } from "../trpc";
 import {
   createOfferSchema,
@@ -20,6 +20,7 @@ import {
 } from "@/server/db/schema";
 import {
   eq,
+  ne,
   and,
   or,
   desc,
@@ -40,6 +41,68 @@ import { toConversationParty } from "@/server/security/public-data";
 import {
   assertListingVisibleToViewer,
 } from "@/server/security/listing-visibility";
+import {
+  QUANTITY_TOLERANCE_SQFT,
+  resolveListingMinimumOrderQuantitySqFt,
+} from "@/server/services/inventory-reservation";
+import { getRedisClient } from "@/lib/redis/client";
+
+const BELOW_FLOOR_PROBE_LIMIT = 3;
+const BELOW_FLOOR_PROBE_WINDOW_SECONDS = 60 * 60;
+
+function belowFloorProbeKey(buyerId: string, listingId: string): string {
+  return `offer:floor-reject:${buyerId}:${listingId}`;
+}
+
+async function assertBelowFloorProbeAllowed(
+  buyerId: string,
+  listingId: string,
+): Promise<void> {
+  try {
+    const client = getRedisClient() as Partial<{
+      get: (key: string) => Promise<number | string | null>;
+    }>;
+    if (typeof client?.get !== "function") return;
+    const rawCount = await client.get(belowFloorProbeKey(buyerId, listingId));
+    const count = rawCount == null ? 0 : Number(rawCount);
+    if (Number.isFinite(count) && count >= BELOW_FLOOR_PROBE_LIMIT) {
+      throw new TRPCError({
+        code: "TOO_MANY_REQUESTS",
+        message:
+          "Too many rejected offer attempts on this listing. Please wait before submitting another offer.",
+      });
+    }
+  } catch (error) {
+    if (error instanceof TRPCError) throw error;
+    // Fail open if Redis is unavailable so legitimate offers are not blocked
+  }
+}
+
+async function recordBelowFloorProbe(
+  buyerId: string,
+  listingId: string,
+): Promise<void> {
+  try {
+    const client = getRedisClient() as Partial<{
+      incr: (key: string) => Promise<number>;
+      expire: (key: string, seconds: number) => Promise<unknown>;
+    }>;
+    if (typeof client?.incr !== "function") return;
+    const key = belowFloorProbeKey(buyerId, listingId);
+    const nextCount = await client.incr(key);
+    if (nextCount === 1 && typeof client.expire === "function") {
+      await client.expire(key, BELOW_FLOOR_PROBE_WINDOW_SECONDS);
+    }
+  } catch {
+    // Best-effort telemetry; never turn a validation rejection into a 500
+  }
+}
+
+function isUniqueConstraintViolation(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const candidate = error as { code?: unknown; cause?: { code?: unknown } };
+  return candidate.code === "23505" || candidate.cause?.code === "23505";
+}
 
 const offerPartyColumns = {
   id: true,
@@ -89,29 +152,6 @@ function responseDeadlineActorId(offer: NegotiationOfferForExpiry): string {
   return offer.lastActorId === offer.buyerId
     ? offer.sellerId
     : offer.buyerId;
-}
-
-const QUANTITY_TOLERANCE_SQFT = 0.01;
-
-function getMinimumOrderQuantitySqFt(listing: {
-  moq: number | null;
-  moqUnit: "pallets" | "sqft" | null;
-  sqFtPerBox: number | null;
-  boxesPerPallet: number | null;
-}): number {
-  if (!listing.moq || listing.moq <= 0) {
-    return 0;
-  }
-
-  if (listing.moqUnit === "pallets") {
-    return (
-      listing.moq *
-      (listing.sqFtPerBox ?? 20) *
-      (listing.boxesPerPallet ?? 30)
-    );
-  }
-
-  return listing.moq;
 }
 
 /**
@@ -258,18 +298,36 @@ export const offerRouter = createTRPCRouter({
    * Create an initial offer on a listing.
    * Sets lastActorId to buyerId, creates initial_offer event.
    */
-  createOffer: buyerProcedure
+  createOffer: verifiedBuyerProcedure
     .input(createOfferSchema)
     .mutation(async ({ ctx, input }) => {
-      // Get the listing
+      // Get the listing along with seller payout readiness fields
       const listing = await ctx.db.query.listings.findFirst({
         where: and(
           eq(listings.id, input.listingId),
           eq(listings.status, "active")
         ),
+        with: {
+          seller: {
+            columns: {
+              id: true,
+              active: true,
+              verificationStatus: true,
+              stripeAccountId: true,
+              stripeOnboardingComplete: true,
+            },
+          },
+        },
       });
 
       if (!listing) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Listing not found or no longer available",
+        });
+      }
+
+      if (listing.expiresAt && new Date() > listing.expiresAt) {
         throw new TRPCError({
           code: "NOT_FOUND",
           message: "Listing not found or no longer available",
@@ -298,7 +356,31 @@ export const offerRouter = createTRPCRouter({
         });
       }
 
-      const minimumOrderQtySqFt = getMinimumOrderQuantitySqFt(listing);
+      const seller = (
+        listing as typeof listing & {
+          seller?: {
+            active?: boolean;
+            verificationStatus?: string;
+            stripeAccountId?: string | null;
+            stripeOnboardingComplete?: boolean;
+          } | null;
+        }
+      ).seller;
+      if (
+        seller &&
+        (!seller.active ||
+          seller.verificationStatus !== "verified" ||
+          !seller.stripeAccountId ||
+          !seller.stripeOnboardingComplete)
+      ) {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "This seller is not currently ready to accept orders or payouts.",
+        });
+      }
+
+      const minimumOrderQtySqFt = resolveListingMinimumOrderQuantitySqFt(listing);
 
       if (
         minimumOrderQtySqFt > 0 &&
@@ -332,15 +414,37 @@ export const offerRouter = createTRPCRouter({
         });
       }
 
-      // Check floor price
+      const isOfferingEntireRemainingLot =
+        Math.abs(Number(input.quantitySqFt) - Number(listing.totalSqFt)) <=
+        QUANTITY_TOLERANCE_SQFT;
+
       if (
-        listing.floorPrice &&
-        input.offerPricePerSqFt < listing.floorPrice
+        !isOfferingEntireRemainingLot &&
+        listing.sqFtPerBox &&
+        listing.sqFtPerBox > 0
       ) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "Offer does not meet the seller's minimum.",
-        });
+        const remainder = Number(input.quantitySqFt) % listing.sqFtPerBox;
+        if (
+          remainder > QUANTITY_TOLERANCE_SQFT &&
+          listing.sqFtPerBox - remainder > QUANTITY_TOLERANCE_SQFT
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `Quantity must be a multiple of ${listing.sqFtPerBox} sq ft (box size)`,
+          });
+        }
+      }
+
+      // Check floor price with per-buyer/per-listing probe rate limiting
+      if (listing.floorPrice) {
+        await assertBelowFloorProbeAllowed(ctx.user.id, listing.id);
+        if (input.offerPricePerSqFt < listing.floorPrice) {
+          await recordBelowFloorProbe(ctx.user.id, listing.id);
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Offer does not meet the seller's minimum.",
+          });
+        }
       }
 
       // Check if user has a pending or countered offer
@@ -365,46 +469,57 @@ export const offerRouter = createTRPCRouter({
       const expiresAt = new Date(Date.now() + OFFER_RESPONSE_WINDOW_MS);
 
       // Use transaction to create offer + event atomically
-      const result = await ctx.db.transaction(async (tx) => {
-        // Create the offer with the same 48-hour response window advertised publicly.
-        const [offer] = await tx
-          .insert(offers)
-          .values({
-            listingId: input.listingId,
-            buyerId: ctx.user.id,
-            sellerId: listing.sellerId,
-            offerPricePerSqFt: input.offerPricePerSqFt,
+      let result;
+      try {
+        result = await ctx.db.transaction(async (tx) => {
+          // Create the offer with the same 48-hour response window advertised publicly.
+          const [offer] = await tx
+            .insert(offers)
+            .values({
+              listingId: input.listingId,
+              buyerId: ctx.user.id,
+              sellerId: listing.sellerId,
+              offerPricePerSqFt: input.offerPricePerSqFt,
+              quantitySqFt: input.quantitySqFt,
+              totalPrice,
+              message: input.message,
+              currentRound: 1,
+              lastActorId: ctx.user.id,
+              status: "pending",
+              expiresAt,
+            })
+            .returning();
+
+          // Create initial_offer event
+          await tx.insert(offerEvents).values({
+            offerId: offer!.id,
+            actorId: ctx.user.id,
+            eventType: "initial_offer",
+            pricePerSqFt: input.offerPricePerSqFt,
             quantitySqFt: input.quantitySqFt,
             totalPrice,
             message: input.message,
-            currentRound: 1,
-            lastActorId: ctx.user.id,
-            status: "pending",
-            expiresAt,
-          })
-          .returning();
+          });
 
-        // Create initial_offer event
-        await tx.insert(offerEvents).values({
-          offerId: offer!.id,
-          actorId: ctx.user.id,
-          eventType: "initial_offer",
-          pricePerSqFt: input.offerPricePerSqFt,
-          quantitySqFt: input.quantitySqFt,
-          totalPrice,
-          message: input.message,
+          // Update listing offer count
+          await tx
+            .update(listings)
+            .set({
+              offerCount: sql`${listings.offerCount} + 1`,
+            })
+            .where(eq(listings.id, input.listingId));
+
+          return offer;
         });
-
-        // Update listing offer count
-        await tx
-          .update(listings)
-          .set({
-            offerCount: sql`${listings.offerCount} + 1`,
-          })
-          .where(eq(listings.id, input.listingId));
-
-        return offer;
-      });
+      } catch (error) {
+        if (isUniqueConstraintViolation(error)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "You already have an active offer on this listing",
+          });
+        }
+        throw error;
+      }
 
       await enqueueOfferResponseDeadline(result!.id, expiresAt);
 
@@ -450,6 +565,10 @@ export const offerRouter = createTRPCRouter({
             columns: {
               id: true,
               title: true,
+              status: true,
+              totalSqFt: true,
+              floorPrice: true,
+              expiresAt: true,
             },
           },
           buyer: {
@@ -494,6 +613,46 @@ export const offerRouter = createTRPCRouter({
       // Validate turn
       validateTurn(offer, ctx.user.id);
 
+      const offerListing = offer.listing as typeof offer.listing & {
+        status?: string;
+        totalSqFt?: number;
+        floorPrice?: number | null;
+        expiresAt?: Date | null;
+      };
+      if (
+        (offerListing.status !== undefined && offerListing.status !== "active") ||
+        (offerListing.expiresAt && transitionAt > offerListing.expiresAt)
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "Listing is no longer active",
+        });
+      }
+      if (
+        offerListing.totalSqFt !== undefined &&
+        Number(offer.quantitySqFt) >
+          Number(offerListing.totalSqFt) + QUANTITY_TOLERANCE_SQFT
+      ) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Insufficient inventory. Only ${offerListing.totalSqFt} sq ft available.`,
+        });
+      }
+      if (offerListing.floorPrice) {
+        if (ctx.user.id === offer.buyerId) {
+          await assertBelowFloorProbeAllowed(ctx.user.id, offer.listingId);
+        }
+        if (input.pricePerSqFt < offerListing.floorPrice) {
+          if (ctx.user.id === offer.buyerId) {
+            await recordBelowFloorProbe(ctx.user.id, offer.listingId);
+          }
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Offer does not meet the seller's minimum.",
+          });
+        }
+      }
+
       // Calculate new total price
       const totalPrice =
         Math.round(input.pricePerSqFt * offer.quantitySqFt * 100) / 100;
@@ -510,6 +669,7 @@ export const offerRouter = createTRPCRouter({
           .set({
             status: "countered",
             counterPricePerSqFt: input.pricePerSqFt,
+            totalPrice,
             currentRound: offer.currentRound + 1,
             lastActorId: ctx.user.id,
             expiresAt,
@@ -569,7 +729,7 @@ export const offerRouter = createTRPCRouter({
 
   /**
    * Accept an offer. Only the party whose turn it is can accept.
-   * Creates accept event, updates status to accepted.
+   * Creates accept event, updates status to accepted, and rejects competing offers.
    */
   acceptOffer: protectedProcedure
     .input(acceptOfferSchema)
@@ -581,6 +741,10 @@ export const offerRouter = createTRPCRouter({
             columns: {
               id: true,
               title: true,
+              status: true,
+              totalSqFt: true,
+              fullLotOnly: true,
+              expiresAt: true,
             },
           },
           buyer: {
@@ -635,12 +799,76 @@ export const offerRouter = createTRPCRouter({
         transitionAt.getTime() + OFFER_RESPONSE_WINDOW_MS,
       );
 
-      // Transaction: update offer + create event
+      // Transaction: lock listing, validate availability, accept offer, reject competing offers
       const result = await ctx.db.transaction(async (tx) => {
+        let currentListing: {
+          status?: string;
+          totalSqFt?: number;
+          fullLotOnly?: boolean;
+          expiresAt?: Date | null;
+        } | null = offer.listing as typeof offer.listing & {
+          status?: string;
+          totalSqFt?: number;
+          fullLotOnly?: boolean;
+          expiresAt?: Date | null;
+        };
+
+        if (typeof tx.select === "function") {
+          const [lockedListing] = await tx
+            .select({
+              id: listings.id,
+              status: listings.status,
+              totalSqFt: listings.totalSqFt,
+              fullLotOnly: listings.fullLotOnly,
+              expiresAt: listings.expiresAt,
+            })
+            .from(listings)
+            .where(eq(listings.id, offer.listingId))
+            .for("update");
+          currentListing = lockedListing ?? null;
+        }
+
+        if (
+          !currentListing ||
+          (currentListing.status !== undefined &&
+            currentListing.status !== "active") ||
+          (currentListing.expiresAt && transitionAt > currentListing.expiresAt)
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Listing is no longer active",
+          });
+        }
+
+        if (
+          currentListing.totalSqFt !== undefined &&
+          Number(offer.quantitySqFt) >
+            Number(currentListing.totalSqFt) + QUANTITY_TOLERANCE_SQFT
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `Insufficient inventory. Only ${currentListing.totalSqFt} sq ft available.`,
+          });
+        }
+
+        if (
+          currentListing.fullLotOnly &&
+          currentListing.totalSqFt !== undefined &&
+          Number(offer.quantitySqFt) <
+            Number(currentListing.totalSqFt) - QUANTITY_TOLERANCE_SQFT
+        ) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message:
+              "This seller currently sells this inventory only as a full lot.",
+          });
+        }
+
         const [updatedOffer] = await tx
           .update(offers)
           .set({
             status: "accepted",
+            totalPrice,
             lastActorId: ctx.user.id,
             expiresAt,
             updatedAt: transitionAt,
@@ -671,6 +899,49 @@ export const offerRouter = createTRPCRouter({
           quantitySqFt: offer.quantitySqFt,
           totalPrice,
         });
+
+        // Atomically reject competing pending/countered offers on the same listing
+        const competingRejected = await tx
+          .update(offers)
+          .set({
+            status: "rejected",
+            lastActorId: ctx.user.id,
+            updatedAt: transitionAt,
+          })
+          .where(
+            and(
+              eq(offers.listingId, offer.listingId),
+              ne(offers.id, input.offerId),
+              inArray(offers.status, ["pending", "countered"]),
+            ),
+          )
+          .returning({
+            id: offers.id,
+            offerPricePerSqFt: offers.offerPricePerSqFt,
+            counterPricePerSqFt: offers.counterPricePerSqFt,
+            quantitySqFt: offers.quantitySqFt,
+          });
+
+        if (Array.isArray(competingRejected) && competingRejected.length > 0) {
+          await tx.insert(offerEvents).values(
+            competingRejected.map((competing) => {
+              const competingPrice =
+                competing.counterPricePerSqFt ?? competing.offerPricePerSqFt;
+              return {
+                offerId: competing.id,
+                actorId: ctx.user.id,
+                eventType: "reject" as const,
+                pricePerSqFt: competingPrice,
+                quantitySqFt: competing.quantitySqFt,
+                totalPrice:
+                  Math.round(competingPrice * competing.quantitySqFt * 100) /
+                  100,
+                message:
+                  "Automatically closed because another offer on this listing was accepted.",
+              };
+            }),
+          );
+        }
 
         return updatedOffer;
       });

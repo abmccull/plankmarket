@@ -206,4 +206,47 @@ describe("assertSellerPayoutReadyForOrderReservation", () => {
     });
     expect(updateSet).not.toHaveBeenCalled();
   });
+
+  it("rejects suspended or unverified sellers before calling Stripe", async () => {
+    const createExtendedSelect = (seller: Record<string, unknown>) =>
+      vi.fn(() => ({
+        from: () => ({
+          where: () => ({
+            for: vi.fn().mockResolvedValue([seller]),
+          }),
+        }),
+      }));
+
+    await expect(
+      assertSellerPayoutReadyForOrderReservation(
+        {
+          select: createExtendedSelect({
+            id: SELLER_ID,
+            active: false,
+            verificationStatus: "verified",
+            stripeAccountId: ACCOUNT_ID,
+            stripeOnboardingComplete: true,
+          }),
+        } as never,
+        SELLER_ID,
+      ),
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+
+    await expect(
+      assertSellerPayoutReadyForOrderReservation(
+        {
+          select: createExtendedSelect({
+            id: SELLER_ID,
+            active: true,
+            verificationStatus: "pending",
+            stripeAccountId: ACCOUNT_ID,
+            stripeOnboardingComplete: true,
+          }),
+        } as never,
+        SELLER_ID,
+      ),
+    ).rejects.toMatchObject({ code: "PRECONDITION_FAILED" });
+
+    expect(mocks.stripeAccountsRetrieve).not.toHaveBeenCalled();
+  });
 });

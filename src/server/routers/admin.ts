@@ -1,5 +1,9 @@
 import { getOrderRecovery } from "@/lib/order-recovery";
-import { createTRPCRouter, adminProcedure } from "../trpc";
+import {
+  createTRPCRouter,
+  adminProcedure,
+  strictAdminProcedure,
+} from "../trpc";
 import {
   users,
   listings,
@@ -13,12 +17,15 @@ import {
   buyerRequestResponses,
   offers,
   disputes,
+  auditEvents,
+  inventorySources,
 } from "../db/schema";
 import {
   desc,
   sql,
   eq,
-  like,
+  ilike,
+  inArray,
   or,
   and,
   asc,
@@ -44,10 +51,7 @@ import {
   mergeTrackingEvents,
   shouldEmitProviderPickupEvent,
 } from "@/server/services/shipping-workflow";
-import {
-  type VerificationStatus,
-  verificationStateUpdate,
-} from "@/server/services/verification-state";
+import { verificationStateUpdate } from "@/server/services/verification-state";
 import { calculateMarketplaceHealth } from "@/server/services/marketplace-health";
 import { appendAuditEvent } from "@/server/services/audit-ledger";
 import {
@@ -56,6 +60,19 @@ import {
 } from "@/server/services/platform-settings-policy";
 import { getConfiguredTaxPolicy } from "@/server/services/stripe-tax";
 import { getTaxPolicyReadinessIssues } from "@/lib/tax-policy";
+import { getRedisClient } from "@/lib/redis/client";
+
+const REALIZED_PAYMENT_STATUSES = ["succeeded", "partially_refunded"] as const;
+const EXCLUDED_KPI_ORDER_STATUSES = [
+  "cancelled",
+  "refunded",
+  "pending",
+] as const;
+
+const realizedOrderWhere = and(
+  notInArray(orders.status, [...EXCLUDED_KPI_ORDER_STATUSES]),
+  inArray(orders.paymentStatus, [...REALIZED_PAYMENT_STATUSES]),
+);
 
 /**
  * Escapes special LIKE wildcards in user input to prevent unintended pattern matching
@@ -175,17 +192,20 @@ export const adminRouter = createTRPCRouter({
       })
       .from(listings);
 
-    // Get order counts and gross merchandise value. This is buyer order value,
-    // not platform revenue or cash available to the business.
+    // Get order counts and gross merchandise value for realized paid orders
+    // (excluding cancelled, refunded, and unpaid pending orders). This is buyer
+    // order value, not platform revenue or cash available to the business.
     const [{ totalOrders, completedOrders, totalGmv, pendingGmv }] =
       await ctx.db
         .select({
-          totalOrders: sql<number>`cast(count(*) as integer)`,
+          totalOrders:
+            sql<number>`cast(count(*) filter (where status not in ('cancelled', 'refunded', 'pending') and payment_status in ('succeeded', 'partially_refunded')) as integer)`,
           completedOrders:
-            sql<number>`cast(count(*) filter (where status = 'delivered') as integer)`,
-          totalGmv: sql<number>`coalesce(sum(total_price), 0)`,
+            sql<number>`cast(count(*) filter (where status = 'delivered' and payment_status in ('succeeded', 'partially_refunded')) as integer)`,
+          totalGmv:
+            sql<number>`coalesce(sum(total_price) filter (where status not in ('cancelled', 'refunded', 'pending') and payment_status in ('succeeded', 'partially_refunded')), 0)`,
           pendingGmv:
-            sql<number>`coalesce(sum(total_price) filter (where status IN ('pending', 'confirmed', 'processing', 'shipped')), 0)`,
+            sql<number>`coalesce(sum(total_price) filter (where status in ('confirmed', 'processing', 'shipped') and payment_status in ('succeeded', 'partially_refunded')), 0)`,
         })
         .from(orders);
 
@@ -336,6 +356,85 @@ export const adminRouter = createTRPCRouter({
     });
   }),
 
+  // Paginated, filterable security and financial audit ledger
+  getAuditEvents: adminProcedure
+    .input(
+      z.object({
+        action: z.string().trim().min(1).max(120).optional(),
+        entityType: z.string().trim().min(1).max(80).optional(),
+        actorId: z.string().uuid().optional(),
+        search: z.string().trim().min(1).max(200).optional(),
+        page: z.number().int().positive().default(1),
+        limit: z.number().int().positive().max(100).default(25),
+      }),
+    )
+    .query(async ({ ctx, input }) => {
+      const offset = (input.page - 1) * input.limit;
+      const conditions = [];
+
+      if (input.action) {
+        conditions.push(
+          ilike(auditEvents.action, `%${escapeLike(input.action)}%`),
+        );
+      }
+
+      if (input.entityType) {
+        conditions.push(eq(auditEvents.entityType, input.entityType));
+      }
+
+      if (input.actorId) {
+        conditions.push(eq(auditEvents.actorId, input.actorId));
+      }
+
+      if (input.search) {
+        const pattern = `%${escapeLike(input.search)}%`;
+        conditions.push(
+          or(
+            ilike(auditEvents.summary, pattern),
+            ilike(auditEvents.action, pattern),
+            ilike(auditEvents.entityType, pattern),
+            ilike(auditEvents.entityId, pattern),
+          ),
+        );
+      }
+
+      const whereClause =
+        conditions.length > 0 ? and(...conditions) : undefined;
+
+      const [events, countRows] = await Promise.all([
+        ctx.db.query.auditEvents.findMany({
+          where: whereClause,
+          orderBy: [desc(auditEvents.createdAt)],
+          limit: input.limit,
+          offset,
+          with: {
+            actor: {
+              columns: {
+                id: true,
+                name: true,
+                email: true,
+                role: true,
+              },
+            },
+          },
+        }),
+        ctx.db
+          .select({ count: sql<number>`cast(count(*) as integer)` })
+          .from(auditEvents)
+          .where(whereClause),
+      ]);
+
+      const count = countRows[0]?.count ?? 0;
+
+      return {
+        events,
+        total: count,
+        page: input.page,
+        limit: input.limit,
+        totalPages: Math.ceil(count / input.limit),
+      };
+    }),
+
   // Get paginated user list with filters
   getUsers: adminProcedure
     .input(
@@ -360,9 +459,9 @@ export const adminRouter = createTRPCRouter({
         const escapedQuery = escapeLike(input.query);
         conditions.push(
           or(
-            like(users.name, `%${escapedQuery}%`),
-            like(users.email, `%${escapedQuery}%`),
-            like(users.businessName, `%${escapedQuery}%`)
+            ilike(users.name, `%${escapedQuery}%`),
+            ilike(users.email, `%${escapedQuery}%`),
+            ilike(users.businessName, `%${escapedQuery}%`)
           )
         );
       }
@@ -414,6 +513,9 @@ export const adminRouter = createTRPCRouter({
         status: z
           .enum(["draft", "active", "sold", "expired", "archived"])
           .optional(),
+        taxCodeStatus: z
+          .enum(["unassigned", "pending_review", "verified"])
+          .optional(),
         sellerId: z.string().uuid().optional(),
         page: z.number().int().positive().default(1),
         limit: z.number().int().positive().max(100).default(20),
@@ -426,11 +528,15 @@ export const adminRouter = createTRPCRouter({
       const conditions = [];
 
       if (input.query) {
-        conditions.push(like(listings.title, `%${escapeLike(input.query)}%`));
+        conditions.push(ilike(listings.title, `%${escapeLike(input.query)}%`));
       }
 
       if (input.status) {
         conditions.push(eq(listings.status, input.status));
+      }
+
+      if (input.taxCodeStatus) {
+        conditions.push(eq(listings.taxCodeStatus, input.taxCodeStatus));
       }
 
       if (input.sellerId) {
@@ -475,6 +581,7 @@ export const adminRouter = createTRPCRouter({
   getOrders: adminProcedure
     .input(
       z.object({
+        orderId: z.string().uuid().optional(),
         orderNumber: z.string().optional(),
         status: z
           .enum([
@@ -499,8 +606,14 @@ export const adminRouter = createTRPCRouter({
       // Build where conditions
       const conditions = [];
 
+      if (input.orderId) {
+        conditions.push(eq(orders.id, input.orderId));
+      }
+
       if (input.orderNumber) {
-        conditions.push(like(orders.orderNumber, `%${escapeLike(input.orderNumber)}%`));
+        conditions.push(
+          ilike(orders.orderNumber, `%${escapeLike(input.orderNumber)}%`),
+        );
       }
 
       if (input.status) {
@@ -526,7 +639,11 @@ export const adminRouter = createTRPCRouter({
           id: true,
           orderNumber: true,
           paymentStatus: true,
+          escrowStatus: true,
           totalPrice: true,
+          refundedAmount: true,
+          stripePaymentIntentId: true,
+          stripeTransferId: true,
           status: true,
           createdAt: true,
         },
@@ -571,21 +688,112 @@ export const adminRouter = createTRPCRouter({
       };
     }),
 
-  // Get pending verification requests
-  getPendingVerifications: adminProcedure.query(async ({ ctx }) => {
-    const pendingUsers = await ctx.db.query.users.findMany({
-      where: eq(users.verificationStatus, "pending"),
-      orderBy: [asc(users.verificationRequestedAt)], // FIFO - oldest first
-    });
+  // Full operational detail for a single order (admin drawer / deep-link)
+  getOrderDetail: adminProcedure
+    .input(z.object({ orderId: z.string().uuid() }))
+    .query(async ({ ctx, input }) => {
+      const order = await ctx.db.query.orders.findFirst({
+        where: eq(orders.id, input.orderId),
+        with: {
+          buyer: {
+            columns: {
+              id: true,
+              name: true,
+              businessName: true,
+              email: true,
+            },
+          },
+          seller: {
+            columns: {
+              id: true,
+              name: true,
+              businessName: true,
+              email: true,
+            },
+          },
+          listing: {
+            columns: {
+              id: true,
+              title: true,
+              status: true,
+            },
+          },
+          shipment: true,
+          dispute: {
+            columns: {
+              id: true,
+              status: true,
+              reason: true,
+              reasonCode: true,
+              createdAt: true,
+            },
+          },
+          reconciliationCases: {
+            columns: {
+              id: true,
+              caseKey: true,
+              title: true,
+              status: true,
+              severity: true,
+            },
+          },
+        },
+      });
 
-    return pendingUsers.map((u) => ({
-      ...u,
-      einTaxId: u.einTaxId ? `**-***${u.einTaxId.slice(-4)}` : null,
-    }));
-  }),
+      if (!order) {
+        throw new TRPCError({
+          code: "NOT_FOUND",
+          message: "Order not found",
+        });
+      }
+
+      return order;
+    }),
+
+  // Get pending verification requests (paginated FIFO)
+  getPendingVerifications: adminProcedure
+    .input(
+      z
+        .object({
+          page: z.number().int().positive().default(1),
+          limit: z.number().int().positive().max(100).default(20),
+        })
+        .optional(),
+    )
+    .query(async ({ ctx, input }) => {
+      const page = input?.page ?? 1;
+      const limit = input?.limit ?? 20;
+      const offset = (page - 1) * limit;
+
+      const [pendingUsers, countRows] = await Promise.all([
+        ctx.db.query.users.findMany({
+          where: eq(users.verificationStatus, "pending"),
+          orderBy: [asc(users.verificationRequestedAt)], // FIFO - oldest first
+          limit,
+          offset,
+        }),
+        ctx.db
+          .select({ count: sql<number>`cast(count(*) as integer)` })
+          .from(users)
+          .where(eq(users.verificationStatus, "pending")),
+      ]);
+
+      const count = countRows[0]?.count ?? 0;
+
+      return {
+        items: pendingUsers.map((u) => ({
+          ...u,
+          einTaxId: u.einTaxId ? `**-***${u.einTaxId.slice(-4)}` : null,
+        })),
+        total: count,
+        page,
+        limit,
+        totalPages: Math.ceil(count / limit),
+      };
+    }),
 
   // Update verification status
-  updateVerification: adminProcedure
+  updateVerification: strictAdminProcedure
     .input(
       z.object({
         userId: z.string().uuid(),
@@ -659,6 +867,26 @@ export const adminRouter = createTRPCRouter({
           },
         });
 
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action:
+            input.status === "verified"
+              ? "verification.approved"
+              : "verification.rejected",
+          entityType: "user",
+          entityId: input.userId,
+          summary:
+            input.status === "verified"
+              ? `Approved verification for ${user.businessName || user.email}.`
+              : `Rejected verification for ${user.businessName || user.email}.`,
+          metadata: {
+            submissionId: input.submissionId,
+            decision: input.status,
+            notes: input.notes ?? null,
+          },
+        });
+
         return updated;
       });
 
@@ -670,6 +898,7 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
+      const submissionSegment = input.submissionId ?? "legacy";
       // Email is a best-effort side effect after the durable decision commits.
       if (input.status === "verified") {
         // Await provider acceptance so serverless teardown cannot discard it.
@@ -677,7 +906,7 @@ export const adminRouter = createTRPCRouter({
           to: user.email,
           name: user.name,
           role: user.role as "buyer" | "seller",
-          idempotencyKey: `verification-approved-${input.submissionId}`,
+          idempotencyKey: `verification-approved-${input.userId}-${submissionSegment}`,
         }).catch((err) => {
           console.error("Failed to send verification approved email:", err);
         });
@@ -688,7 +917,7 @@ export const adminRouter = createTRPCRouter({
           name: user.name,
           reason: input.notes,
           role: user.role as "buyer" | "seller",
-          idempotencyKey: `verification-rejected-${input.submissionId}`,
+          idempotencyKey: `verification-rejected-${input.userId}-${submissionSegment}`,
         }).catch((err) => {
           console.error("Failed to send verification rejected email:", err);
         });
@@ -697,17 +926,13 @@ export const adminRouter = createTRPCRouter({
       return updatedUser;
     }),
 
-  // Update user details
-  updateUser: adminProcedure
+  // Update user details (verification must go exclusively through updateVerification)
+  updateUser: strictAdminProcedure
     .input(
       z.object({
         userId: z.string().uuid(),
         role: z.enum(["buyer", "seller", "admin"]).optional(),
         active: z.boolean().optional(),
-        verified: z.boolean().optional(),
-        verificationStatus: z
-          .enum(["unverified", "pending", "verified", "rejected"])
-          .optional(),
       })
     )
     .mutation(async ({ ctx, input }) => {
@@ -723,9 +948,40 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
+      if (input.userId === ctx.user.id) {
+        if (input.role !== undefined && input.role !== "admin") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "You cannot demote your own administrator account.",
+          });
+        }
+        if (input.active === false) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "You cannot deactivate your own administrator account.",
+          });
+        }
+      }
+
+      if (user.role === "admin") {
+        if (input.active === false) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Cannot deactivate an administrator account.",
+          });
+        }
+        if (input.role !== undefined && input.role !== "admin") {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "Cannot demote an administrator account.",
+          });
+        }
+      }
+
+      const now = new Date();
       // Build update object
       const updateData: Record<string, unknown> = {
-        updatedAt: new Date(),
+        updatedAt: now,
       };
 
       if (input.role !== undefined) {
@@ -734,20 +990,6 @@ export const adminRouter = createTRPCRouter({
 
       if (input.active !== undefined) {
         updateData.active = input.active;
-      }
-
-      const requestedVerificationStatus: VerificationStatus | undefined =
-        input.verificationStatus ??
-        (input.verified === undefined
-          ? undefined
-          : input.verified
-            ? "verified"
-            : "unverified");
-      if (requestedVerificationStatus) {
-        Object.assign(
-          updateData,
-          verificationStateUpdate(requestedVerificationStatus),
-        );
       }
 
       let previousAppMetadata: Record<string, unknown> | undefined;
@@ -780,11 +1022,67 @@ export const adminRouter = createTRPCRouter({
 
       let updatedUser;
       try {
-        [updatedUser] = await ctx.db
-          .update(users)
-          .set(updateData)
-          .where(eq(users.id, input.userId))
-          .returning();
+        updatedUser = await ctx.db.transaction(async (tx) => {
+          const [updated] = await tx
+            .update(users)
+            .set(updateData)
+            .where(eq(users.id, input.userId))
+            .returning();
+
+          if (!updated) {
+            throw new TRPCError({
+              code: "NOT_FOUND",
+              message: "User not found",
+            });
+          }
+
+          let pausedSources = 0;
+          let archivedListings = 0;
+          if (input.active === false && user.active !== false) {
+            const paused = await tx
+              .update(inventorySources)
+              .set({ status: "paused", updatedAt: now })
+              .where(
+                and(
+                  eq(inventorySources.sellerId, input.userId),
+                  eq(inventorySources.status, "active"),
+                ),
+              )
+              .returning({ id: inventorySources.id });
+            pausedSources = paused.length;
+
+            const archived = await tx
+              .update(listings)
+              .set({ status: "archived", updatedAt: now })
+              .where(
+                and(
+                  eq(listings.sellerId, input.userId),
+                  eq(listings.status, "active"),
+                ),
+              )
+              .returning({ id: listings.id });
+            archivedListings = archived.length;
+          }
+
+          await appendAuditEvent(tx, {
+            actorType: "admin",
+            actorId: ctx.user.id,
+            action: "user.updated",
+            entityType: "user",
+            entityId: input.userId,
+            summary: `Updated account ${user.email} (role: ${user.role} -> ${updated.role}, active: ${user.active} -> ${updated.active}).`,
+            metadata: {
+              previousRole: user.role,
+              nextRole: updated.role,
+              previousActive: user.active,
+              nextActive: updated.active,
+              pausedSources,
+              archivedListings,
+            },
+          });
+
+          return updated;
+        });
       } catch (error) {
         if (previousAppMetadata) {
           const { createServiceClient } = await import("@/lib/supabase/server");
@@ -836,6 +1134,7 @@ export const adminRouter = createTRPCRouter({
       })
       .from(orders)
       .innerJoin(users, eq(orders.sellerId, users.id))
+      .where(realizedOrderWhere)
       .groupBy(orders.sellerId, users.name, users.businessName)
       .orderBy(desc(sql`sum(${orders.subtotal})`))
       .limit(5);
@@ -870,6 +1169,11 @@ export const adminRouter = createTRPCRouter({
         recentOrdersPromise,
       ]);
 
+    const monthlyTrendWhere = and(
+      realizedOrderWhere,
+      sql`created_at >= date_trunc('month', now()) - interval '11 months'`,
+    );
+
     try {
       // New schema: seller/platform Stripe fee allocation fields exist.
       const [summary, monthlyTrend] = await Promise.all([
@@ -896,7 +1200,8 @@ export const adminRouter = createTRPCRouter({
             avgOrderValue: sql<number>`coalesce(avg(total_price), 0)`,
             orderCount: sql<number>`cast(count(*) as integer)`,
           })
-          .from(orders),
+          .from(orders)
+          .where(realizedOrderWhere),
         ctx.db
           .select({
             month: sql<string>`to_char(date_trunc('month', created_at), 'YYYY-MM')`,
@@ -909,9 +1214,7 @@ export const adminRouter = createTRPCRouter({
               sql<number>`coalesce(sum(platform_stripe_fee), 0)`,
           })
           .from(orders)
-          .where(
-            sql`created_at >= date_trunc('month', now()) - interval '11 months'`
-          )
+          .where(monthlyTrendWhere)
           .groupBy(sql`date_trunc('month', created_at)`)
           .orderBy(asc(sql`date_trunc('month', created_at)`)),
       ]);
@@ -956,7 +1259,8 @@ export const adminRouter = createTRPCRouter({
               avgOrderValue: sql<number>`coalesce(avg(total_price), 0)`,
               orderCount: sql<number>`cast(count(*) as integer)`,
             })
-            .from(orders),
+            .from(orders)
+            .where(realizedOrderWhere),
           ctx.db
             .select({
               month: sql<string>`to_char(date_trunc('month', created_at), 'YYYY-MM')`,
@@ -969,9 +1273,7 @@ export const adminRouter = createTRPCRouter({
               platformStripeFees: sql<number>`0`,
             })
             .from(orders)
-            .where(
-              sql`created_at >= date_trunc('month', now()) - interval '11 months'`
-            )
+            .where(monthlyTrendWhere)
             .groupBy(sql`date_trunc('month', created_at)`)
             .orderBy(asc(sql`date_trunc('month', created_at)`)),
         ]);
@@ -1002,7 +1304,8 @@ export const adminRouter = createTRPCRouter({
               avgOrderValue: sql<number>`coalesce(avg(total_price), 0)`,
               orderCount: sql<number>`cast(count(*) as integer)`,
             })
-            .from(orders),
+            .from(orders)
+            .where(realizedOrderWhere),
           ctx.db
             .select({
               month: sql<string>`to_char(date_trunc('month', created_at), 'YYYY-MM')`,
@@ -1014,9 +1317,7 @@ export const adminRouter = createTRPCRouter({
               platformStripeFees: sql<number>`0`,
             })
             .from(orders)
-            .where(
-              sql`created_at >= date_trunc('month', now()) - interval '11 months'`
-            )
+            .where(monthlyTrendWhere)
             .groupBy(sql`date_trunc('month', created_at)`)
             .orderBy(asc(sql`date_trunc('month', created_at)`)),
         ]);
@@ -1060,7 +1361,9 @@ export const adminRouter = createTRPCRouter({
       const conditions = [];
 
       if (input.search) {
-        conditions.push(like(orders.orderNumber, `%${escapeLike(input.search)}%`));
+        conditions.push(
+          ilike(orders.orderNumber, `%${escapeLike(input.search)}%`),
+        );
       }
 
       if (input.status) {
@@ -1271,8 +1574,8 @@ export const adminRouter = createTRPCRouter({
   // Moderation Actions
   // ==========================================
 
-  // Flag a listing (set to archived with moderation note)
-  setListingTaxCode: adminProcedure
+  // Set or clear listing Stripe Tax code
+  setListingTaxCode: strictAdminProcedure
     .input(
       z.discriminatedUnion("action", [
         z.object({
@@ -1360,7 +1663,7 @@ export const adminRouter = createTRPCRouter({
     }),
 
   // Flag a listing (set to archived with moderation note)
-  flagListing: adminProcedure
+  flagListing: strictAdminProcedure
     .input(
       z.object({
         listingId: z.string().uuid(),
@@ -1386,26 +1689,42 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
-      await ctx.db
-        .update(listings)
-        .set({ status: "archived", updatedAt: new Date() })
-        .where(eq(listings.id, input.listingId));
+      await ctx.db.transaction(async (tx) => {
+        await tx
+          .update(listings)
+          .set({ status: "archived", updatedAt: new Date() })
+          .where(eq(listings.id, input.listingId));
 
-      // Notify the seller
-      await ctx.db.insert(notifications).values({
-        userId: listing.sellerId,
-        type: "system",
-        title: "Listing Flagged by Admin",
-        message: `Your listing "${listing.title}" has been flagged and removed from the marketplace. Reason: ${input.reason}`,
-        data: { listingId: listing.id },
-        read: false,
+        // Notify the seller
+        await tx.insert(notifications).values({
+          userId: listing.sellerId,
+          type: "system",
+          title: "Listing Flagged by Admin",
+          message: `Your listing "${listing.title}" has been flagged and removed from the marketplace. Reason: ${input.reason}`,
+          data: { listingId: listing.id },
+          read: false,
+        });
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "listing.flagged",
+          entityType: "listing",
+          entityId: listing.id,
+          summary: `Flagged listing "${listing.title}" and archived it.`,
+          metadata: {
+            sellerId: listing.sellerId,
+            previousStatus: listing.status,
+            reason: input.reason,
+          },
+        });
       });
 
       return { success: true };
     }),
 
-  // Unflag a listing (restore to active)
-  unflagListing: adminProcedure
+  // Unflag a listing (restore to active only when seller is active and verified)
+  unflagListing: strictAdminProcedure
     .input(z.object({ listingId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
       const listing = await ctx.db.query.listings.findFirst({
@@ -1426,24 +1745,55 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
-      const restoredAt = new Date();
-      await ctx.db
-        .update(listings)
-        .set({
-          status: "active",
-          publishedAt: restoredAt,
-          updatedAt: restoredAt,
-        })
-        .where(eq(listings.id, input.listingId));
+      const seller = await ctx.db.query.users.findFirst({
+        where: eq(users.id, listing.sellerId),
+        columns: {
+          id: true,
+          active: true,
+          verificationStatus: true,
+        },
+      });
 
-      // Notify the seller
-      await ctx.db.insert(notifications).values({
-        userId: listing.sellerId,
-        type: "system",
-        title: "Listing Restored",
-        message: `Your listing "${listing.title}" has been reviewed and restored to the marketplace.`,
-        data: { listingId: listing.id },
-        read: false,
+      if (!seller || !seller.active || seller.verificationStatus !== "verified") {
+        throw new TRPCError({
+          code: "PRECONDITION_FAILED",
+          message:
+            "Cannot restore listing because the owning seller account is not active and verified.",
+        });
+      }
+
+      const restoredAt = new Date();
+      await ctx.db.transaction(async (tx) => {
+        await tx
+          .update(listings)
+          .set({
+            status: "active",
+            publishedAt: restoredAt,
+            updatedAt: restoredAt,
+          })
+          .where(eq(listings.id, input.listingId));
+
+        // Notify the seller
+        await tx.insert(notifications).values({
+          userId: listing.sellerId,
+          type: "system",
+          title: "Listing Restored",
+          message: `Your listing "${listing.title}" has been reviewed and restored to the marketplace.`,
+          data: { listingId: listing.id },
+          read: false,
+        });
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "listing.unflagged",
+          entityType: "listing",
+          entityId: listing.id,
+          summary: `Restored flagged listing "${listing.title}" to active.`,
+          metadata: {
+            sellerId: listing.sellerId,
+          },
+        });
       });
 
       try {
@@ -1467,8 +1817,8 @@ export const adminRouter = createTRPCRouter({
       return { success: true };
     }),
 
-  // Suspend a user
-  suspendUser: adminProcedure
+  // Suspend a user (pauses active seller inventory sources and archives active listings)
+  suspendUser: strictAdminProcedure
     .input(
       z.object({
         userId: z.string().uuid(),
@@ -1476,6 +1826,13 @@ export const adminRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      if (input.userId === ctx.user.id) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: "You cannot suspend your own account",
+        });
+      }
+
       const user = await ctx.db.query.users.findFirst({
         where: eq(users.id, input.userId),
       });
@@ -1501,25 +1858,67 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
-      await ctx.db
-        .update(users)
-        .set({ active: false, updatedAt: new Date() })
-        .where(eq(users.id, input.userId));
+      const now = new Date();
+      await ctx.db.transaction(async (tx) => {
+        await tx
+          .update(users)
+          .set({ active: false, updatedAt: now })
+          .where(eq(users.id, input.userId));
 
-      // Notify the user
-      await ctx.db.insert(notifications).values({
-        userId: input.userId,
-        type: "system",
-        title: "Account Suspended",
-        message: `Your account has been suspended. Reason: ${input.reason}. Please contact support for more information.`,
-        read: false,
+        // Pause active ERP inventory feeds and archive active listings so suspended
+        // sellers cannot keep selling or ingesting live inventory changes.
+        const pausedSources = await tx
+          .update(inventorySources)
+          .set({ status: "paused", updatedAt: now })
+          .where(
+            and(
+              eq(inventorySources.sellerId, input.userId),
+              eq(inventorySources.status, "active"),
+            ),
+          )
+          .returning({ id: inventorySources.id });
+
+        const archivedListings = await tx
+          .update(listings)
+          .set({ status: "archived", updatedAt: now })
+          .where(
+            and(
+              eq(listings.sellerId, input.userId),
+              eq(listings.status, "active"),
+            ),
+          )
+          .returning({ id: listings.id });
+
+        // Notify the user
+        await tx.insert(notifications).values({
+          userId: input.userId,
+          type: "system",
+          title: "Account Suspended",
+          message: `Your account has been suspended. Reason: ${input.reason}. Please contact support for more information.`,
+          read: false,
+        });
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "user.suspended",
+          entityType: "user",
+          entityId: input.userId,
+          summary: `Suspended user ${user.email}.`,
+          metadata: {
+            role: user.role,
+            reason: input.reason,
+            pausedInventorySources: pausedSources.length,
+            archivedListings: archivedListings.length,
+          },
+        });
       });
 
       return { success: true };
     }),
 
-  // Unsuspend a user
-  unsuspendUser: adminProcedure
+  // Unsuspend a user and reset Redis content-moderation violation counter
+  unsuspendUser: strictAdminProcedure
     .input(z.object({ userId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
       const user = await ctx.db.query.users.findFirst({
@@ -1540,25 +1939,52 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
-      await ctx.db
-        .update(users)
-        .set({ active: true, updatedAt: new Date() })
-        .where(eq(users.id, input.userId));
+      let redisViolationReset = false;
+      try {
+        const redis = getRedisClient();
+        await redis.del(`violation-count:${input.userId}`);
+        redisViolationReset = true;
+      } catch (error) {
+        console.error("Failed to reset Redis violation counter on unsuspend", {
+          userId: input.userId,
+          error,
+        });
+      }
 
-      // Notify the user
-      await ctx.db.insert(notifications).values({
-        userId: input.userId,
-        type: "system",
-        title: "Account Reinstated",
-        message: "Your account has been reinstated. You can now access PlankMarket again.",
-        read: false,
+      await ctx.db.transaction(async (tx) => {
+        await tx
+          .update(users)
+          .set({ active: true, updatedAt: new Date() })
+          .where(eq(users.id, input.userId));
+
+        // Notify the user
+        await tx.insert(notifications).values({
+          userId: input.userId,
+          type: "system",
+          title: "Account Reinstated",
+          message: "Your account has been reinstated. You can now access PlankMarket again.",
+          read: false,
+        });
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "user.unsuspended",
+          entityType: "user",
+          entityId: input.userId,
+          summary: `Reinstated suspended user ${user.email}.`,
+          metadata: {
+            role: user.role,
+            redisViolationReset,
+          },
+        });
       });
 
       return { success: true };
     }),
 
-  // Force cancel an order
-  forceCancelOrder: adminProcedure
+  // Force cancel an order with FOR UPDATE locking and atomic CAS + inventory release
+  forceCancelOrder: strictAdminProcedure
     .input(
       z.object({
         orderId: z.string().uuid(),
@@ -1566,40 +1992,57 @@ export const adminRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      const order = await ctx.db.query.orders.findFirst({
-        where: eq(orders.id, input.orderId),
-        columns: {
-          id: true,
-          orderNumber: true,
-          buyerId: true,
-          sellerId: true,
-          stripePaymentIntentId: true,
-          paymentStatus: true,
-          status: true,
-          escrowStatus: true,
-          totalPrice: true,
-        },
+      const lockedOrder = await ctx.db.transaction(async (tx) => {
+        const [row] = await tx
+          .select({
+            id: orders.id,
+            orderNumber: orders.orderNumber,
+            buyerId: orders.buyerId,
+            sellerId: orders.sellerId,
+            stripePaymentIntentId: orders.stripePaymentIntentId,
+            paymentStatus: orders.paymentStatus,
+            status: orders.status,
+            escrowStatus: orders.escrowStatus,
+            totalPrice: orders.totalPrice,
+          })
+          .from(orders)
+          .where(eq(orders.id, input.orderId))
+          .for("update");
+
+        if (!row) {
+          throw new TRPCError({
+            code: "NOT_FOUND",
+            message: "Order not found",
+          });
+        }
+
+        const blockedStatuses = ["cancelled", "refunded", "shipped", "delivered"];
+        if (blockedStatuses.includes(row.status)) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: `Cannot force-cancel an order with status "${row.status}". Shipped or delivered orders must be handled through Refund or Disputes.`,
+          });
+        }
+
+        const inFlightPaymentStatuses = [
+          "processing",
+          "refund_pending",
+          "reconciliation_required",
+        ];
+        if (inFlightPaymentStatuses.includes(row.paymentStatus)) {
+          throw new TRPCError({
+            code: "CONFLICT",
+            message: `Cannot force-cancel an order while payment status is "${row.paymentStatus}". Wait for settlement or resolve reconciliation first.`,
+          });
+        }
+
+        return row;
       });
 
-      if (!order) {
-        throw new TRPCError({
-          code: "NOT_FOUND",
-          message: "Order not found",
-        });
-      }
-
-      const terminalStatuses = ["cancelled", "refunded", "delivered"];
-      if (terminalStatuses.includes(order.status)) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: `Cannot cancel an order with status "${order.status}"`,
-        });
-      }
-
       const refundedPaidOrder = Boolean(
-        order.stripePaymentIntentId &&
-          (order.paymentStatus === "succeeded" ||
-            order.paymentStatus === "partially_refunded"),
+        lockedOrder.stripePaymentIntentId &&
+          (lockedOrder.paymentStatus === "succeeded" ||
+            lockedOrder.paymentStatus === "partially_refunded"),
       );
       const refundResult = refundedPaidOrder
         ? await processOrderRefund({
@@ -1610,9 +2053,9 @@ export const adminRouter = createTRPCRouter({
         : null;
       if (!refundedPaidOrder) {
         await cancelUncapturedOrderPayment({
-          orderId: order.id,
-          paymentIntentId: order.stripePaymentIntentId,
-          expectedAmountCents: Math.round(Number(order.totalPrice) * 100),
+          orderId: lockedOrder.id,
+          paymentIntentId: lockedOrder.stripePaymentIntentId,
+          expectedAmountCents: Math.round(Number(lockedOrder.totalPrice) * 100),
         });
         await cancelPriority1ShipmentForOrder(input.orderId);
       }
@@ -1624,55 +2067,114 @@ export const adminRouter = createTRPCRouter({
             ? `[Admin force-cancel queued refund pending Stripe confirmation: ${input.reason}]`
             : `[Admin force-cancel queued refund for reconciliation review: ${input.reason}]`
         : `[Admin force-cancelled unpaid order: ${input.reason}]`;
-      await ctx.db
-        .update(orders)
-        .set({
-          ...(refundedPaidOrder
-            ? {}
-            : {
-                status: "cancelled" as const,
-                cancelledAt: new Date(),
-                ...(order.escrowStatus === "held"
-                  ? { escrowStatus: "refunded" }
-                  : {}),
-              }),
-          notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${adminAuditNote})`,
-          updatedAt: new Date(),
-        })
-        .where(eq(orders.id, input.orderId));
 
-      if (
-        !refundedPaidOrder &&
-        ["pending", "confirmed", "processing"].includes(order.status)
-      ) {
-        await releaseReservedInventory({
-          db: ctx.db,
-          orderId: input.orderId,
-          reason: "admin_force_cancelled_before_shipment",
+      await ctx.db.transaction(async (tx) => {
+        if (!refundedPaidOrder) {
+          const [current] = await tx
+            .select({
+              id: orders.id,
+              status: orders.status,
+              paymentStatus: orders.paymentStatus,
+            })
+            .from(orders)
+            .where(eq(orders.id, input.orderId))
+            .for("update");
+
+          if (
+            !current ||
+            current.status !== lockedOrder.status ||
+            current.paymentStatus !== lockedOrder.paymentStatus
+          ) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message:
+                "Order state changed concurrently while cancelling (for example, a payment was captured). Refresh and inspect the order before retrying.",
+            });
+          }
+
+          const [updated] = await tx
+            .update(orders)
+            .set({
+              status: "cancelled" as const,
+              cancelledAt: new Date(),
+              ...(lockedOrder.escrowStatus === "held"
+                ? { escrowStatus: "refunded" }
+                : {}),
+              notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${adminAuditNote})`,
+              updatedAt: new Date(),
+            })
+            .where(
+              and(
+                eq(orders.id, input.orderId),
+                eq(orders.status, lockedOrder.status),
+                eq(orders.paymentStatus, lockedOrder.paymentStatus),
+              ),
+            )
+            .returning({ id: orders.id });
+
+          if (!updated) {
+            throw new TRPCError({
+              code: "CONFLICT",
+              message:
+                "Order state changed concurrently while cancelling. Refresh and inspect the order before retrying.",
+            });
+          }
+
+          if (["pending", "confirmed", "processing"].includes(lockedOrder.status)) {
+            await releaseReservedInventory({
+              db: tx,
+              orderId: input.orderId,
+              reason: "admin_force_cancelled_before_shipment",
+            });
+          }
+
+          // Full refunds already create durable buyer/seller refund notifications.
+          await tx.insert(notifications).values([
+            {
+              userId: lockedOrder.buyerId,
+              type: "system" as const,
+              title: "Order Cancelled by Admin",
+              message: `Order ${lockedOrder.orderNumber} has been cancelled by an administrator. Reason: ${input.reason}`,
+              data: { orderId: lockedOrder.id },
+              read: false,
+            },
+            {
+              userId: lockedOrder.sellerId,
+              type: "system" as const,
+              title: "Order Cancelled by Admin",
+              message: `Order ${lockedOrder.orderNumber} has been cancelled by an administrator. Reason: ${input.reason}`,
+              data: { orderId: lockedOrder.id },
+              read: false,
+            },
+          ]);
+        } else {
+          await tx
+            .update(orders)
+            .set({
+              notes: sql`concat_ws(E'\n', nullif(${orders.notes}, ''), ${adminAuditNote})`,
+              updatedAt: new Date(),
+            })
+            .where(eq(orders.id, input.orderId));
+        }
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "order.force_cancelled",
+          entityType: "order",
+          entityId: lockedOrder.id,
+          summary: `Force-cancelled order ${lockedOrder.orderNumber}.`,
+          metadata: {
+            orderNumber: lockedOrder.orderNumber,
+            reason: input.reason,
+            previousStatus: lockedOrder.status,
+            previousPaymentStatus: lockedOrder.paymentStatus,
+            refundedPaidOrder,
+            refundState: refundResult?.state ?? null,
+            providerStatus: refundResult?.providerStatus ?? null,
+          },
         });
-      }
-
-      // Full refunds already create durable buyer/seller refund notifications.
-      if (!refundedPaidOrder) {
-        await ctx.db.insert(notifications).values([
-          {
-            userId: order.buyerId,
-            type: "system" as const,
-            title: "Order Cancelled by Admin",
-            message: `Order ${order.orderNumber} has been cancelled by an administrator. Reason: ${input.reason}`,
-            data: { orderId: order.id },
-            read: false,
-          },
-          {
-            userId: order.sellerId,
-            type: "system" as const,
-            title: "Order Cancelled by Admin",
-            message: `Order ${order.orderNumber} has been cancelled by an administrator. Reason: ${input.reason}`,
-            data: { orderId: order.id },
-            read: false,
-          },
-        ]);
-      }
+      });
 
       return {
         success: true,
@@ -1682,7 +2184,7 @@ export const adminRouter = createTRPCRouter({
     }),
 
   // Refund an order (full or partial)
-  refundOrder: adminProcedure
+  refundOrder: strictAdminProcedure
     .input(
       z.object({
         orderId: z.string().uuid(),
@@ -1715,6 +2217,24 @@ export const adminRouter = createTRPCRouter({
         orderId: input.orderId,
         amountCents: input.amountCents,
         reason: input.reason,
+      });
+
+      await appendAuditEvent(ctx.db, {
+        actorType: "admin",
+        actorId: ctx.user.id,
+        action: "order.refunded",
+        entityType: "order",
+        entityId: order.id,
+        summary: `Initiated $${result.amountRefunded.toFixed(2)} refund on order ${order.orderNumber} (${result.state}).`,
+        metadata: {
+          orderNumber: order.orderNumber,
+          refundId: result.refundId,
+          requestedAmountCents: input.amountCents ?? null,
+          amountRefunded: result.amountRefunded,
+          refundState: result.state,
+          providerStatus: result.providerStatus,
+          reason: input.reason,
+        },
       });
 
       const refundAmountFormatted = `$${result.amountRefunded.toFixed(2)}`;
@@ -1763,13 +2283,14 @@ export const adminRouter = createTRPCRouter({
     }),
 
   // Retry a failed escrow transfer
-  retryTransfer: adminProcedure
+  retryTransfer: strictAdminProcedure
     .input(z.object({ orderId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
       const order = await ctx.db.query.orders.findFirst({
         where: eq(orders.id, input.orderId),
         columns: {
           id: true,
+          orderNumber: true,
           escrowStatus: true,
           transferFailedAt: true,
           shippedAt: true,
@@ -1813,6 +2334,20 @@ export const adminRouter = createTRPCRouter({
           pickedUpAt: order.shippedAt.toISOString(),
           pickupConfirmed: true,
           source: "priority1",
+        },
+      });
+
+      await appendAuditEvent(ctx.db, {
+        actorType: "admin",
+        actorId: ctx.user.id,
+        action: "order.transfer_retried",
+        entityType: "order",
+        entityId: order.id,
+        summary: `Queued Connect transfer retry for order ${order.orderNumber}.`,
+        metadata: {
+          orderNumber: order.orderNumber,
+          transferFailedAt: order.transferFailedAt.toISOString(),
+          shippedAt: order.shippedAt.toISOString(),
         },
       });
 
@@ -1867,7 +2402,7 @@ export const adminRouter = createTRPCRouter({
   }),
 
   // Update a single setting (upsert)
-  updateSetting: adminProcedure
+  updateSetting: strictAdminProcedure
     .input(platformSettingUpdateInput)
     .mutation(async ({ ctx, input }) => {
       const value = parseMutablePlatformSetting(input.key, input.value);
@@ -1914,7 +2449,7 @@ export const adminRouter = createTRPCRouter({
     }),
 
   // Batch update settings
-  updateSettings: adminProcedure
+  updateSettings: strictAdminProcedure
     .input(
       z
         .array(platformSettingUpdateInput)
@@ -2043,7 +2578,7 @@ export const adminRouter = createTRPCRouter({
     }),
 
   // Re-poll shipment status from Priority1
-  repollShipment: adminProcedure
+  repollShipment: strictAdminProcedure
     .input(
       z.object({
         shipmentId: z.string().uuid(),
@@ -2248,20 +2783,44 @@ export const adminRouter = createTRPCRouter({
           );
       }
 
+      await appendAuditEvent(ctx.db, {
+        actorType: "admin",
+        actorId: ctx.user.id,
+        action: "shipment.repolled",
+        entityType: "shipment",
+        entityId: shipment.id,
+        summary: `Re-polled Priority1 shipment for order ${shipment.order.orderNumber} (${shipment.status} -> ${statusUpdate.mappedStatus}).`,
+        metadata: {
+          orderId: shipment.orderId,
+          orderNumber: shipment.order.orderNumber,
+          previousStatus: shipment.status,
+          nextStatus: statusUpdate.mappedStatus,
+          priority1ShipmentId: String(p1Shipment.id),
+          proNumber,
+          bolNumber,
+          providerDryRun,
+          emittedPickupEvent: needsPickupEvent,
+        },
+      });
+
       return updatedShipment;
     }),
 
-  // Get shipping aggregate statistics
+  // Get shipping aggregate statistics (excluding cancelled, refunded, and unpaid pending orders)
   getShippingStats: adminProcedure.query(async ({ ctx }) => {
-    // Get shipment counts
+    // Get shipment counts for realized paid orders
     const [shipmentCounts] = await ctx.db
       .select({
-        totalShipments: sql<number>`cast(count(*) as integer)`,
-        activeShipments: sql<number>`cast(count(*) filter (where status IN ('dispatched', 'in_transit', 'out_for_delivery')) as integer)`,
+        totalShipments:
+          sql<number>`cast(count(*) filter (where ${shipments.status} <> 'cancelled') as integer)`,
+        activeShipments:
+          sql<number>`cast(count(*) filter (where ${shipments.status} IN ('dispatched', 'in_transit', 'out_for_delivery')) as integer)`,
       })
-      .from(shipments);
+      .from(shipments)
+      .innerJoin(orders, eq(shipments.orderId, orders.id))
+      .where(realizedOrderWhere);
 
-    // Get revenue totals from orders with shipments (join to ensure they have shipping)
+    // Get freight revenue totals from realized paid orders with non-cancelled shipments
     const [revenueTotals] = await ctx.db
       .select({
         totalFreightBooked:
@@ -2273,16 +2832,19 @@ export const adminRouter = createTRPCRouter({
         totalMargin: sql<number>`coalesce(sum(${orders.shippingMargin}), 0)`,
       })
       .from(orders)
-      .innerJoin(shipments, eq(shipments.orderId, orders.id));
+      .innerJoin(shipments, eq(shipments.orderId, orders.id))
+      .where(
+        and(realizedOrderWhere, notInArray(shipments.status, ["cancelled"])),
+      );
 
     return {
-      totalShipments: shipmentCounts.totalShipments,
-      activeShipments: shipmentCounts.activeShipments,
-      totalFreightBooked: revenueTotals.totalFreightBooked,
-      totalBuyerFreightCharges: revenueTotals.totalBuyerFreightCharges,
+      totalShipments: shipmentCounts?.totalShipments ?? 0,
+      activeShipments: shipmentCounts?.activeShipments ?? 0,
+      totalFreightBooked: revenueTotals?.totalFreightBooked ?? 0,
+      totalBuyerFreightCharges: revenueTotals?.totalBuyerFreightCharges ?? 0,
       totalSellerFreightContributions:
-        revenueTotals.totalSellerFreightContributions,
-      totalMargin: revenueTotals.totalMargin,
+        revenueTotals?.totalSellerFreightContributions ?? 0,
+      totalMargin: revenueTotals?.totalMargin ?? 0,
     };
   }),
 
@@ -2349,8 +2911,8 @@ export const adminRouter = createTRPCRouter({
       };
     }),
 
-  // Review a content violation
-  reviewContentViolation: adminProcedure
+  // Review a content violation (decrements/resets Redis counter on false positives)
+  reviewContentViolation: strictAdminProcedure
     .input(
       z.object({
         violationId: z.string().uuid(),
@@ -2370,17 +2932,64 @@ export const adminRouter = createTRPCRouter({
         });
       }
 
-      const [updated] = await ctx.db
-        .update(contentViolations)
-        .set({
-          reviewed: true,
-          reviewedBy: ctx.user.id,
-          reviewedAt: new Date(),
-          falsePositive: input.falsePositive,
-          adminNotes: input.adminNotes,
-        })
-        .where(eq(contentViolations.id, input.violationId))
-        .returning();
+      let redisCounterAdjusted = false;
+      if (
+        input.falsePositive &&
+        !(violation.reviewed && violation.falsePositive)
+      ) {
+        try {
+          const redis = getRedisClient();
+          const counterKey = `violation-count:${violation.userId}`;
+          const nextCount = await redis.decr(counterKey);
+          if (typeof nextCount === "number" && nextCount <= 0) {
+            await redis.del(counterKey);
+          }
+          redisCounterAdjusted = true;
+        } catch (error) {
+          console.error(
+            "Failed to adjust Redis violation counter on false-positive review",
+            {
+              violationId: input.violationId,
+              userId: violation.userId,
+              error,
+            },
+          );
+        }
+      }
+
+      const updated = await ctx.db.transaction(async (tx) => {
+        const [row] = await tx
+          .update(contentViolations)
+          .set({
+            reviewed: true,
+            reviewedBy: ctx.user.id,
+            reviewedAt: new Date(),
+            falsePositive: input.falsePositive,
+            adminNotes: input.adminNotes,
+          })
+          .where(eq(contentViolations.id, input.violationId))
+          .returning();
+
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "moderation.violation_reviewed",
+          entityType: "content_violation",
+          entityId: input.violationId,
+          summary: input.falsePositive
+            ? "Marked content violation as false positive."
+            : "Confirmed content violation.",
+          metadata: {
+            userId: violation.userId,
+            contentType: violation.contentType,
+            falsePositive: input.falsePositive,
+            adminNotes: input.adminNotes ?? null,
+            redisCounterAdjusted,
+          },
+        });
+
+        return row;
+      });
 
       return updated;
     }),

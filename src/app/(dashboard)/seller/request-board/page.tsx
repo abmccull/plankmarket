@@ -1,6 +1,7 @@
 "use client";
 
 import { useState } from "react";
+import { useSearchParams } from "next/navigation";
 import { trpc } from "@/lib/trpc/client";
 import {
   Card,
@@ -26,20 +27,28 @@ import {
   DialogHeader,
   DialogTitle,
 } from "@/components/ui/dialog";
+import { QueryErrorState } from "@/components/ui/state-panel";
 import { toast } from "sonner";
-import { getErrorMessage } from "@/lib/utils";
+import { formatCurrency, getErrorMessage } from "@/lib/utils";
 import {
+  CheckCircle2,
+  ChevronLeft,
+  ChevronRight,
   ClipboardList,
   Loader2,
   MapPin,
   Clock,
   MessageSquare,
+  Truck,
+  Warehouse,
 } from "lucide-react";
 import Image from "next/image";
 import Link from "next/link";
 import { isListingVisibleToBuyers } from "@/lib/listing-freshness";
 
 // ─── Constants ────────────────────────────────────────────────────────────────
+
+const PAGE_SIZE = 20;
 
 const MATERIAL_OPTIONS = [
   { value: "all", label: "All Materials" },
@@ -52,7 +61,15 @@ const MATERIAL_OPTIONS = [
   { value: "other", label: "Other" },
 ] as const;
 
-type MaterialFilter = "all" | "hardwood" | "engineered" | "laminate" | "vinyl_lvp" | "bamboo" | "tile" | "other";
+type MaterialFilter =
+  | "all"
+  | "hardwood"
+  | "engineered"
+  | "laminate"
+  | "vinyl_lvp"
+  | "bamboo"
+  | "tile"
+  | "other";
 
 const URGENCY_FILTER_OPTIONS = [
   { value: "all", label: "Any Urgency" },
@@ -97,6 +114,31 @@ function formatDate(date: Date | string) {
   });
 }
 
+function formatSpecEntries(specs: Record<string, unknown> | null | undefined): string[] {
+  if (!specs) return [];
+  const entries: string[] = [];
+  for (const [key, val] of Object.entries(specs)) {
+    if (val === null || val === undefined || val === "" || val === false) {
+      continue;
+    }
+    const label = key
+      .replace(/([A-Z])/g, " $1")
+      .replace(/_/g, " ")
+      .replace(/^\w/, (c) => c.toUpperCase())
+      .trim();
+    if (val === true) {
+      entries.push(label);
+    } else if (Array.isArray(val)) {
+      if (val.length > 0) {
+        entries.push(`${label}: ${val.map((v) => String(v).replace(/_/g, " ")).join(", ")}`);
+      }
+    } else {
+      entries.push(`${label}: ${String(val).replace(/_/g, " ")}`);
+    }
+  }
+  return entries;
+}
+
 // ─── Request type ─────────────────────────────────────────────────────────────
 
 type BuyerRequest = {
@@ -105,8 +147,14 @@ type BuyerRequest = {
   materialTypes: string[] | null;
   minTotalSqFt: number | null;
   maxTotalSqFt: number | null;
+  priceMinPerSqFt?: number | null;
   priceMaxPerSqFt: number | null;
   destinationZip: string;
+  pickupOk?: boolean | null;
+  pickupRadiusMiles?: number | null;
+  shippingOk?: boolean | null;
+  specs?: Record<string, unknown> | null;
+  notes?: string | null;
   urgency: string | null;
   responseCount: number;
   createdAt: Date;
@@ -126,17 +174,24 @@ function RespondDialog({
   open,
   onOpenChange,
   listings,
+  onResponded,
 }: {
   request: BuyerRequest | null;
   open: boolean;
   onOpenChange: (open: boolean) => void;
   listings: ActiveListing[];
+  onResponded: (requestId: string) => void;
 }) {
   const [message, setMessage] = useState("");
   const [selectedListingId, setSelectedListingId] = useState("");
-  const matchingListings = listings.filter((listing) =>
-    request?.materialTypes?.includes(listing.materialType),
+  const hasMaterialConstraint = Boolean(
+    request?.materialTypes && request.materialTypes.length > 0,
   );
+  const matchingListings = hasMaterialConstraint
+    ? listings.filter((listing) =>
+        request!.materialTypes!.includes(listing.materialType),
+      )
+    : listings;
 
   const respondMutation = trpc.buyerRequest.respond.useMutation();
 
@@ -160,9 +215,14 @@ function RespondDialog({
       toast.success("Response sent!");
       setMessage("");
       setSelectedListingId("");
+      onResponded(request.id);
       onOpenChange(false);
     } catch (err: unknown) {
-      toast.error(getErrorMessage(err, "Failed to send response."));
+      const errMsg = getErrorMessage(err, "Failed to send response.");
+      if (errMsg.toLowerCase().includes("already responded")) {
+        onResponded(request.id);
+      }
+      toast.error(errMsg);
     }
   };
 
@@ -225,7 +285,9 @@ function RespondDialog({
           ) : (
             <div className="rounded-lg border border-dashed p-4 text-sm">
               <p className="font-medium">
-                A matching active listing is required
+                {hasMaterialConstraint
+                  ? "A matching active listing is required"
+                  : "An active listing is required"}
               </p>
               <p className="mt-1 text-muted-foreground">
                 Publish the inventory you can supply before responding so the
@@ -239,10 +301,11 @@ function RespondDialog({
         </div>
 
         <DialogFooter>
-          <Button variant="outline" onClick={handleClose}>
+          <Button type="button" variant="outline" onClick={handleClose}>
             Cancel
           </Button>
           <Button
+            type="button"
             onClick={handleSubmit}
             disabled={
               respondMutation.isPending ||
@@ -268,89 +331,155 @@ function RespondDialog({
 
 function RequestBoardCard({
   request,
+  hasResponded,
+  isHighlighted,
   onRespond,
 }: {
   request: BuyerRequest;
+  hasResponded: boolean;
+  isHighlighted: boolean;
   onRespond: (req: BuyerRequest) => void;
 }) {
-  return (
-    <Card>
-      <CardContent className="p-4">
-        <div className="flex items-start justify-between gap-4">
-          {request.thumbnailUrl && (
-            <div className="relative w-14 h-14 rounded-md overflow-hidden border bg-muted shrink-0">
-              <Image
-                src={request.thumbnailUrl}
-                alt=""
-                fill
-                sizes="56px"
-                className="object-cover"
-                loading="lazy"
-              />
-            </div>
-          )}
-          <div className="flex-1 min-w-0 space-y-2">
-            <div className="flex items-center gap-2 flex-wrap">
-              <h2 className="font-semibold truncate">
-                {request.title || "Untitled Request"}
-              </h2>
-              {request.urgency && (
-                <Badge
-                  variant={URGENCY_VARIANT[request.urgency] ?? "outline"}
-                  className="text-xs"
-                >
-                  {URGENCY_LABEL[request.urgency] ?? request.urgency}
-                </Badge>
-              )}
-            </div>
+  const specTags = formatSpecEntries(request.specs);
 
-            {request.materialTypes && request.materialTypes.length > 0 && (
-              <div className="flex flex-wrap gap-1">
-                {request.materialTypes.map((m) => (
-                  <Badge key={m} variant="outline" className="text-xs">
-                    {m.replace("_", " ")}
-                  </Badge>
-                ))}
-              </div>
+  return (
+    <Card className={isHighlighted ? "border-primary ring-1 ring-primary" : undefined}>
+      <CardContent className="p-4">
+        <div className="flex flex-col gap-4 sm:flex-row sm:items-start sm:justify-between">
+          <div className="flex items-start gap-3 flex-1 min-w-0">
+            {request.thumbnailUrl && (
+              <a
+                href={request.thumbnailUrl}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="relative h-16 w-16 rounded-md overflow-hidden border bg-muted shrink-0 block focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring"
+                aria-label={`View reference photo for ${request.title || "buyer request"}`}
+              >
+                <Image
+                  src={request.thumbnailUrl}
+                  alt={`Reference photo for ${request.title || "buyer request"}`}
+                  fill
+                  sizes="64px"
+                  className="object-cover"
+                  loading="lazy"
+                />
+              </a>
             )}
 
-            <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
-              {(request.minTotalSqFt || request.maxTotalSqFt) && (
-                <span>
-                  {request.minTotalSqFt?.toLocaleString() ?? "0"}
-                  {request.maxTotalSqFt
-                    ? `–${request.maxTotalSqFt.toLocaleString()}`
-                    : "+"}
-                  {" sqft"}
-                </span>
+            <div className="flex-1 min-w-0 space-y-2">
+              <div className="flex items-center gap-2 flex-wrap">
+                <h2 className="font-semibold">
+                  {request.title || "Untitled Request"}
+                </h2>
+                {request.urgency && (
+                  <Badge
+                    variant={URGENCY_VARIANT[request.urgency] ?? "outline"}
+                    className="text-xs"
+                  >
+                    {URGENCY_LABEL[request.urgency] ?? request.urgency}
+                  </Badge>
+                )}
+                {hasResponded && (
+                  <Badge variant="success" className="text-xs gap-1">
+                    <CheckCircle2 className="h-3 w-3" aria-hidden="true" />
+                    Responded
+                  </Badge>
+                )}
+              </div>
+
+              {request.materialTypes && request.materialTypes.length > 0 && (
+                <div className="flex flex-wrap gap-1">
+                  {request.materialTypes.map((m) => (
+                    <Badge key={m} variant="outline" className="text-xs capitalize">
+                      {m.replace(/_/g, " ")}
+                    </Badge>
+                  ))}
+                </div>
               )}
-              {request.priceMaxPerSqFt && (
-                <span>Up to ${request.priceMaxPerSqFt}/sqft</span>
-              )}
-              {request.destinationZip && (
+
+              <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-muted-foreground">
+                {(request.minTotalSqFt || request.maxTotalSqFt) && (
+                  <span>
+                    {request.minTotalSqFt?.toLocaleString() ?? "0"}
+                    {request.maxTotalSqFt
+                      ? `–${request.maxTotalSqFt.toLocaleString()}`
+                      : "+"}
+                    {" sq ft"}
+                  </span>
+                )}
+                {(request.priceMinPerSqFt || request.priceMaxPerSqFt) && (
+                  <span>
+                    {request.priceMinPerSqFt && request.priceMaxPerSqFt
+                      ? `${formatCurrency(request.priceMinPerSqFt)}–${formatCurrency(request.priceMaxPerSqFt)}/sq ft`
+                      : request.priceMaxPerSqFt
+                        ? `Up to ${formatCurrency(request.priceMaxPerSqFt)}/sq ft`
+                        : `From ${formatCurrency(request.priceMinPerSqFt!)}/sq ft`}
+                  </span>
+                )}
+                {request.destinationZip && (
+                  <span className="flex items-center gap-1">
+                    <MapPin className="h-3 w-3" aria-hidden="true" />
+                    ZIP {request.destinationZip}
+                  </span>
+                )}
+                {request.shippingOk && (
+                  <span className="flex items-center gap-1">
+                    <Truck className="h-3 w-3" aria-hidden="true" />
+                    Shipping OK
+                  </span>
+                )}
+                {request.pickupOk && (
+                  <span className="flex items-center gap-1">
+                    <Warehouse className="h-3 w-3" aria-hidden="true" />
+                    Pickup OK
+                    {request.pickupRadiusMiles
+                      ? ` (${request.pickupRadiusMiles} mi)`
+                      : ""}
+                  </span>
+                )}
                 <span className="flex items-center gap-1">
-                  <MapPin className="h-3 w-3" aria-hidden="true" />
-                  {request.destinationZip}
+                  <Clock className="h-3 w-3" aria-hidden="true" />
+                  {formatDate(request.createdAt)}
                 </span>
+              </div>
+
+              {specTags.length > 0 && (
+                <div className="flex flex-wrap gap-1.5 pt-1">
+                  {specTags.map((spec) => (
+                    <Badge
+                      key={spec}
+                      variant="secondary"
+                      className="text-xs font-normal"
+                    >
+                      {spec}
+                    </Badge>
+                  ))}
+                </div>
               )}
-              <span className="flex items-center gap-1">
-                <Clock className="h-3 w-3" aria-hidden="true" />
-                {formatDate(request.createdAt)}
-              </span>
+
+              {request.notes && (
+                <p className="text-sm text-muted-foreground whitespace-pre-wrap rounded-md bg-muted/30 p-2.5">
+                  {request.notes}
+                </p>
+              )}
             </div>
           </div>
 
-          <div className="flex flex-col items-end gap-2 shrink-0">
+          <div className="flex flex-row sm:flex-col items-center sm:items-end justify-between sm:justify-start gap-2 shrink-0">
             <div className="flex items-center gap-1 text-xs text-muted-foreground">
               <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-              {request.responseCount ?? 0}
+              {request.responseCount ?? 0}{" "}
+              {(request.responseCount ?? 0) === 1 ? "response" : "responses"}
             </div>
             <Button
+              type="button"
               size="sm"
+              variant={hasResponded ? "outline" : "default"}
+              disabled={hasResponded}
               onClick={() => onRespond(request)}
               aria-label={`Respond to request: ${request.title || "Untitled Request"}`}
             >
-              Respond
+              {hasResponded ? "Responded" : "Respond"}
             </Button>
           </div>
         </div>
@@ -362,19 +491,28 @@ function RequestBoardCard({
 // ─── Page ─────────────────────────────────────────────────────────────────────
 
 export default function SellerRequestBoardPage() {
+  const searchParams = useSearchParams();
+  const highlightedRequestId = searchParams.get("request");
+  const utils = trpc.useUtils();
+
   const [materialFilter, setMaterialFilter] = useState<MaterialFilter>("all");
   const [urgencyFilter, setUrgencyFilter] = useState<UrgencyFilter>("all");
   const [sortBy, setSortBy] = useState<SortOption>("newest");
+  const [page, setPage] = useState(1);
   const [respondTarget, setRespondTarget] = useState<BuyerRequest | null>(null);
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [respondedIds, setRespondedIds] = useState<Set<string>>(
+    () => new Set(),
+  );
 
-  const { data, isLoading } = trpc.buyerRequest.browse.useQuery({
-    materialTypes: materialFilter !== "all" ? [materialFilter] : undefined,
-    urgency: urgencyFilter !== "all" ? urgencyFilter : undefined,
-    sort: sortBy,
-    page: 1,
-    limit: 30,
-  });
+  const { data, isLoading, isError, isFetching, refetch } =
+    trpc.buyerRequest.browse.useQuery({
+      materialTypes: materialFilter !== "all" ? [materialFilter] : undefined,
+      urgency: urgencyFilter !== "all" ? urgencyFilter : undefined,
+      sort: sortBy,
+      page,
+      limit: PAGE_SIZE,
+    });
 
   const { data: myListingsData } = trpc.listing.getMyListings.useQuery({
     page: 1,
@@ -403,11 +541,20 @@ export default function SellerRequestBoardPage() {
       materialType: listing.materialType,
     }));
 
-  const requests: BuyerRequest[] = data?.items ?? [];
+  const requests: BuyerRequest[] = (data?.items ?? []) as BuyerRequest[];
 
   const handleRespond = (req: BuyerRequest) => {
     setRespondTarget(req);
     setDialogOpen(true);
+  };
+
+  const handleResponded = (requestId: string) => {
+    setRespondedIds((prev) => {
+      const next = new Set(prev);
+      next.add(requestId);
+      return next;
+    });
+    void utils.buyerRequest.browse.invalidate();
   };
 
   return (
@@ -437,7 +584,10 @@ export default function SellerRequestBoardPage() {
           </Label>
           <Select
             value={materialFilter}
-            onValueChange={(v) => setMaterialFilter(v as MaterialFilter)}
+            onValueChange={(v) => {
+              setMaterialFilter(v as MaterialFilter);
+              setPage(1);
+            }}
           >
             <SelectTrigger id="filter-material" className="w-[160px]">
               <SelectValue />
@@ -461,7 +611,10 @@ export default function SellerRequestBoardPage() {
           </Label>
           <Select
             value={urgencyFilter}
-            onValueChange={(v) => setUrgencyFilter(v as UrgencyFilter)}
+            onValueChange={(v) => {
+              setUrgencyFilter(v as UrgencyFilter);
+              setPage(1);
+            }}
           >
             <SelectTrigger id="filter-urgency" className="w-[160px]">
               <SelectValue />
@@ -485,7 +638,10 @@ export default function SellerRequestBoardPage() {
           </Label>
           <Select
             value={sortBy}
-            onValueChange={(v) => setSortBy(v as SortOption)}
+            onValueChange={(v) => {
+              setSortBy(v as SortOption);
+              setPage(1);
+            }}
           >
             <SelectTrigger id="filter-sort" className="w-[160px]">
               <SelectValue />
@@ -506,6 +662,13 @@ export default function SellerRequestBoardPage() {
         <div className="flex items-center justify-center py-12">
           <Loader2 className="h-6 w-6 animate-spin text-muted-foreground" />
         </div>
+      ) : isError ? (
+        <QueryErrorState
+          title="We couldn't load open buyer requests"
+          description="Check your connection and try loading the request board again."
+          onRetry={() => void refetch()}
+          isRetrying={isFetching}
+        />
       ) : requests.length === 0 ? (
         <div className="text-center py-16 border rounded-lg bg-muted/20">
           <ClipboardList
@@ -519,21 +682,50 @@ export default function SellerRequestBoardPage() {
           </p>
         </div>
       ) : (
-        <div className="space-y-3">
-          {requests.map((req) => (
-            <RequestBoardCard
-              key={req.id}
-              request={req}
-              onRespond={handleRespond}
-            />
-          ))}
-        </div>
-      )}
+        <>
+          <div className="space-y-3">
+            {requests.map((req) => (
+              <RequestBoardCard
+                key={req.id}
+                request={req}
+                hasResponded={respondedIds.has(req.id)}
+                isHighlighted={highlightedRequestId === req.id}
+                onRespond={handleRespond}
+              />
+            ))}
+          </div>
 
-      {data && data.total > requests.length && (
-        <p className="text-sm text-muted-foreground text-center">
-          Showing {requests.length} of {data.total} requests
-        </p>
+          {data && data.totalPages > 1 && (
+            <div className="flex items-center justify-between border-t pt-4">
+              <p className="text-sm text-muted-foreground">
+                Page {data.page} of {data.totalPages} ({data.total} open
+                requests)
+              </p>
+              <div className="flex items-center gap-2">
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={page <= 1 || isFetching}
+                  onClick={() => setPage((p) => Math.max(1, p - 1))}
+                >
+                  <ChevronLeft className="mr-1 h-4 w-4" />
+                  Previous
+                </Button>
+                <Button
+                  type="button"
+                  variant="outline"
+                  size="sm"
+                  disabled={!data.hasMore || isFetching}
+                  onClick={() => setPage((p) => p + 1)}
+                >
+                  Next
+                  <ChevronRight className="ml-1 h-4 w-4" />
+                </Button>
+              </div>
+            </div>
+          )}
+        </>
       )}
 
       {/* Respond Dialog */}
@@ -542,6 +734,7 @@ export default function SellerRequestBoardPage() {
         open={dialogOpen}
         onOpenChange={setDialogOpen}
         listings={activeListings}
+        onResponded={handleResponded}
       />
 
       {/* Accessible empty state description for screen readers */}
@@ -551,3 +744,4 @@ export default function SellerRequestBoardPage() {
     </div>
   );
 }
+

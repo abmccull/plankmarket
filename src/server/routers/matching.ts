@@ -5,8 +5,8 @@ import {
 } from "../trpc";
 import { userPreferences } from "../db/schema/user-preferences";
 import { buyerRequests } from "../db/schema/buyer-requests";
-import { listings } from "../db/schema";
-import { and, eq, sql, lte, gte, inArray } from "drizzle-orm";
+import { listings, warehouses } from "../db/schema";
+import { and, eq, gt, gte, inArray, isNull, lte, or, sql } from "drizzle-orm";
 import {
   publicListingColumns,
   publicMediaColumns,
@@ -40,8 +40,9 @@ export const matchingRouter = createTRPCRouter({
       };
     }
 
+    const now = new Date();
     // Build filter conditions
-    const conditions = [publicActiveListingWhere(new Date(), ctx.user)];
+    const conditions = [publicActiveListingWhere(now, ctx.user)];
     const purchasePrice = getDirectPurchaseUnitPriceSql();
 
     // Filter by preferred material types
@@ -103,8 +104,8 @@ export const matchingRouter = createTRPCRouter({
       where: and(...conditions),
       columns: publicListingColumns,
       orderBy: [
-        // Promoted listings first, then newest
-        sql`${listings.promotionTier} IS NOT NULL DESC`,
+        // Actively promoted listings first (respecting promotionExpiresAt), then newest
+        sql`(${listings.promotionTier} IS NOT NULL AND ${listings.promotionExpiresAt} > ${now}) DESC`,
         sql`${listings.createdAt} DESC`,
       ],
       limit: MAX_RECOMMENDATIONS,
@@ -120,8 +121,43 @@ export const matchingRouter = createTRPCRouter({
       },
     });
 
+    const warehouseIds = [
+      ...new Set(
+        items
+          .map((item) => item.warehouseId)
+          .filter((id): id is string => typeof id === "string" && id.length > 0),
+      ),
+    ];
+    const warehouseById = new Map(
+      warehouseIds.length > 0
+        ? (
+            await ctx.db
+              .select({
+                id: warehouses.id,
+                sellerId: warehouses.sellerId,
+                active: warehouses.active,
+                address: warehouses.address,
+                city: warehouses.city,
+                state: warehouses.state,
+                zip: warehouses.zip,
+                contactName: warehouses.contactName,
+                phone: warehouses.phone,
+              })
+              .from(warehouses)
+              .where(inArray(warehouses.id, warehouseIds))
+          ).map((warehouse) => [warehouse.id, warehouse])
+        : [],
+    );
+
     return {
-      items: items.map(toPublicListing),
+      items: items.map((item) =>
+        toPublicListing({
+          ...item,
+          warehouse: item.warehouseId
+            ? (warehouseById.get(item.warehouseId) ?? null)
+            : null,
+        }),
+      ),
       prefsIncomplete: false,
     };
   }),
@@ -142,16 +178,20 @@ export const matchingRouter = createTRPCRouter({
       };
     }
 
-    // Build filter conditions against open buyer requests
-    const conditions = [eq(buyerRequests.status, "open")];
+    const now = new Date();
+    // Build filter conditions against non-expired open buyer requests
+    const conditions = [
+      eq(buyerRequests.status, "open"),
+      or(isNull(buyerRequests.expiresAt), gt(buyerRequests.expiresAt, now))!,
+    ];
 
     // Match requests that want material types the seller typically carries
     if (prefs.typicalMaterialTypes && prefs.typicalMaterialTypes.length > 0) {
       conditions.push(
         sql`${buyerRequests.materialTypes} ?| array[${sql.join(
           prefs.typicalMaterialTypes.map((m: string) => sql`${m}`),
-          sql`, `
-        )}]`
+          sql`, `,
+        )}]::text[]`,
       );
     }
 

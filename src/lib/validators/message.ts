@@ -1,9 +1,8 @@
 import { z } from "zod";
-import { noContactInfo } from "@/lib/content-filter/zod";
 
 export const sendMessageSchema = z.object({
   conversationId: z.string().uuid(),
-  body: z.string().min(1).max(2000).superRefine(noContactInfo("message")),
+  body: z.string().min(1).max(2000),
 });
 
 export const getMessagesSchema = z.object({

@@ -36,6 +36,7 @@ import {
 } from "../trpc";
 
 export const BUYER_CLAIM_WINDOW_MS = 48 * 60 * 60 * 1000;
+export const NON_DELIVERY_CLAIM_THRESHOLD_MS = 14 * 24 * 60 * 60 * 1000;
 
 const ACTIVE_DISPUTE_STATUSES = ["open", "under_review"] as const;
 const TERMINAL_DISPUTE_STATUSES = [
@@ -151,9 +152,38 @@ export function evaluateBuyerClaimEligibility(params: {
   orderStatus: string;
   paymentStatus: string | null;
   deliveryOccurredAt: Date | null;
+  shippedAt?: Date | null;
   now?: Date;
 }) {
   const now = params.now ?? new Date();
+  if (
+    params.orderStatus === "shipped" &&
+    !params.deliveryOccurredAt &&
+    params.shippedAt &&
+    now.getTime() - params.shippedAt.getTime() > NON_DELIVERY_CLAIM_THRESHOLD_MS
+  ) {
+    if (
+      params.paymentStatus !== "succeeded" &&
+      params.paymentStatus !== "partially_refunded"
+    ) {
+      return {
+        eligible: false as const,
+        code: "not_paid" as const,
+        message: "Only paid orders can enter the claims process.",
+        deliveryOccurredAt: null,
+        reportingDeadlineAt: null,
+      };
+    }
+    return {
+      eligible: true as const,
+      code: "non_delivery_eligible" as const,
+      message:
+        "This shipment has exceeded 14 days in transit without delivery and is eligible for a non-delivery claim.",
+      deliveryOccurredAt: null,
+      reportingDeadlineAt: null,
+    };
+  }
+
   if (params.orderStatus !== "delivered") {
     return {
       eligible: false as const,
@@ -228,6 +258,7 @@ export const disputeRouter = createTRPCRouter({
           sellerId: true,
           status: true,
           paymentStatus: true,
+          shippedAt: true,
           deliveredAt: true,
         },
         with: {
@@ -275,6 +306,7 @@ export const disputeRouter = createTRPCRouter({
           orderStatus: order.status,
           paymentStatus: order.paymentStatus,
           deliveryOccurredAt,
+          shippedAt: order.shippedAt ?? null,
         }),
         existingDispute: order.dispute ?? null,
         carrierDocuments: {
@@ -327,12 +359,6 @@ export const disputeRouter = createTRPCRouter({
       const hasPhoto = input.evidence.some(
         (item) => item.evidenceType === "photo",
       );
-      if (!hasPhoto) {
-        throw new TRPCError({
-          code: "BAD_REQUEST",
-          message: "At least one issue photo is required",
-        });
-      }
       if (
         input.reasonCode === "freight_damage" &&
         input.damageVisibleAtDelivery === true &&
@@ -356,6 +382,7 @@ export const disputeRouter = createTRPCRouter({
             sellerId: orders.sellerId,
             status: orders.status,
             paymentStatus: orders.paymentStatus,
+            shippedAt: orders.shippedAt,
             deliveredAt: orders.deliveredAt,
           })
           .from(orders)
@@ -388,6 +415,7 @@ export const disputeRouter = createTRPCRouter({
           orderStatus: order.status,
           paymentStatus: order.paymentStatus,
           deliveryOccurredAt,
+          shippedAt: order.shippedAt ?? null,
           now,
         });
         const adminOverride =
@@ -397,6 +425,12 @@ export const disputeRouter = createTRPCRouter({
           throw new TRPCError({
             code: "BAD_REQUEST",
             message: eligibility.message,
+          });
+        }
+        if (eligibility.code !== "non_delivery_eligible" && !hasPhoto) {
+          throw new TRPCError({
+            code: "BAD_REQUEST",
+            message: "At least one issue photo is required",
           });
         }
         if (
@@ -979,11 +1013,16 @@ export const disputeRouter = createTRPCRouter({
             (input.confirmPartialSettlement === true);
         let closeFromVerifiedRetry = false;
         if (matchesPersistedRefundIntent) {
-          if (dispute.order.paymentStatus === "refund_pending") {
+          if (
+            dispute.order.paymentStatus === "refund_pending" ||
+            dispute.order.paymentStatus === "reconciliation_required"
+          ) {
             throw new TRPCError({
               code: "CONFLICT",
               message:
-                "Stripe has not yet confirmed this refund. The claim remains open until the refund succeeds.",
+                dispute.order.paymentStatus === "refund_pending"
+                  ? "Stripe has not yet confirmed this refund. The claim remains open until the refund succeeds."
+                  : "Stripe did not confirm this refund. The claim remains open and requires reconciliation.",
             });
           }
           if (
@@ -1067,6 +1106,23 @@ export const disputeRouter = createTRPCRouter({
               reason: `Claim resolved for buyer: ${input.resolution}`,
             });
             if (refundResult.state !== "succeeded") {
+              if (
+                dispute.status === "open" &&
+                typeof ctx.db.update === "function"
+              ) {
+                await ctx.db
+                  .update(disputes)
+                  .set({
+                    status: "under_review",
+                    updatedAt: new Date(),
+                  })
+                  .where(
+                    and(
+                      eq(disputes.id, dispute.id),
+                      eq(disputes.status, "open"),
+                    ),
+                  );
+              }
               await openReconciliationCase(ctx.db, {
                 caseKey: disputeRefundCaseKey,
                 type: "dispute_resolution",
@@ -1074,7 +1130,7 @@ export const disputeRouter = createTRPCRouter({
                 severity: "high",
                 title: `Claim refund pending review: ${dispute.order.orderNumber}`,
                 summary:
-                  "The claim remains open because Stripe has not confirmed the refund as succeeded.",
+                  "The claim remains under review because Stripe has not confirmed the refund as succeeded.",
                 orderId: dispute.orderId,
                 disputeId: dispute.id,
                 amountCents: refundedAmountCents,
@@ -1097,6 +1153,23 @@ export const disputeRouter = createTRPCRouter({
           } catch (error) {
             if (error instanceof TRPCError) {
               throw error;
+            }
+            if (
+              dispute.status === "open" &&
+              typeof ctx.db.update === "function"
+            ) {
+              await ctx.db
+                .update(disputes)
+                .set({
+                  status: "under_review",
+                  updatedAt: new Date(),
+                })
+                .where(
+                  and(
+                    eq(disputes.id, dispute.id),
+                    eq(disputes.status, "open"),
+                  ),
+                );
             }
             const errorMessage =
               error instanceof Error ? error.message : "Unknown refund error";
@@ -1154,7 +1227,10 @@ export const disputeRouter = createTRPCRouter({
                 paymentStatus: lockedOrder.paymentStatus,
                 refundedAmountCents: lockedRefundedAmountCents,
               };
-              if (lockedOrder.paymentStatus === "refund_pending") {
+              if (
+                lockedOrder.paymentStatus === "refund_pending" ||
+                lockedOrder.paymentStatus === "reconciliation_required"
+              ) {
                 throw new TRPCError({
                   code: "CONFLICT",
                   message:

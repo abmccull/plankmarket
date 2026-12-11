@@ -31,6 +31,7 @@ import {
   Calculator,
 } from "lucide-react";
 import { CarryingCostCalculator } from "@/components/marketing/carrying-cost-calculator";
+import { PUBLIC_COMMERCIAL_COPY } from "@/lib/public-commercial-copy";
 
 export const metadata: Metadata = {
   title: "Seller Guide - How to List and Sell Surplus Flooring",
@@ -50,8 +51,8 @@ export default function SellerGuidePage() {
     <>
       {/* Hero Section */}
       <section className="relative overflow-hidden bg-gradient-to-b from-primary/5 to-background py-20">
-        <div className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
-        <div className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute top-20 left-10 w-72 h-72 bg-accent/10 rounded-full blur-3xl" />
+        <div aria-hidden="true" className="absolute bottom-10 right-10 w-96 h-96 bg-accent/10 rounded-full blur-3xl" />
 
         <div className="container mx-auto px-4 relative z-10">
           <div className="mx-auto max-w-3xl text-center">
@@ -89,16 +90,16 @@ export default function SellerGuidePage() {
               {
                 icon: ClipboardList,
                 step: "2",
-                title: "Complete Your Profile",
+                title: "Complete Verification & Payout Setup",
                 description:
-                  "Add your company logo, business description, location, service areas, business hours, shipping capabilities, and return policies to build buyer trust.",
+                  "Submit your business details, warehouse address, and verification documents, then connect Stripe Connect for payouts so buyers can complete checkout on your listings.",
               },
               {
                 icon: Package,
                 step: "3",
                 title: "Create Your First Listing",
                 description:
-                  "Upload clear photos, specify material details, set pricing, and publish an accurate record buyers can evaluate.",
+                  "Upload clear photos, specify material details and pallet dimensions, set pricing, and publish up to 10 active listings free (or upgrade to Pro for unlimited lots).",
               },
             ].map((item) => (
               <Card key={item.step} className="card-hover-lift relative">
@@ -108,7 +109,7 @@ export default function SellerGuidePage() {
                       {item.step}
                     </div>
                     <div className="w-12 h-12 rounded-lg bg-gradient-to-br from-primary/10 to-secondary/10 flex items-center justify-center">
-                      <item.icon className="h-6 w-6 text-primary" />
+                      <item.icon className="h-6 w-6 text-primary" aria-hidden="true" />
                     </div>
                   </div>
                   <CardTitle className="font-display">{item.title}</CardTitle>
@@ -182,9 +183,9 @@ export default function SellerGuidePage() {
                 tips: [
                   "Research similar listings for market rates",
                   "Price below retail for surplus inventory",
-                  "Offer volume discounts for larger lots",
+                  "Configure partial-lot markup pricing or automatic markdown schedules for aged inventory",
                   "Factor in material condition and grade",
-                  "Update pricing based on demand",
+                  "Enable buyer offers to negotiate faster closeout sales",
                 ],
               },
               {
@@ -201,7 +202,7 @@ export default function SellerGuidePage() {
               <Card key={item.title} className="card-hover-lift">
                 <CardHeader>
                   <div className="w-12 h-12 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2">
-                    <item.icon className="h-6 w-6 text-primary" />
+                    <item.icon className="h-6 w-6 text-primary" aria-hidden="true" />
                   </div>
                   <CardTitle className="font-display">{item.title}</CardTitle>
                 </CardHeader>
@@ -209,7 +210,7 @@ export default function SellerGuidePage() {
                   <ul className="space-y-2">
                     {item.tips.map((tip) => (
                       <li key={tip} className="flex items-start gap-2 text-sm text-muted-foreground">
-                        <CheckCircle2 className="h-4 w-4 text-secondary shrink-0 mt-0.5" />
+                        <CheckCircle2 className="h-4 w-4 text-secondary shrink-0 mt-0.5" aria-hidden="true" />
                         <span>{tip}</span>
                       </li>
                     ))}
@@ -288,7 +289,7 @@ export default function SellerGuidePage() {
           <div className="text-center mb-12">
             <h2 className="font-display text-3xl">Managing Orders & Shipping</h2>
             <p className="mt-3 text-muted-foreground">
-              From order notification to delivery confirmation
+              From order notification to live carrier pickup and transfer
             </p>
           </div>
           <div className="max-w-3xl mx-auto space-y-4">
@@ -298,35 +299,35 @@ export default function SellerGuidePage() {
                 step: "1",
                 title: "Order Notification",
                 description:
-                  "Receive instant email and dashboard notifications when a buyer places an order. Review order details promptly.",
+                  "Receive instant email and dashboard notifications when a buyer selects an integrated freight quote and completes checkout.",
               },
               {
                 icon: MessageSquare,
                 step: "2",
-                title: "Coordinate with Buyer",
+                title: "Confirm Warehouse Readiness",
                 description:
-                  "Use built-in messaging to confirm details, provide estimated ship dates, offer freight quotes, and share carrier options.",
+                  "Use built-in order messaging to align on dock access, pickup hours, and shipment readiness while integrated LTL freight booking is handled on the order.",
               },
               {
                 icon: Package,
                 step: "3",
-                title: "Package Materials",
+                title: "Palletize & Print Shipping Documents",
                 description:
-                  "Package materials properly — palletized, banded, and stretch-wrapped for LTL freight. Provide accurate weight, dimensions, and pallet count.",
+                  "Palletize, band, and stretch-wrap materials matching the listing's weight, dimensions, and pallet count, then print your Bill of Lading (BOL) and pallet labels from the order dashboard.",
               },
               {
                 icon: Truck,
                 step: "4",
-                title: "Ship & Track",
+                title: "Dispatch & Track Pickup",
                 description:
-                  "Arrange freight and mark the order as shipped with tracking information. Buyers can follow delivery progress through their dashboard.",
+                  "Dispatch the integrated carrier pickup through your seller dashboard. Carrier pickup and transit milestones update automatically on the order so both you and the buyer can track delivery.",
               },
               {
                 icon: DollarSign,
                 step: "5",
-                title: "Get Paid",
+                title: "Receive Stripe Connect Transfer",
                 description:
-                  "After pickup is confirmed and the configured release delay passes, PlankMarket rechecks the order and initiates the seller transfer through Stripe Connect.",
+                  `${PUBLIC_COMMERCIAL_COPY.paymentHoldModel} ${PUBLIC_COMMERCIAL_COPY.sellerTransferWithhold}`,
               },
             ].map((item) => (
               <Card key={item.step} className="card-hover-lift">
@@ -336,7 +337,7 @@ export default function SellerGuidePage() {
                   </div>
                   <div className="flex-1">
                     <div className="flex items-center gap-2 mb-1">
-                      <item.icon className="h-5 w-5 text-primary" />
+                      <item.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                       <CardTitle className="font-display text-lg">{item.title}</CardTitle>
                     </div>
                     <CardDescription>{item.description}</CardDescription>
@@ -393,7 +394,7 @@ export default function SellerGuidePage() {
               <Card key={item.title} className="card-hover-lift">
                 <CardHeader>
                   <div className="w-12 h-12 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2">
-                    <item.icon className="h-6 w-6 text-primary" />
+                    <item.icon className="h-6 w-6 text-primary" aria-hidden="true" />
                   </div>
                   <CardTitle className="font-display">{item.title}</CardTitle>
                   <CardDescription>{item.description}</CardDescription>
@@ -453,7 +454,7 @@ export default function SellerGuidePage() {
                 ].map((tip) => (
                   <div key={tip.title} className="flex items-start gap-3">
                     <div className="w-10 h-10 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center shrink-0">
-                      <tip.icon className="h-5 w-5 text-primary" />
+                      <tip.icon className="h-5 w-5 text-primary" aria-hidden="true" />
                     </div>
                     <div>
                       <p className="font-semibold text-sm">{tip.title}</p>
@@ -474,11 +475,11 @@ export default function SellerGuidePage() {
             <Card>
               <CardHeader className="text-center">
                 <div className="w-14 h-14 rounded-full bg-gradient-to-br from-primary/20 to-secondary/20 flex items-center justify-center mb-2 mx-auto">
-                  <CreditCard className="h-7 w-7 text-primary" />
+                  <CreditCard className="h-7 w-7 text-primary" aria-hidden="true" />
                 </div>
                 <CardTitle className="font-display text-2xl">Payment Processing</CardTitle>
                 <CardDescription>
-                  All payments are processed through Stripe Connect for secure, reliable transactions
+                  All payments are processed through Stripe Connect for reliable marketplace transactions
                 </CardDescription>
               </CardHeader>
               <CardContent>
@@ -491,14 +492,16 @@ export default function SellerGuidePage() {
                     "View all transaction history and earnings in your seller dashboard",
                   ].map((item) => (
                     <li key={item} className="flex items-start gap-2 text-sm text-muted-foreground">
-                      <CheckCircle2 className="h-4 w-4 text-secondary shrink-0 mt-0.5" />
+                      <CheckCircle2 className="h-4 w-4 text-secondary shrink-0 mt-0.5" aria-hidden="true" />
                       <span>{item}</span>
                     </li>
                   ))}
                 </ul>
                 <p className="mt-6 text-sm text-muted-foreground">
-                  PlankMarket charges a commission on each completed sale with no monthly or listing fees.
-                  See our{" "}
+                  Sellers can publish up to 10 active listings free with no insertion fees (or upgrade to Pro for unlimited active listings). On completed sales, PlankMarket deducts a{" "}
+                  {PUBLIC_COMMERCIAL_COPY.sellerMarketplaceFeeLabel} plus{" "}
+                  {PUBLIC_COMMERCIAL_COPY.sellerProcessingLabel} Stripe processing on the inventory subtotal only.{" "}
+                  {PUBLIC_COMMERCIAL_COPY.notRegulatedEscrow} See our{" "}
                   <Link href="/pricing" className="text-primary hover:underline font-medium">
                     Pricing & Fees
                   </Link>{" "}
@@ -514,7 +517,7 @@ export default function SellerGuidePage() {
       <section className="py-20 bg-muted/30">
         <div className="container mx-auto px-4">
           <div className="relative overflow-hidden rounded-3xl bg-primary p-8 text-primary-foreground sm:p-12">
-            <div className="absolute top-0 right-0 h-64 w-64 rounded-full bg-accent/15 blur-3xl" />
+            <div aria-hidden="true" className="absolute top-0 right-0 h-64 w-64 rounded-full bg-accent/15 blur-3xl" />
             <div className="text-center relative z-10">
               <h2 className="font-display text-3xl mb-4">
                 Ready to Start Selling?
@@ -523,23 +526,19 @@ export default function SellerGuidePage() {
                 Create your seller account today and turn your surplus flooring inventory into revenue. Our team is here to help you succeed.
               </p>
               <div className="flex flex-col sm:flex-row items-center justify-center gap-4">
-                <Link href="/register?role=seller">
-                  <Button
-                    size="xl"
-                    variant="gold"
-                  >
-                    Create Seller Account <ArrowRight className="ml-2 h-4 w-4" />
-                  </Button>
-                </Link>
-                <Link href="/contact">
-                  <Button
-                    size="xl"
-                    variant="outline"
-                    className="border-2 border-primary-foreground bg-primary-foreground text-primary hover:bg-primary-foreground/90 hover:text-primary"
-                  >
-                    Contact Support
-                  </Button>
-                </Link>
+                <Button asChild size="xl" variant="gold">
+                  <Link href="/register?role=seller">
+                    Create Seller Account <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+                  </Link>
+                </Button>
+                <Button
+                  asChild
+                  size="xl"
+                  variant="outline"
+                  className="border-2 border-primary-foreground bg-primary-foreground text-primary hover:bg-primary-foreground/90 hover:text-primary"
+                >
+                  <Link href="/contact">Contact Support</Link>
+                </Button>
               </div>
             </div>
           </div>

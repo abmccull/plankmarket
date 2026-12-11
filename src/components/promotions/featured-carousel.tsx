@@ -32,12 +32,12 @@ export function FeaturedCarousel() {
               Promoted lots with seller verification shown on every card
             </p>
           </div>
-          <Link href="/listings">
-            <Button variant="outline">
+          <Button asChild variant="outline">
+            <Link href="/listings">
               View All Inventory
-              <ArrowRight className="ml-2 h-4 w-4" />
-            </Button>
-          </Link>
+              <ArrowRight className="ml-2 h-4 w-4" aria-hidden="true" />
+            </Link>
+          </Button>
         </div>
         <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
           {featuredListings.map((listing) => (

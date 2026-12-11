@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useState, useSyncExternalStore } from "react";
 import { Info, X } from "lucide-react";
 
 interface OnboardingTipProps {
@@ -12,19 +12,31 @@ function getStorageKey(id: string) {
   return `onboarding-tip-${id}`;
 }
 
-function readDismissed(id: string): boolean {
-  if (typeof window === "undefined") return false;
-  return localStorage.getItem(getStorageKey(id)) === "true";
-}
+const noopSubscribe = () => () => {};
 
 export function OnboardingTip({ id, children }: OnboardingTipProps) {
-  const [isDismissed, setIsDismissed] = useState(() => readDismissed(id));
+  const [dismissedInSession, setDismissedInSession] = useState(false);
+  const isDismissedInStorage = useSyncExternalStore(
+    noopSubscribe,
+    () => {
+      try {
+        return window.localStorage.getItem(getStorageKey(id)) === "true";
+      } catch {
+        return false;
+      }
+    },
+    () => true,
+  );
 
-  if (isDismissed) return null;
+  if (dismissedInSession || isDismissedInStorage) return null;
 
   const handleDismiss = () => {
-    localStorage.setItem(getStorageKey(id), "true");
-    setIsDismissed(true);
+    try {
+      window.localStorage.setItem(getStorageKey(id), "true");
+    } catch {
+      // Ignore storage quota / privacy mode errors
+    }
+    setDismissedInSession(true);
   };
 
   return (
@@ -35,11 +47,12 @@ export function OnboardingTip({ id, children }: OnboardingTipProps) {
           {children}
         </div>
         <button
+          type="button"
           onClick={handleDismiss}
           className="text-info dark:text-info hover:text-info dark:hover:text-info-foreground flex-shrink-0"
           aria-label="Dismiss tip"
         >
-          <X className="h-4 w-4" />
+          <X className="h-4 w-4" aria-hidden="true" />
         </button>
       </div>
     </div>

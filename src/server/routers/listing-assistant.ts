@@ -1,8 +1,13 @@
 import { createTRPCRouter, sellerProcedure } from "../trpc";
 import { listingDraftsAi } from "../db/schema/listing-drafts-ai";
-import { extractListingFields } from "@/lib/ai/listing-extractor";
-import { and, eq, sql, desc, gt } from "drizzle-orm";
+import {
+  ALLOWED_EXTRACTED_LISTING_FIELD_SET,
+  extractListingFields,
+} from "@/lib/ai/listing-extractor";
+import { and, eq, sql, desc } from "drizzle-orm";
 import { TRPCError } from "@trpc/server";
+import { Ratelimit } from "@upstash/ratelimit";
+import { getRedisClient } from "@/lib/redis/client";
 import { z } from "zod";
 
 /**
@@ -10,10 +15,23 @@ import { z } from "zod";
  */
 const MAX_DRAFTS_PER_HOUR = 10;
 
+let listingExtractorRateLimiter: Ratelimit | null = null;
+
+function getListingExtractorRateLimiter(): Ratelimit {
+  if (!listingExtractorRateLimiter) {
+    listingExtractorRateLimiter = new Ratelimit({
+      redis: getRedisClient(),
+      limiter: Ratelimit.slidingWindow(MAX_DRAFTS_PER_HOUR, "1 h"),
+      prefix: "plankmarket:ratelimit:listing-assistant",
+    });
+  }
+  return listingExtractorRateLimiter;
+}
+
 export const listingAssistantRouter = createTRPCRouter({
   /**
    * Extract structured listing fields from raw pasted text (spec sheets, invoices, etc.).
-   * Rate-limited to MAX_DRAFTS_PER_HOUR per seller per hour.
+   * Atomically rate-limited via Redis to MAX_DRAFTS_PER_HOUR per seller per hour.
    * Creates a draft record, calls the AI extractor, then updates the draft with results.
    */
   extract: sellerProcedure
@@ -26,20 +44,26 @@ export const listingAssistantRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
-      // Rate limit: count drafts created in the last hour
-      const oneHourAgo = new Date(Date.now() - 60 * 60 * 1000);
-
-      const [{ count }] = await ctx.db
-        .select({ count: sql<number>`cast(count(*) as integer)` })
-        .from(listingDraftsAi)
-        .where(
-          and(
-            eq(listingDraftsAi.sellerId, ctx.user.id),
-            gt(listingDraftsAi.createdAt, oneHourAgo)
-          )
+      // Enforce atomic per-seller hourly quota BEFORE calling Anthropic (fail closed)
+      let allowed = false;
+      try {
+        const limitResult = await getListingExtractorRateLimiter().limit(
+          ctx.user.id,
         );
+        allowed = limitResult.success;
+      } catch (error) {
+        console.error("[listing-assistant] Redis rate limit unavailable", {
+          userId: ctx.user.id,
+          error: error instanceof Error ? error.name : "UnknownError",
+        });
+        throw new TRPCError({
+          code: "SERVICE_UNAVAILABLE",
+          message:
+            "AI listing extraction is temporarily unavailable. Please try again shortly.",
+        });
+      }
 
-      if (count >= MAX_DRAFTS_PER_HOUR) {
+      if (!allowed) {
         throw new TRPCError({
           code: "TOO_MANY_REQUESTS",
           message: `You can extract at most ${MAX_DRAFTS_PER_HOUR} listings per hour. Please wait before trying again.`,
@@ -164,7 +188,7 @@ export const listingAssistantRouter = createTRPCRouter({
     }),
 
   /**
-   * Return the extracted fields from a draft filtered to only the seller-selected fields.
+   * Return the extracted fields from a draft filtered to only the seller-selected allowlisted fields.
    * Marks the draft as 'applied'. Frontend uses these to pre-populate the listing form.
    */
   applyToListing: sellerProcedure
@@ -175,6 +199,16 @@ export const listingAssistantRouter = createTRPCRouter({
       })
     )
     .mutation(async ({ ctx, input }) => {
+      const invalidFields = input.selectedFields.filter(
+        (field) => !ALLOWED_EXTRACTED_LISTING_FIELD_SET.has(field),
+      );
+      if (invalidFields.length > 0) {
+        throw new TRPCError({
+          code: "BAD_REQUEST",
+          message: `Unsupported listing field(s) requested: ${invalidFields.join(", ")}`,
+        });
+      }
+
       const draft = await ctx.db.query.listingDraftsAi.findFirst({
         where: and(
           eq(listingDraftsAi.id, input.draftId),
@@ -203,13 +237,18 @@ export const listingAssistantRouter = createTRPCRouter({
         });
       }
 
-      // Filter extracted fields to only the ones the seller selected
+      // Filter extracted fields strictly via allowlist + Object.hasOwn()
+      const extractedRecord = draft.extractedFields as Record<string, unknown>;
       const selectedData: Record<string, unknown> = {};
       for (const field of input.selectedFields) {
-        const value =
-          (draft.extractedFields as Record<string, unknown>)[field];
-        if (value !== undefined) {
-          selectedData[field] = value;
+        if (
+          ALLOWED_EXTRACTED_LISTING_FIELD_SET.has(field) &&
+          Object.hasOwn(extractedRecord, field)
+        ) {
+          const value = extractedRecord[field];
+          if (value !== undefined) {
+            selectedData[field] = value;
+          }
         }
       }
 

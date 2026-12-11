@@ -14,6 +14,7 @@ import {
   gte,
   inArray,
   isNotNull,
+  isNull,
   lte,
   ne,
   or,
@@ -27,6 +28,10 @@ import { selectBuyerRequestAlertTargets } from "@/server/services/buyer-request-
 type ListingMaterialType = (typeof materialTypeEnum.enumValues)[number];
 const listingMaterialTypes = new Set<string>(materialTypeEnum.enumValues);
 const BUYER_REQUEST_ALERT_BATCH_SIZE = 50;
+
+function sanitizeSubjectText(value: string): string {
+  return value.replace(/[\r\n]+/g, " ").trim();
+}
 
 interface BuyerRequestAlertPageEvent {
   data: {
@@ -45,6 +50,11 @@ function buildBuyerRequestCursorWhere(input: {
 }) {
   const baseWhere = and(
     eq(buyerRequests.status, "open"),
+    eq(users.active, true),
+    or(
+      isNull(buyerRequests.expiresAt),
+      gt(buyerRequests.expiresAt, input.scanStartedAt),
+    ),
     gte(buyerRequests.createdAt, input.windowStartAt),
     lte(buyerRequests.createdAt, input.scanStartedAt),
   );
@@ -87,6 +97,7 @@ async function loadBuyerRequestAlertsPage(input: {
       createdAt: buyerRequests.createdAt,
     })
     .from(buyerRequests)
+    .innerJoin(users, eq(buyerRequests.buyerId, users.id))
     .where(buildBuyerRequestCursorWhere(input))
     .orderBy(buyerRequests.createdAt, buyerRequests.id)
     .limit(BUYER_REQUEST_ALERT_BATCH_SIZE + 1);
@@ -164,6 +175,12 @@ export async function processBuyerRequestAlertsPage(
         .where(
           and(
             eq(listings.status, "active"),
+            eq(users.active, true),
+            eq(users.verificationStatus, "verified"),
+            or(
+              isNull(listings.expiresAt),
+              gt(listings.expiresAt, scanStartedAt),
+            ),
             inArray(listings.materialType, requestMaterialTypes),
             isNotNull(listings.lastConfirmedAt),
             isNotNull(listings.confirmationDueAt),
@@ -197,7 +214,7 @@ export async function processBuyerRequestAlertsPage(
             message: {
               from: env.EMAIL_FROM,
               to: seller.sellerEmail,
-              subject: `New buyer request matching your active inventory: ${request.title}`,
+              subject: `New buyer request matching your active inventory: ${sanitizeSubjectText(request.title)}`,
               html: `
               <p>Hi ${escapeHtml(seller.sellerName ?? "")},</p>
               <p>A buyer just posted a request matching ${seller.matchingListingIds.length === 1 ? "an active listing" : `${seller.matchingListingIds.length} active listings`} in your inventory on PlankMarket.</p>

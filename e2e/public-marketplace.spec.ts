@@ -14,6 +14,26 @@ const publicRoutes = [
     path: "/seller-guide",
     heading: /sell|seller/i,
   },
+  {
+    path: "/pricing",
+    heading: /Clear buyer totals\. Clear seller transfer\./i,
+  },
+  {
+    path: "/faq",
+    heading: /frequently asked|faq/i,
+  },
+  {
+    path: "/about",
+    heading: /Reducing Waste in the Flooring Industry/i,
+  },
+  {
+    path: "/tools/carrying-cost-calculator",
+    heading: /carrying cost/i,
+  },
+  {
+    path: "/pro",
+    heading: /pro/i,
+  },
 ] as const;
 
 async function expectNoBlockingAccessibilityViolations(page: Page) {
@@ -33,6 +53,7 @@ async function expectNoBlockingAccessibilityViolations(page: Page) {
 
 for (const route of publicRoutes) {
   test(`${route.path} is public, rendered, and accessible`, async ({ page }) => {
+    await page.emulateMedia({ reducedMotion: "reduce" });
     const response = await page.goto(route.path, {
       waitUntil: "domcontentloaded",
     });
@@ -49,7 +70,13 @@ for (const route of publicRoutes) {
   });
 }
 
-for (const path of ["/buyer", "/seller/listings/new", "/admin"]) {
+for (const path of [
+  "/buyer",
+  "/seller/listings/new",
+  "/admin",
+  "/pro/success",
+  "/listings/00000000-0000-4000-8000-000000000001/checkout",
+]) {
   test(`${path} sends signed-out visitors to sign in`, async ({ page }) => {
     await page.goto(path, { waitUntil: "domcontentloaded" });
     await expect(page).toHaveURL(/\/login\?redirect=/);

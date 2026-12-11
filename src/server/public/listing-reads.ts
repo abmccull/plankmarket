@@ -3,7 +3,7 @@ import "server-only";
 import { TRPCError } from "@trpc/server";
 import { asc, eq, sql } from "drizzle-orm";
 import { db } from "@/server/db";
-import { listings } from "@/server/db/schema";
+import { listings, warehouses } from "@/server/db/schema";
 import {
   publicListingColumns,
   publicMediaColumns,
@@ -16,6 +16,8 @@ import { redis } from "@/lib/redis/client";
 
 const UUID_PATTERN =
   /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export const MAX_SITEMAP_LISTING_ENTRIES = 50_000;
 
 export async function getPublicListingByRouteParam(
   idOrSlug: string,
@@ -49,8 +51,28 @@ export async function getPublicListingByRouteParam(
 
   assertListingVisibleToViewer(listing, viewer.user);
 
+  const warehouse = listing.warehouseId
+    ? (
+        await db
+          .select({
+            id: warehouses.id,
+            sellerId: warehouses.sellerId,
+            active: warehouses.active,
+            address: warehouses.address,
+            city: warehouses.city,
+            state: warehouses.state,
+            zip: warehouses.zip,
+            contactName: warehouses.contactName,
+            phone: warehouses.phone,
+          })
+          .from(warehouses)
+          .where(eq(warehouses.id, listing.warehouseId))
+          .limit(1)
+      )[0] ?? null
+    : null;
+
   return {
-    listing: toPublicListing(listing),
+    listing: toPublicListing({ ...listing, warehouse }),
     requestedById,
     viewerIdentifier: viewer.authUser?.id ?? `ip:${viewer.clientIp}`,
   };
@@ -88,5 +110,6 @@ export async function listPublicListingSitemapEntries() {
     })
     .from(listings)
     .where(publicActiveListingWhere(new Date(), null))
-    .orderBy(asc(listings.id));
+    .orderBy(asc(listings.id))
+    .limit(MAX_SITEMAP_LISTING_ENTRIES);
 }

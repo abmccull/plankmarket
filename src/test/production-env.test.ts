@@ -115,21 +115,36 @@ it.each(["", "STRIPE_TAX_MODE=disabled\n"])(
   },
 );
 
-it("warns (does not fail) on missing Resend + disabled tax under prelaunch default", () => {
+it("warns (does not fail) on missing Resend + disabled tax under prelaunch default (unset/empty)", () => {
   const path = makeEnvFile(
     validProductionEnv({
       STRIPE_TAX_MODE: "disabled",
       RESEND_API_KEY: undefined,
     }),
   );
-  // Unset flag → default relaxed prelaunch behavior
   const result = runPreflight(path, { PLANKMARKET_PRELAUNCH: "" });
   const output = result.stdout + result.stderr;
   expect(result.status).toBe(0);
   expect(output).toContain("RESEND_API_KEY");
   expect(output).toContain("disabled tax blocks checkout");
   expect(output).toContain("pre-launch warnings");
-  expect(output).toContain("set false before launch");
+  expect(output).toContain("Set PLANKMARKET_PRELAUNCH=false before launch");
+});
+
+it("warns (does not fail) on missing Resend + disabled tax when PLANKMARKET_PRELAUNCH is explicitly true", () => {
+  const path = makeEnvFile(
+    validProductionEnv({
+      STRIPE_TAX_MODE: "disabled",
+      RESEND_API_KEY: undefined,
+    }),
+  );
+  const result = runPreflight(path, { PLANKMARKET_PRELAUNCH: "true" });
+  const output = result.stdout + result.stderr;
+  expect(result.status).toBe(0);
+  expect(output).toContain("RESEND_API_KEY");
+  expect(output).toContain("disabled tax blocks checkout");
+  expect(output).toContain("pre-launch warnings");
+  expect(output).toContain("Set PLANKMARKET_PRELAUNCH=false before launch");
 });
 
 it("still fails closed on missing Resend + disabled tax when prelaunch is false", () => {
@@ -159,4 +174,31 @@ it("keeps other production checks strict under prelaunch", () => {
   expect(result.status).toBe(1);
   expect(output).toContain("INNGEST_EVENT_KEY");
   expect(output).toContain("disabled tax blocks checkout");
+});
+
+it("rejects PRIORITY1_DRY_RUN=true in production mode", () => {
+  const path = makeEnvFile(
+    validProductionEnv({
+      PRIORITY1_DRY_RUN: "true",
+    }),
+  );
+  const result = runPreflight(path, { PLANKMARKET_PRELAUNCH: "false" });
+  const output = result.stdout + result.stderr;
+  expect(result.status).toBe(1);
+  expect(output).toContain("PRIORITY1_DRY_RUN");
+  expect(output).toContain("must be false in production");
+});
+
+it("reports missing STRIPE_TAX_BUYER_FEE_TAX_CODE only once when buyer fee is taxable", () => {
+  const path = makeEnvFile(
+    validProductionEnv({
+      STRIPE_TAX_BUYER_FEE_TREATMENT: "taxable",
+      STRIPE_TAX_BUYER_FEE_TAX_CODE: undefined,
+    }),
+  );
+  const result = runPreflight(path, { PLANKMARKET_PRELAUNCH: "false" });
+  const output = result.stdout + result.stderr;
+  expect(result.status).toBe(1);
+  const matches = output.match(/STRIPE_TAX_BUYER_FEE_TAX_CODE: required when the buyer fee is taxable/g) ?? [];
+  expect(matches).toHaveLength(1);
 });

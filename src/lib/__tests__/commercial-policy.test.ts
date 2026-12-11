@@ -36,4 +36,9 @@ describe("commercial policy", () => {
       }),
     ).toThrow("Commercial policy contains invalid rates.");
   });
+
+  it("avoids IEEE-754 under-rounding on exact cent boundary inputs (M-3)", () => {
+    expect(applyBasisPoints(20.1, 500)).toBe(1.01);
+    expect(applyShippingMarkup(0.46)).toBe(0.58);
+  });
 });

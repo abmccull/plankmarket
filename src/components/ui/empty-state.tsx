@@ -30,7 +30,7 @@ export function EmptyState({
       <div className="mb-3 rounded-full bg-muted p-3">
         <Icon className="h-6 w-6 text-muted-foreground" aria-hidden="true" />
       </div>
-      <h4 className="mb-1 text-sm font-semibold">{title}</h4>
+      <p className="mb-1 text-sm font-semibold">{title}</p>
       <p className="max-w-md text-sm leading-6 text-muted-foreground">
         {description}
       </p>

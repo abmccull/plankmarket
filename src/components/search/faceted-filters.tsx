@@ -1,6 +1,6 @@
 "use client";
 
-import { useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { useAuthStore } from "@/lib/stores/auth-store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
@@ -71,15 +71,21 @@ const FINISH_OPTIONS: { value: FinishType; label: string }[] = [
   { value: "gloss", label: "Gloss" },
   { value: "wire_brushed", label: "Wire Brushed" },
   { value: "hand_scraped", label: "Hand Scraped" },
+  { value: "distressed", label: "Distressed" },
   { value: "smooth", label: "Smooth" },
   { value: "textured", label: "Textured" },
+  { value: "oiled", label: "Oiled" },
+  { value: "unfinished", label: "Unfinished" },
 ];
 
 const CERTIFICATION_OPTIONS: { value: Certification; label: string }[] = [
   { value: "fsc", label: "FSC" },
   { value: "floorscore", label: "FloorScore" },
-  { value: "greenguard", label: "Greenguard" },
+  { value: "greenguard", label: "GreenGuard" },
+  { value: "greenguard_gold", label: "GreenGuard Gold" },
   { value: "carb2", label: "CARB2" },
+  { value: "leed", label: "LEED" },
+  { value: "nauf", label: "NAUF" },
 ];
 
 const US_STATES = [
@@ -110,6 +116,64 @@ export function FacetedFilters({
 }: FacetedFiltersProps) {
   const user = useAuthStore((s) => s.user);
   const [localZip, setLocalZip] = useState(filters.buyerZip || user?.zipCode || "");
+  const [localPriceMin, setLocalPriceMin] = useState(
+    filters.priceMin !== undefined ? String(filters.priceMin) : "",
+  );
+  const [prevPriceMin, setPrevPriceMin] = useState(filters.priceMin);
+  if (filters.priceMin !== prevPriceMin) {
+    setPrevPriceMin(filters.priceMin);
+    setLocalPriceMin(
+      filters.priceMin !== undefined ? String(filters.priceMin) : "",
+    );
+  }
+
+  const [localPriceMax, setLocalPriceMax] = useState(
+    filters.priceMax !== undefined ? String(filters.priceMax) : "",
+  );
+  const [prevPriceMax, setPrevPriceMax] = useState(filters.priceMax);
+  if (filters.priceMax !== prevPriceMax) {
+    setPrevPriceMax(filters.priceMax);
+    setLocalPriceMax(
+      filters.priceMax !== undefined ? String(filters.priceMax) : "",
+    );
+  }
+
+  const [localMinLotSize, setLocalMinLotSize] = useState(
+    filters.minLotSize !== undefined ? String(filters.minLotSize) : "",
+  );
+  const [prevMinLotSize, setPrevMinLotSize] = useState(filters.minLotSize);
+  if (filters.minLotSize !== prevMinLotSize) {
+    setPrevMinLotSize(filters.minLotSize);
+    setLocalMinLotSize(
+      filters.minLotSize !== undefined ? String(filters.minLotSize) : "",
+    );
+  }
+
+  const [localMaxLotSize, setLocalMaxLotSize] = useState(
+    filters.maxLotSize !== undefined ? String(filters.maxLotSize) : "",
+  );
+  const [prevMaxLotSize, setPrevMaxLotSize] = useState(filters.maxLotSize);
+  if (filters.maxLotSize !== prevMaxLotSize) {
+    setPrevMaxLotSize(filters.maxLotSize);
+    setLocalMaxLotSize(
+      filters.maxLotSize !== undefined ? String(filters.maxLotSize) : "",
+    );
+  }
+  const numericDebounceRef = useRef<ReturnType<typeof setTimeout>>(undefined);
+
+  useEffect(
+    () => () => {
+      clearTimeout(numericDebounceRef.current);
+    },
+    [],
+  );
+
+  const scheduleNumericFilterChange = (updates: Partial<SearchFilters>) => {
+    clearTimeout(numericDebounceRef.current);
+    numericDebounceRef.current = setTimeout(() => {
+      onFiltersChange(updates);
+    }, 350);
+  };
 
   const updateArrayFilter = <
     Key extends keyof SearchFilters,
@@ -404,28 +468,38 @@ export function FacetedFilters({
             type="number"
             placeholder="Min"
             step="0.01"
-            value={filters.priceMin ?? ""}
-            onChange={(e) =>
-              onFiltersChange({
-                priceMin: e.target.value
-                  ? parseFloat(e.target.value)
-                  : undefined,
-              })
-            }
+            aria-label="Minimum price per sq ft"
+            value={localPriceMin}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setLocalPriceMin(raw);
+              const parsed = raw ? Number.parseFloat(raw) : undefined;
+              scheduleNumericFilterChange({
+                priceMin:
+                  parsed !== undefined && Number.isFinite(parsed)
+                    ? parsed
+                    : undefined,
+              });
+            }}
             className="h-8 text-xs"
           />
           <Input
             type="number"
             placeholder="Max"
             step="0.01"
-            value={filters.priceMax ?? ""}
-            onChange={(e) =>
-              onFiltersChange({
-                priceMax: e.target.value
-                  ? parseFloat(e.target.value)
-                  : undefined,
-              })
-            }
+            aria-label="Maximum price per sq ft"
+            value={localPriceMax}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setLocalPriceMax(raw);
+              const parsed = raw ? Number.parseFloat(raw) : undefined;
+              scheduleNumericFilterChange({
+                priceMax:
+                  parsed !== undefined && Number.isFinite(parsed)
+                    ? parsed
+                    : undefined,
+              });
+            }}
             className="h-8 text-xs"
           />
         </div>
@@ -442,27 +516,37 @@ export function FacetedFilters({
           <Input
             type="number"
             placeholder="Min"
-            value={filters.minLotSize ?? ""}
-            onChange={(e) =>
-              onFiltersChange({
-                minLotSize: e.target.value
-                  ? parseInt(e.target.value)
-                  : undefined,
-              })
-            }
+            aria-label="Minimum lot size in sq ft"
+            value={localMinLotSize}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setLocalMinLotSize(raw);
+              const parsed = raw ? Number.parseInt(raw, 10) : undefined;
+              scheduleNumericFilterChange({
+                minLotSize:
+                  parsed !== undefined && Number.isFinite(parsed)
+                    ? parsed
+                    : undefined,
+              });
+            }}
             className="h-8 text-xs"
           />
           <Input
             type="number"
             placeholder="Max"
-            value={filters.maxLotSize ?? ""}
-            onChange={(e) =>
-              onFiltersChange({
-                maxLotSize: e.target.value
-                  ? parseInt(e.target.value)
-                  : undefined,
-              })
-            }
+            aria-label="Maximum lot size in sq ft"
+            value={localMaxLotSize}
+            onChange={(e) => {
+              const raw = e.target.value;
+              setLocalMaxLotSize(raw);
+              const parsed = raw ? Number.parseInt(raw, 10) : undefined;
+              scheduleNumericFilterChange({
+                maxLotSize:
+                  parsed !== undefined && Number.isFinite(parsed)
+                    ? parsed
+                    : undefined,
+              });
+            }}
             className="h-8 text-xs"
           />
         </div>

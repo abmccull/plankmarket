@@ -171,6 +171,43 @@ describe("canSellerUpdateOrderStatus", () => {
       }),
     ).toBe(false);
   });
+
+  it("blocks seller cancellation for processing, refund_pending, reconciliation_required, and paid orders (H-8)", () => {
+    for (const paymentStatus of [
+      "processing",
+      "refund_pending",
+      "reconciliation_required",
+      "paid",
+      "refunded",
+    ]) {
+      expect(
+        canSellerUpdateOrderStatus({
+          currentStatus: "pending",
+          nextStatus: "cancelled",
+          paymentStatus,
+        }),
+      ).toBe(false);
+    }
+  });
+
+  it("blocks all seller transitions when escrowStatus is disputed (H-8)", () => {
+    expect(
+      canSellerUpdateOrderStatus({
+        currentStatus: "confirmed",
+        nextStatus: "processing",
+        paymentStatus: "succeeded",
+        escrowStatus: "disputed",
+      }),
+    ).toBe(false);
+    expect(
+      canSellerUpdateOrderStatus({
+        currentStatus: "pending",
+        nextStatus: "cancelled",
+        paymentStatus: "pending",
+        escrowStatus: "disputed",
+      }),
+    ).toBe(false);
+  });
 });
 
 const basePaymentState = {

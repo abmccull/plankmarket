@@ -37,12 +37,12 @@ export function BlogCta({ audience }: { audience: "Sellers" | "Buyers" | "Both" 
       <p className="text-muted-foreground max-w-lg mx-auto mb-6">
         {config.description}
       </p>
-      <Link href={config.href}>
-        <Button size="lg" className="gap-2">
+      <Button asChild size="lg" className="gap-2">
+        <Link href={config.href}>
           {config.label}
-          <ArrowRight className="h-4 w-4" />
-        </Button>
-      </Link>
+          <ArrowRight className="h-4 w-4" aria-hidden="true" />
+        </Link>
+      </Button>
     </section>
   );
 }

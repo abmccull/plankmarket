@@ -13,7 +13,12 @@ import {
   reconciliationCaseEvents,
   reconciliationCases,
 } from "@/server/db/schema";
-import { adminProcedure, createTRPCRouter } from "../trpc";
+import { appendAuditEvent } from "@/server/services/audit-ledger";
+import {
+  adminProcedure,
+  createTRPCRouter,
+  strictAdminProcedure,
+} from "../trpc";
 
 const caseStatusSchema = z.enum([
   "open",
@@ -173,7 +178,7 @@ export const reconciliationRouter = createTRPCRouter({
       return caseRecord;
     }),
 
-  updateStatus: adminProcedure
+  updateStatus: strictAdminProcedure
     .input(
       z.object({
         caseId: z.string().uuid(),
@@ -235,11 +240,25 @@ export const reconciliationRouter = createTRPCRouter({
             nextStatus: input.status,
           },
         });
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "reconciliation.status_updated",
+          entityType: "reconciliation_case",
+          entityId: input.caseId,
+          summary: `Updated reconciliation case "${current.title}" from ${current.status} to ${input.status}.`,
+          metadata: {
+            caseKey: current.caseKey,
+            previousStatus: current.status,
+            nextStatus: input.status,
+            resolution: terminal ? input.resolution ?? null : null,
+          },
+        });
         return updated;
       });
     }),
 
-  assign: adminProcedure
+  assign: strictAdminProcedure
     .input(
       z.object({
         caseId: z.string().uuid(),
@@ -251,6 +270,8 @@ export const reconciliationRouter = createTRPCRouter({
         const [current] = await tx
           .select({
             id: reconciliationCases.id,
+            caseKey: reconciliationCases.caseKey,
+            title: reconciliationCases.title,
             assignedTo: reconciliationCases.assignedTo,
             status: reconciliationCases.status,
           })
@@ -309,11 +330,26 @@ export const reconciliationRouter = createTRPCRouter({
             nextAssigneeId: input.assigneeId,
           },
         });
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "reconciliation.assigned",
+          entityType: "reconciliation_case",
+          entityId: input.caseId,
+          summary: input.assigneeId
+            ? `Assigned reconciliation case "${current.title}".`
+            : `Returned reconciliation case "${current.title}" to unassigned queue.`,
+          metadata: {
+            caseKey: current.caseKey,
+            previousAssigneeId: current.assignedTo,
+            nextAssigneeId: input.assigneeId,
+          },
+        });
         return updated;
       });
     }),
 
-  addNote: adminProcedure
+  addNote: strictAdminProcedure
     .input(
       z.object({
         caseId: z.string().uuid(),
@@ -323,7 +359,11 @@ export const reconciliationRouter = createTRPCRouter({
     .mutation(async ({ ctx, input }) => {
       return ctx.db.transaction(async (tx) => {
         const [caseRecord] = await tx
-          .select({ id: reconciliationCases.id })
+          .select({
+            id: reconciliationCases.id,
+            caseKey: reconciliationCases.caseKey,
+            title: reconciliationCases.title,
+          })
           .from(reconciliationCases)
           .where(eq(reconciliationCases.id, input.caseId))
           .for("update");
@@ -347,6 +387,17 @@ export const reconciliationRouter = createTRPCRouter({
           .update(reconciliationCases)
           .set({ updatedAt: new Date() })
           .where(eq(reconciliationCases.id, input.caseId));
+        await appendAuditEvent(tx, {
+          actorType: "admin",
+          actorId: ctx.user.id,
+          action: "reconciliation.note_added",
+          entityType: "reconciliation_case",
+          entityId: input.caseId,
+          summary: `Added note to reconciliation case "${caseRecord.title}".`,
+          metadata: {
+            caseKey: caseRecord.caseKey,
+          },
+        });
         return event;
       });
     }),

@@ -23,6 +23,19 @@ const PRO_GATE_MESSAGE = "Buyer CRM tools are a Pro feature. Upgrade to Pro to t
  */
 const MAX_TAGS_PER_PAIR = 10;
 
+/**
+ * Maximum number of rows included in a CRM CSV export.
+ */
+export const MAX_CRM_CSV_EXPORT_ROWS = 5_000;
+
+/**
+ * Neutralize spreadsheet formula injection (CWE-1236) and apply RFC 4180 quoting.
+ */
+export function escapeCsvCell(val: string): string {
+  const safe = /^[=+\-@\t\r]|^\s+[=+\-@]/.test(val) ? `'${val}` : val;
+  return `"${safe.replace(/"/g, '""')}"`;
+}
+
 export const crmRouter = createTRPCRouter({
   // ====================================================================
   // TAGS
@@ -114,6 +127,10 @@ export const crmRouter = createTRPCRouter({
   getTagsForBuyer: sellerProcedure
     .input(z.object({ buyerId: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
+      if (!isPro(ctx.user)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
+      }
+
       await assertSellerBuyerRelationship(
         ctx.db,
         ctx.user.id,
@@ -135,6 +152,10 @@ export const crmRouter = createTRPCRouter({
    * Get all unique tags this seller has ever applied (for autocomplete UI).
    */
   getAllTags: sellerProcedure.query(async ({ ctx }) => {
+    if (!isPro(ctx.user)) {
+      throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
+    }
+
     const rows = await ctx.db
       .selectDistinct({ tag: sellerBuyerTags.tag })
       .from(sellerBuyerTags)
@@ -254,6 +275,10 @@ export const crmRouter = createTRPCRouter({
   getNotesForBuyer: sellerProcedure
     .input(z.object({ buyerId: z.string().uuid() }))
     .query(async ({ ctx, input }) => {
+      if (!isPro(ctx.user)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
+      }
+
       await assertSellerBuyerRelationship(
         ctx.db,
         ctx.user.id,
@@ -347,6 +372,10 @@ export const crmRouter = createTRPCRouter({
       })
     )
     .query(async ({ ctx, input }) => {
+      if (!isPro(ctx.user)) {
+        throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
+      }
+
       const offset = (input.page - 1) * input.limit;
 
       const whereCondition = and(
@@ -381,14 +410,11 @@ export const crmRouter = createTRPCRouter({
 
   /**
    * Mark a follow-up as completed. Verifies seller ownership.
+   * Intentionally permitted for downgraded sellers so existing pending tasks can be closed out.
    */
   completeFollowup: sellerProcedure
     .input(z.object({ followupId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
-      if (!isPro(ctx.user)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
-      }
-
       const followup = await ctx.db.query.followups.findFirst({
         where: and(
           eq(followups.id, input.followupId),
@@ -423,14 +449,11 @@ export const crmRouter = createTRPCRouter({
 
   /**
    * Cancel a follow-up. Verifies seller ownership.
+   * Intentionally permitted for downgraded sellers so existing pending tasks can be cancelled.
    */
   cancelFollowup: sellerProcedure
     .input(z.object({ followupId: z.string().uuid() }))
     .mutation(async ({ ctx, input }) => {
-      if (!isPro(ctx.user)) {
-        throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
-      }
-
       const followup = await ctx.db.query.followups.findFirst({
         where: and(
           eq(followups.id, input.followupId),
@@ -465,6 +488,10 @@ export const crmRouter = createTRPCRouter({
    * Get follow-ups due today or already overdue (status: pending).
    */
   getDueToday: sellerProcedure.query(async ({ ctx }) => {
+    if (!isPro(ctx.user)) {
+      throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
+    }
+
     const endOfToday = new Date();
     endOfToday.setHours(23, 59, 59, 999);
 
@@ -493,10 +520,11 @@ export const crmRouter = createTRPCRouter({
       throw new TRPCError({ code: "FORBIDDEN", message: PRO_GATE_MESSAGE });
     }
 
-    // Get all conversations for this seller to find unique buyers
+    // Get up to MAX_CRM_CSV_EXPORT_ROWS recent conversations for this seller to find unique buyers
     const sellerConversations = await ctx.db.query.conversations.findMany({
       where: eq(conversations.sellerId, ctx.user.id),
       orderBy: desc(conversations.lastMessageAt),
+      limit: MAX_CRM_CSV_EXPORT_ROWS,
       with: {
         buyer: {
           columns: {
@@ -537,7 +565,7 @@ export const crmRouter = createTRPCRouter({
         if (conv.lastMessageAt > existing.lastInteraction) {
           existing.lastInteraction = conv.lastMessageAt;
         }
-      } else {
+      } else if (buyerMap.size < MAX_CRM_CSV_EXPORT_ROWS) {
         buyerMap.set(conv.buyerId, {
           id: conv.buyerId,
           name: conv.buyer.name,
@@ -609,10 +637,6 @@ export const crmRouter = createTRPCRouter({
       deliveredRelationships.map((relationship) => relationship.buyerId),
     );
 
-    // Build CSV rows
-    const escapeCsv = (val: string) =>
-      `"${val.replace(/"/g, '""')}"`;
-
     const header =
       "buyerName,businessName,tags,noteCount,conversationCount,lastInteraction";
 
@@ -625,9 +649,9 @@ export const crmRouter = createTRPCRouter({
       );
 
       return [
-        escapeCsv(visibleBuyer.name),
-        escapeCsv(visibleBuyer.businessName ?? ""),
-        escapeCsv(tags),
+        escapeCsvCell(visibleBuyer.name),
+        escapeCsvCell(visibleBuyer.businessName ?? ""),
+        escapeCsvCell(tags),
         noteCount.toString(),
         buyer.conversationCount.toString(),
         buyer.lastInteraction.toISOString(),

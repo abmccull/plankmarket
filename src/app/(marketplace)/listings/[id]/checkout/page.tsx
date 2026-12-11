@@ -1,11 +1,13 @@
 "use client";
 
-import { useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import { Suspense, useState, useEffect, useRef, type Dispatch, type SetStateAction } from "react";
+import Link from "next/link";
 import { useParams, useRouter, useSearchParams } from "next/navigation";
 import { useForm } from "react-hook-form";
 import { zodResolver } from "@hookform/resolvers/zod";
 import { createOrderSchema, type CreateOrderInput } from "@/lib/validators/order";
 import { trpc } from "@/lib/trpc/client";
+import { useAuthStore } from "@/lib/stores/auth-store";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Label } from "@/components/ui/label";
@@ -58,14 +60,29 @@ const STEPS: { key: CheckoutStep; label: string }[] = [
   { key: "payment", label: "Payment" },
 ];
 
-export default function CheckoutPage() {
+function CheckoutPageContent() {
   const params = useParams();
   const router = useRouter();
   const searchParams = useSearchParams();
   const listingId = params.id as string;
   const offerId = searchParams.get("offerId");
 
-  const { data: buyer } = trpc.auth.getProfile.useQuery();
+  const { isAuthenticated, isLoading: isAuthLoading } = useAuthStore();
+  const { data: buyer, isError: isProfileError } = trpc.auth.getProfile.useQuery(
+    undefined,
+    { retry: false },
+  );
+  const needsAuthRedirect =
+    isProfileError || (!isAuthLoading && !isAuthenticated && !buyer);
+
+  useEffect(() => {
+    if (!needsAuthRedirect) return;
+    const redirectPath = offerId
+      ? `/listings/${encodeURIComponent(listingId)}/checkout?offerId=${encodeURIComponent(offerId)}`
+      : `/listings/${encodeURIComponent(listingId)}/checkout`;
+    router.replace(`/login?redirect=${encodeURIComponent(redirectPath)}`);
+  }, [needsAuthRedirect, listingId, offerId, router]);
+
   const [attempt, setAttempt] = useState<CheckoutAttempt | null>(null);
   const [attemptReady, setAttemptReady] = useState(false);
   const [recoveryError, setRecoveryError] = useState<string | null>(null);
@@ -102,13 +119,14 @@ export default function CheckoutPage() {
   const { data: listing, isLoading } = trpc.listing.getById.useQuery({
     id: listingId,
   });
+  const resolvedListingId = listing?.id ?? listingId;
   const {
     data: purchaseConfig,
     isLoading: isPurchaseConfigLoading,
     isError: isPurchaseConfigError,
   } = trpc.listing.getPurchaseConfig.useQuery(
-    { listingId },
-    { enabled: !!listingId },
+    { listingId: resolvedListingId },
+    { enabled: !!resolvedListingId },
   );
 
   // Fetch offer details when offerId is present
@@ -150,7 +168,6 @@ export default function CheckoutPage() {
   const {
     register,
     watch,
-    reset,
     trigger,
     getValues,
     setValue,
@@ -158,7 +175,7 @@ export default function CheckoutPage() {
   } = useForm<CreateOrderInput>({
     resolver: zodResolver(createOrderSchema),
     defaultValues: {
-      listingId,
+      listingId: resolvedListingId,
       quantitySqFt: 0,
     },
   });
@@ -170,13 +187,14 @@ export default function CheckoutPage() {
     : null;
   const offerQuantity = offer?.quantitySqFt ?? null;
 
-  // Reset form defaults when listing data loads
+  // Set listing ID and initial quantity without wiping saved-address fields
   useEffect(() => {
     if (listing) {
       const quantity = offerQuantity ?? listing.totalSqFt;
-      reset({ listingId, quantitySqFt: quantity });
+      setValue("listingId", listing.id);
+      setValue("quantitySqFt", quantity);
     }
-  }, [listing, listingId, reset, offerQuantity]);
+  }, [listing, setValue, offerQuantity]);
 
   // Fetch saved addresses
   const { data: savedAddresses } = trpc.shippingAddress.list.useQuery();
@@ -335,7 +353,14 @@ export default function CheckoutPage() {
               shippingState: formData.shippingState, shippingZip: formData.shippingZip,
               shippingPhone: formData.shippingPhone, ...shippingQuoteFields,
             } }
-          : { mode: "direct", input: { ...formData, ...shippingQuoteFields } };
+          : {
+              mode: "direct",
+              input: {
+                ...formData,
+                listingId: resolvedListingId,
+                ...shippingQuoteFields,
+              },
+            };
         // If storage is unavailable, do not start a purchase we cannot recover.
         saved = persistCheckoutAttempt(window.sessionStorage, attemptKey, candidate);
         setAttempt(saved);
@@ -374,6 +399,17 @@ export default function CheckoutPage() {
     }
   };
 
+  if (needsAuthRedirect) {
+    return (
+      <div className="flex flex-col items-center justify-center gap-3 min-h-[400px] px-4 text-center">
+        <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        <p className="text-sm text-muted-foreground">
+          Redirecting to sign in...
+        </p>
+      </div>
+    );
+  }
+
   // Render recovery before live catalog guards: a full-lot reservation can make
   // the original listing unavailable, and an accepted offer may now be linked.
   if (recoveryError || (attempt && !clientSecret)) {
@@ -389,13 +425,26 @@ export default function CheckoutPage() {
       </div>
     );
   }
-  if (attempt && clientSecret && orderId) {
+
+  // Fallback Step 3 view ONLY when a recovered full-lot reservation removed the listing from public catalog
+  if (attempt && clientSecret && orderId && !listing) {
     return (
       <div className="container mx-auto max-w-xl px-4 py-12 space-y-5">
         <h1 className="text-2xl font-bold">Complete payment</h1>
-        {authoritativeTax && <p className="text-lg font-semibold">Order total: {formatCurrency(authoritativeTax.total)}</p>}
+        {authoritativeTax && (
+          <div className="rounded-lg border bg-muted/30 p-4 text-sm space-y-1">
+            <div className="flex justify-between">
+              <span className="text-muted-foreground">Sales tax</span>
+              <span className="font-medium tabular-nums">{formatCurrency(authoritativeTax.amount)}</span>
+            </div>
+            <div className="flex justify-between text-base font-semibold">
+              <span>Order total</span>
+              <span className="text-primary tabular-nums">{formatCurrency(authoritativeTax.total)}</span>
+            </div>
+          </div>
+        )}
         <StripeProvider clientSecret={clientSecret}>
-          <StripePaymentForm listingId={listingId} orderId={orderId} />
+          <StripePaymentForm listingId={resolvedListingId} orderId={orderId} />
         </StripeProvider>
         <Button variant="outline" onClick={() => router.push(`/buyer/orders/${orderId}`)}>View this order</Button>
       </div>
@@ -575,6 +624,9 @@ export default function CheckoutPage() {
                       const boxCount = boxSize && quantitySqFt > 0
                         ? Math.round(quantitySqFt / boxSize)
                         : null;
+                      const quantityField = register("quantitySqFt", {
+                        valueAsNumber: true,
+                      });
                       return (
                         <>
                           <Input
@@ -586,8 +638,9 @@ export default function CheckoutPage() {
                             defaultValue={isOfferCheckout && offerQuantity ? offerQuantity : listing.totalSqFt}
                             disabled={isOfferCheckout}
                             readOnly={!isOfferCheckout && purchaseConfig.fullLotOnly}
-                            {...register("quantitySqFt", { valueAsNumber: true })}
+                            {...quantityField}
                             onBlur={(e) => {
+                              quantityField.onBlur(e);
                               if (isOfferCheckout || purchaseConfig.fullLotOnly) return;
                               if (boxSize && boxSize > 0) {
                                 const raw = parseFloat(e.target.value);
@@ -597,7 +650,9 @@ export default function CheckoutPage() {
                                     Math.max(snapped, moqSqFt),
                                     listing.totalSqFt
                                   );
-                                  setValue("quantitySqFt", clamped);
+                                  setValue("quantitySqFt", clamped, {
+                                    shouldValidate: true,
+                                  });
                                 }
                               }
                             }}
@@ -868,7 +923,7 @@ export default function CheckoutPage() {
               </Card>
 
               <ShippingQuoteSelector
-                listingId={listingId}
+                listingId={resolvedListingId}
                 destinationZip={shippingZip}
                 quantitySqFt={quantitySqFt}
                 liftgateDelivery={liftgateDelivery}
@@ -897,10 +952,22 @@ export default function CheckoutPage() {
           )}
 
           {/* Step 3: Payment */}
-          {currentStep === "payment" && clientSecret && (
-            <StripeProvider clientSecret={clientSecret}>
-              <StripePaymentForm listingId={listingId} orderId={orderId!} />
-            </StripeProvider>
+          {currentStep === "payment" && clientSecret && orderId && (
+            <div className="space-y-4">
+              <StripeProvider clientSecret={clientSecret}>
+                <StripePaymentForm
+                  listingId={resolvedListingId}
+                  orderId={orderId}
+                />
+              </StripeProvider>
+              <Button
+                type="button"
+                variant="outline"
+                onClick={() => router.push(`/buyer/orders/${orderId}`)}
+              >
+                View this order
+              </Button>
+            </div>
           )}
         </div>
 
@@ -1037,7 +1104,7 @@ export default function CheckoutPage() {
                   ))}
                 <Separator />
                 <div className="flex justify-between font-semibold text-base">
-                  <span>Total</span>
+                  <span>{authoritativeTax ? "Total" : "Total (before tax)"}</span>
                   <span className="text-primary">
                     {formatCurrency(displayedTotal)}
                   </span>
@@ -1072,8 +1139,15 @@ export default function CheckoutPage() {
                 )}
 
               <p className="text-xs text-center text-muted-foreground">
-                By placing this order, you agree to our Terms of Service. Seller
-                fees are handled separately from the buyer checkout total.
+                By placing this order, you agree to our{" "}
+                <Link
+                  href="/terms"
+                  className="underline underline-offset-2 hover:text-foreground"
+                >
+                  Terms of Service
+                </Link>
+                . Seller fees are handled separately from the buyer checkout
+                total.
               </p>
             </CardContent>
           </Card>
@@ -1082,3 +1156,18 @@ export default function CheckoutPage() {
     </div>
   );
 }
+
+export default function CheckoutPage() {
+  return (
+    <Suspense
+      fallback={
+        <div className="flex items-center justify-center min-h-[400px]">
+          <Loader2 className="h-8 w-8 animate-spin text-muted-foreground" />
+        </div>
+      }
+    >
+      <CheckoutPageContent />
+    </Suspense>
+  );
+}
+
