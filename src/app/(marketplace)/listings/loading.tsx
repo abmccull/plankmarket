@@ -2,7 +2,12 @@ import { Skeleton } from "@/components/ui/skeleton";
 
 export default function ListingsLoading() {
   return (
-    <div className="container mx-auto px-4 py-8">
+    <div
+      className="container mx-auto px-4 py-8"
+      role="status"
+      aria-live="polite"
+      aria-label="Loading marketplace listings"
+    >
       {/* Search Bar Skeleton */}
       <div className="flex items-center gap-3 mb-6">
         <Skeleton className="h-10 flex-1" />
