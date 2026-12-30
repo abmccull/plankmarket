@@ -1,4 +1,5 @@
 import type { NextConfig } from "next";
+import { featuredBadgeImageHosts } from "./src/config/featured-badges";
 
 const scriptSources = [
   "'self'",
@@ -77,7 +78,7 @@ const nextConfig: NextConfig = {
               `script-src ${scriptSources}`,
               "script-src-attr 'none'",
               "frame-src https://js.stripe.com https://hooks.stripe.com https://connect-js.stripe.com https://*.stripe.com https://*.stripe.network",
-              "img-src 'self' https://utfs.io https://uploadthing.com https://*.ufs.sh https://*.supabase.co https://images.unsplash.com https://*.stripe.com data: blob:",
+              `img-src 'self' https://utfs.io https://uploadthing.com https://*.ufs.sh https://*.supabase.co https://images.unsplash.com https://*.stripe.com data: blob: ${featuredBadgeImageHosts.join(" ")}`,
               "style-src 'self' 'unsafe-inline'",
               "connect-src 'self' https://*.supabase.co https://api.stripe.com https://connect.stripe.com https://connect-js.stripe.com https://*.stripe.network https://utfs.io https://uploadthing.com https://*.ufs.sh https://us.i.posthog.com wss://*.supabase.co",
               "form-action 'self' https://*.stripe.com",

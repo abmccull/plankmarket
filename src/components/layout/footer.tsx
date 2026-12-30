@@ -1,6 +1,7 @@
 import Link from "next/link";
 import Image from "next/image";
 import { Logo } from "@/components/brand/logo";
+import { FeaturedBadgeStrip } from "@/components/layout/featured-badge-strip";
 
 export function Footer() {
   return (
@@ -203,6 +204,8 @@ export function Footer() {
             </ul>
           </div>
         </div>
+
+        <FeaturedBadgeStrip />
 
         <div className="mt-8 pt-8 border-t text-center">
           <p className="text-sm text-muted-foreground">
