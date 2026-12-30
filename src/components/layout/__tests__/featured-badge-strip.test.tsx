@@ -28,4 +28,16 @@ describe("FeaturedBadgeStrip", () => {
       "https://curlship.com/badge.svg",
     );
   });
+
+  it("keeps lazy badge images while they are still unloaded", () => {
+    vi.useFakeTimers();
+    render(<FeaturedBadgeStrip />);
+
+    vi.advanceTimersByTime(10_000);
+
+    expect(
+      screen.getByRole("link", { name: "Listed on CurlShip" }).querySelector("img"),
+    ).toHaveAttribute("src", "https://curlship.com/badge.svg");
+    vi.useRealTimers();
+  });
 });

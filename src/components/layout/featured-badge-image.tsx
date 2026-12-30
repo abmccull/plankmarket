@@ -22,9 +22,11 @@ export function FeaturedBadgeImage({
 
   useEffect(() => {
     const image = imageRef.current;
-    if (!image) {
+    if (!image || typeof IntersectionObserver === "undefined") {
       return;
     }
+
+    let timeoutId: number | undefined;
 
     const markFailedIfEmpty = () => {
       if (image.naturalWidth === 0) {
@@ -32,13 +34,29 @@ export function FeaturedBadgeImage({
       }
     };
 
-    if (image.complete) {
-      markFailedIfEmpty();
-      return;
-    }
+    const startTimeoutAfterLoadBegins = () => {
+      if (timeoutId !== undefined) {
+        return;
+      }
+      timeoutId = window.setTimeout(markFailedIfEmpty, 8000);
+    };
 
-    const timeoutId = window.setTimeout(markFailedIfEmpty, 4000);
-    return () => window.clearTimeout(timeoutId);
+    const observer = new IntersectionObserver((entries) => {
+      if (entries.some((entry) => entry.isIntersecting)) {
+        startTimeoutAfterLoadBegins();
+      }
+    });
+
+    image.addEventListener("loadstart", startTimeoutAfterLoadBegins);
+    observer.observe(image);
+
+    return () => {
+      image.removeEventListener("loadstart", startTimeoutAfterLoadBegins);
+      observer.disconnect();
+      if (timeoutId !== undefined) {
+        window.clearTimeout(timeoutId);
+      }
+    };
   }, [src]);
 
   if (failed) {
